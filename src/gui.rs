@@ -17,8 +17,9 @@ use core::arch::asm;
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::keyboard::{self, KeyEvent};
+use crate::net::{DhcpJob, JobPoll, PingJob};
 use crate::ramfs::RamFs;
-use crate::updater::{self, UpdateState};
+use crate::updater::{self, UpdateJob, UpdateState};
 use crate::{console, memory, mouse, net, nic, serial, sysinfo, version};
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -472,6 +473,61 @@ impl Compositor {
         }
     }
 
+    /// Smoothly gliding indeterminate progress pill inside a recessed clay track.
+    fn draw_indeterminate_bar(&mut self, x: i32, y: i32, w: i32, h: i32, tick: u64) {
+        let r = h / 2;
+        self.draw_recessed_well(x, y, w, h, r);
+        let inner_w = (w - 4).max(10);
+        let pill_w = (inner_w / 3).clamp(36, 120);
+        let travel = (inner_w - pill_w).max(1) as u64;
+        // Triangle ping-pong wave driven by PIT ticks (~100 Hz)
+        let period = travel.max(1) * 2;
+        let phase = (tick * 4) % period;
+        let offset = if phase < travel { phase } else { period - phase } as i32;
+        self.draw_clay_rect(
+            x + 2 + offset,
+            y + 2,
+            pill_w,
+            h - 4,
+            (h - 4) / 2,
+            PEARL_TOP,
+            PEARL_BOT,
+            85,
+            false,
+        );
+    }
+
+    /// Crisp 8-dot rotating spinner (pure integer offsets, zero floating point).
+    fn draw_spinner(&mut self, cx: i32, cy: i32, r: i32, tick: u64, color: u32) {
+        const DIRS: [(i32, i32); 8] = [
+            (0, -100),
+            (71, -71),
+            (100, 0),
+            (71, 71),
+            (0, 100),
+            (-71, 71),
+            (-100, 0),
+            (-71, -71),
+        ];
+        let head = ((tick / 6) % 8) as usize;
+        for (i, &(dx, dy)) in DIRS.iter().enumerate() {
+            let age = (head + 8 - i) % 8; // 0 = brightest leading dot
+            let alpha = match age {
+                0 => 255,
+                1 => 205,
+                2 => 155,
+                3 => 115,
+                4 => 80,
+                5 => 55,
+                _ => 34,
+            };
+            let px = cx + (dx * r) / 100;
+            let py = cy + (dy * r) / 100;
+            let dot_r = if age == 0 { 2 } else { 1 };
+            self.fill_circle(px, py, dot_r, color, alpha);
+        }
+    }
+
     fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32, alpha: u8) {
         self.fill_rounded_rect(cx - r, cy - r, r * 2 + 1, r * 2 + 1, r, color, alpha);
     }
@@ -843,20 +899,30 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     let mut calc = CalcState::new();
     let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
     let mut update_state = UpdateState::Idle;
+    let mut dhcp_job: Option<DhcpJob> = if !net::config().dhcp_ok && nic::info().present {
+        DhcpJob::start(TIMER_HZ * 3).ok()
+    } else {
+        None
+    };
+    let mut ping_job: Option<PingJob> = None;
+    let mut update_job: Option<UpdateJob> = None;
+    let mut pending_check_after_dhcp = false;
+    let mut auto_dhcp_retries: u8 = 0;
+    let mut last_dhcp_try: u64 = ticks();
     let mut net_status = {
         let st = nic::info();
         if net::config().dhcp_ok {
             format!("Online ({})", net::format_ip(net::config().ip))
+        } else if dhcp_job.is_some() {
+            format!("{} acquiring IP...", st.driver_name)
         } else if st.present {
-            format!("{} ready (auto-DHCP...)", st.driver_name)
+            format!("{} ready", st.driver_name)
         } else if let Some((vid, did)) = st.unknown_pci {
             format!("Unsupported {:04x}:{:04x}", vid, did)
         } else {
             String::from("No PCI NIC detected")
         }
     };
-    let mut dhcp_retries: u8 = 0;
-    let mut last_dhcp_try: u64 = ticks();
 
     let mut menu_open = false;
     let mut dragging: Option<(usize, i32, i32)> = None;
@@ -906,7 +972,6 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     ];
 
     loop {
-        net::poll();
         let top_open = order.iter().rev().copied().find(|&id| windows[id].open);
 
         // 1. Keyboard routing (Editor, Calculator, Updater URL)
@@ -985,8 +1050,38 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                             }
                         }
                         KeyEvent::Enter => {
-                            update_state = updater::check_for_updates(&update_url);
-                            dirty = true;
+                            if !matches!(update_state, UpdateState::Checking(_) | UpdateState::Downloading(_)) {
+                                if !net::config().dhcp_ok && nic::info().present {
+                                    let dhcp_ready = if dhcp_job.is_some() {
+                                        true
+                                    } else {
+                                        match DhcpJob::start(TIMER_HZ * 3) {
+                                            Ok(job) => {
+                                                dhcp_job = Some(job);
+                                                true
+                                            }
+                                            Err(e) => {
+                                                net_status = format!("DHCP: {}", e);
+                                                update_state = UpdateState::Error(format!("DHCP failed: {}", e));
+                                                false
+                                            }
+                                        }
+                                    };
+                                    if dhcp_ready {
+                                        pending_check_after_dhcp = true;
+                                        update_state = UpdateState::Checking(String::from("Acquiring DHCP lease..."));
+                                    }
+                                } else {
+                                    match UpdateJob::start_check(&update_url) {
+                                        Ok(job) => {
+                                            update_job = Some(job);
+                                            update_state = UpdateState::Checking(String::from("Starting request..."));
+                                        }
+                                        Err(e) => update_state = UpdateState::Error(String::from(e)),
+                                    }
+                                }
+                                dirty = true;
+                            }
                         }
                         _ => {}
                     },
@@ -1176,40 +1271,97 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                 WIN_UPDATER => {
                                     let wx = windows[idx].x;
                                     let wy = windows[idx].y;
-                                    let btn_dhcp = (wx + 20, wy + TITLEBAR_H + 122, 84, 28);
-                                    let btn_ping = (wx + 114, wy + TITLEBAR_H + 122, 98, 28);
-                                    let btn_check = (wx + 20, wy + TITLEBAR_H + 228, 128, 30);
-                                    let btn_dl = (wx + 158, wy + TITLEBAR_H + 228, 120, 30);
-                                    let btn_reset = (wx + 288, wy + TITLEBAR_H + 228, 86, 30);
+                                    let btn_dhcp = (wx + 20, wy + TITLEBAR_H + 122, 100, 28);
+                                    let btn_ping = (wx + 130, wy + TITLEBAR_H + 122, 112, 28);
+                                    let btn_check = (wx + 20, wy + TITLEBAR_H + 228, 136, 30);
+                                    let btn_dl = (wx + 166, wy + TITLEBAR_H + 228, 132, 30);
+                                    let btn_reset = (wx + 308, wy + TITLEBAR_H + 228, 86, 30);
 
                                     if hit_rect(m.x, m.y, btn_dhcp) {
-                                        net_status = match net::dhcp_acquire(TIMER_HZ * 2) {
-                                            Ok(cfg) => format!("DHCP OK: {}", net::format_ip(cfg.ip)),
-                                            Err(e) => format!("DHCP: {}", e),
-                                        };
-                                    } else if hit_rect(m.x, m.y, btn_ping) {
-                                        let gw = net::config().gateway;
-                                        if gw == [0; 4] {
-                                            net_status = String::from("No gateway (run DHCP)");
+                                        if dhcp_job.is_some() {
+                                            dhcp_job = None;
+                                            net_status = String::from("DHCP cancelled");
+                                            if pending_check_after_dhcp {
+                                                pending_check_after_dhcp = false;
+                                                update_state = UpdateState::Idle;
+                                            }
                                         } else {
-                                            net_status = match net::ping(gw, TIMER_HZ * 2) {
-                                                Ok(ms) => format!("Ping {} OK ({} ms)", net::format_ip(gw), ms),
-                                                Err(e) => format!("Ping: {}", e),
-                                            };
+                                            last_dhcp_try = ticks();
+                                            match DhcpJob::start(TIMER_HZ * 3) {
+                                                Ok(job) => {
+                                                    dhcp_job = Some(job);
+                                                    net_status = String::from("DHCP: discovering...");
+                                                }
+                                                Err(e) => net_status = format!("DHCP: {}", e),
+                                            }
+                                        }
+                                    } else if hit_rect(m.x, m.y, btn_ping) {
+                                        if ping_job.is_some() {
+                                            ping_job = None;
+                                            net_status = String::from("Ping cancelled");
+                                        } else {
+                                            let gw = net::config().gateway;
+                                            if gw == [0; 4] {
+                                                net_status = String::from("No gateway (run DHCP)");
+                                            } else {
+                                                match PingJob::start(gw, TIMER_HZ * 2) {
+                                                    Ok(job) => {
+                                                        ping_job = Some(job);
+                                                        net_status = format!("Pinging {}...", net::format_ip(gw));
+                                                    }
+                                                    Err(e) => net_status = format!("Ping: {}", e),
+                                                }
+                                            }
                                         }
                                     } else if hit_rect(m.x, m.y, btn_check) {
-                                        if !net::config().dhcp_ok && nic::info().present {
-                                            net_status = match net::dhcp_acquire(TIMER_HZ * 2) {
-                                                Ok(cfg) => format!("DHCP OK: {}", net::format_ip(cfg.ip)),
-                                                Err(e) => format!("DHCP: {}", e),
-                                            };
+                                        if matches!(update_state, UpdateState::Checking(_)) || pending_check_after_dhcp {
+                                            update_job = None;
+                                            pending_check_after_dhcp = false;
+                                            update_state = UpdateState::Idle;
+                                        } else if !matches!(update_state, UpdateState::Downloading(_)) {
+                                            if !net::config().dhcp_ok && nic::info().present {
+                                                let dhcp_ready = if dhcp_job.is_some() {
+                                                    true
+                                                } else {
+                                                    match DhcpJob::start(TIMER_HZ * 3) {
+                                                        Ok(job) => {
+                                                            dhcp_job = Some(job);
+                                                            true
+                                                        }
+                                                        Err(e) => {
+                                                            net_status = format!("DHCP: {}", e);
+                                                            update_state = UpdateState::Error(format!("DHCP failed: {}", e));
+                                                            false
+                                                        }
+                                                    }
+                                                };
+                                                if dhcp_ready {
+                                                    pending_check_after_dhcp = true;
+                                                    update_state = UpdateState::Checking(String::from("Acquiring DHCP lease..."));
+                                                }
+                                            } else {
+                                                match UpdateJob::start_check(&update_url) {
+                                                    Ok(job) => {
+                                                        update_job = Some(job);
+                                                        update_state = UpdateState::Checking(String::from("Starting request..."));
+                                                    }
+                                                    Err(e) => update_state = UpdateState::Error(String::from(e)),
+                                                }
+                                            }
                                         }
-                                        update_state = updater::check_for_updates(&update_url);
                                     } else if hit_rect(m.x, m.y, btn_dl) {
-                                        if let UpdateState::Available(ref manifest) = update_state.clone() {
-                                            update_state = updater::download_update(manifest, ramfs);
+                                        if let UpdateState::Available(manifest) = update_state.clone() {
+                                            match UpdateJob::start_download(manifest) {
+                                                Ok(job) => {
+                                                    update_job = Some(job);
+                                                    update_state = UpdateState::Downloading(String::from("Connecting to package..."));
+                                                }
+                                                Err(e) => update_state = UpdateState::Error(String::from(e)),
+                                            }
                                         }
                                     } else if hit_rect(m.x, m.y, btn_reset) {
+                                        update_job = None;
+                                        pending_check_after_dhcp = false;
                                         update_url = String::from(updater::DEFAULT_MANIFEST_URL);
                                         update_state = UpdateState::Idle;
                                     }
@@ -1241,20 +1393,98 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
         prev_buttons = m.buttons;
 
         let now = ticks();
-        if !net::config().dhcp_ok
+        if let Some(job) = dhcp_job.as_mut() {
+            match job.step() {
+                JobPoll::Pending(stage) => {
+                    if net_status != stage {
+                        net_status = stage;
+                        dirty = true;
+                    }
+                }
+                JobPoll::Done(res) => {
+                    dhcp_job = None;
+                    last_dhcp_try = now;
+                    match res {
+                        Ok(cfg) => {
+                            net_status = format!("Online ({})", net::format_ip(cfg.ip));
+                            if pending_check_after_dhcp {
+                                pending_check_after_dhcp = false;
+                                match UpdateJob::start_check(&update_url) {
+                                    Ok(ujob) => {
+                                        update_job = Some(ujob);
+                                        update_state = UpdateState::Checking(String::from("Starting request..."));
+                                    }
+                                    Err(e) => update_state = UpdateState::Error(String::from(e)),
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            net_status = format!("DHCP: {}", e);
+                            if pending_check_after_dhcp {
+                                pending_check_after_dhcp = false;
+                                update_state = UpdateState::Error(format!("DHCP failed: {}", e));
+                            }
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+        } else if !net::config().dhcp_ok
             && nic::info().present
-            && dhcp_retries < 3
+            && auto_dhcp_retries < 3
             && now.saturating_sub(last_dhcp_try) >= TIMER_HZ * 5
         {
             last_dhcp_try = now;
-            dhcp_retries += 1;
-            net_status = match net::dhcp_acquire(TIMER_HZ) {
-                Ok(cfg) => format!("Online ({})", net::format_ip(cfg.ip)),
-                Err(e) => format!("DHCP retry {}/3: {}", dhcp_retries, e),
-            };
+            auto_dhcp_retries += 1;
+            match DhcpJob::start(TIMER_HZ * 3) {
+                Ok(job) => {
+                    dhcp_job = Some(job);
+                    net_status = format!("DHCP retry {}/3...", auto_dhcp_retries);
+                }
+                Err(e) => net_status = format!("DHCP retry {}/3: {}", auto_dhcp_retries, e),
+            }
             dirty = true;
         }
-        if now.saturating_sub(last_tick) >= TIMER_HZ / 2 {
+
+        if let Some(job) = ping_job.as_mut() {
+            match job.step() {
+                JobPoll::Pending(stage) => {
+                    if net_status != stage {
+                        net_status = stage;
+                        dirty = true;
+                    }
+                }
+                JobPoll::Done(res) => {
+                    ping_job = None;
+                    let gw = net::config().gateway;
+                    net_status = match res {
+                        Ok(ms) => format!("Ping {} OK ({} ms)", net::format_ip(gw), ms),
+                        Err(e) => format!("Ping: {}", e),
+                    };
+                    dirty = true;
+                }
+            }
+        }
+
+        if let Some(job) = update_job.as_mut() {
+            if let Some(next_state) = job.step(ramfs) {
+                let done = UpdateJob::is_done_state(&next_state);
+                update_state = next_state;
+                if done {
+                    update_job = None;
+                }
+                dirty = true;
+            }
+        } else if dhcp_job.is_none() && ping_job.is_none() {
+            net::poll();
+        }
+
+        let busy_net = dhcp_job.is_some()
+            || ping_job.is_some()
+            || update_job.is_some()
+            || matches!(update_state, UpdateState::Checking(_) | UpdateState::Downloading(_));
+        let refresh_interval = if busy_net { TIMER_HZ / 20 } else { TIMER_HZ / 2 };
+        if now.saturating_sub(last_tick) >= refresh_interval {
             last_tick = now;
             dirty = true;
         }
@@ -1284,18 +1514,29 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
             let ram_str = format!("{} MiB free", free_mib);
             let ram_w = (ram_str.len() * GLYPH_WIDTH) as i32;
             let ram_x = top_power_btn.0 - ram_w - 18;
+            let net_dot_color = if dhcp_job.is_some() {
+                if (now / (TIMER_HZ / 4)) % 2 == 0 {
+                    PEARL_TOP
+                } else {
+                    TEXT_DIM
+                }
+            } else if net_online {
+                STATUS_SAGE
+            } else {
+                TEXT_DIM
+            };
             comp.fill_circle(
                 ram_x - 62,
                 16,
                 4,
-                if net_online { STATUS_SAGE } else { TEXT_DIM },
-                230,
+                net_dot_color,
+                235,
             );
             comp.draw_text(
                 ram_x - 52,
                 7,
                 "Net",
-                if net_online { TEXT_PRIMARY } else { TEXT_DIM },
+                if net_online || dhcp_job.is_some() { TEXT_PRIMARY } else { TEXT_DIM },
                 ram_x - 12,
             );
             comp.draw_text(
@@ -1627,13 +1868,17 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         } else {
                             String::from("No PCI network adapter detected")
                         };
-                        comp.fill_circle(
-                            bx + 18,
-                            by + 20,
-                            4,
-                            if cfg.dhcp_ok { STATUS_SAGE } else { DOT_CLOSE },
-                            235,
-                        );
+                        if dhcp_job.is_some() {
+                            comp.draw_spinner(bx + 18, by + 20, 6, now, PEARL_TOP);
+                        } else {
+                            comp.fill_circle(
+                                bx + 18,
+                                by + 20,
+                                4,
+                                if cfg.dhcp_ok { STATUS_SAGE } else { DOT_CLOSE },
+                                235,
+                            );
+                        }
                         comp.draw_text(bx + 30, by + 10, &nic_line, TEXT_PRIMARY, bx + card_w - 12);
 
                         let mac_ip = format!(
@@ -1661,12 +1906,44 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         comp.draw_text(bx + 16, by + 82, &tx_rx, TEXT_DIM, bx + card_w - 12);
 
                         // Network buttons
-                        let btn_dhcp = (win.x + 20, win.y + TITLEBAR_H + 122, 84, 28);
-                        let btn_ping = (win.x + 114, win.y + TITLEBAR_H + 122, 98, 28);
-                        comp.draw_clay_rect(btn_dhcp.0, btn_dhcp.1, btn_dhcp.2, btn_dhcp.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
-                        comp.draw_text_centered(btn_dhcp, "DHCP", TEXT_PRIMARY);
-                        comp.draw_clay_rect(btn_ping.0, btn_ping.1, btn_ping.2, btn_ping.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
-                        comp.draw_text_centered(btn_ping, "Ping GW", TEXT_PRIMARY);
+                        let dhcp_busy = dhcp_job.is_some();
+                        let ping_busy = ping_job.is_some();
+                        let btn_dhcp = (win.x + 20, win.y + TITLEBAR_H + 122, 100, 28);
+                        let btn_ping = (win.x + 130, win.y + TITLEBAR_H + 122, 112, 28);
+                        comp.draw_clay_rect(
+                            btn_dhcp.0,
+                            btn_dhcp.1,
+                            btn_dhcp.2,
+                            btn_dhcp.3,
+                            10,
+                            if dhcp_busy { CLAY_ACTIVE_TOP } else { CLAY_TOP },
+                            if dhcp_busy { CLAY_ACTIVE_BOT } else { CLAY_BOTTOM },
+                            if dhcp_busy { 46 } else { 34 },
+                            true,
+                        );
+                        if dhcp_busy {
+                            comp.draw_spinner(btn_dhcp.0 + 18, btn_dhcp.1 + btn_dhcp.3 / 2, 6, now, PEARL_TOP);
+                            comp.draw_text(btn_dhcp.0 + 34, btn_dhcp.1 + 4, "DHCP", TEXT_PRIMARY, btn_dhcp.0 + btn_dhcp.2 - 6);
+                        } else {
+                            comp.draw_text_centered(btn_dhcp, "DHCP", TEXT_PRIMARY);
+                        }
+                        comp.draw_clay_rect(
+                            btn_ping.0,
+                            btn_ping.1,
+                            btn_ping.2,
+                            btn_ping.3,
+                            10,
+                            if ping_busy { CLAY_ACTIVE_TOP } else { CLAY_TOP },
+                            if ping_busy { CLAY_ACTIVE_BOT } else { CLAY_BOTTOM },
+                            if ping_busy { 46 } else { 34 },
+                            true,
+                        );
+                        if ping_busy {
+                            comp.draw_spinner(btn_ping.0 + 18, btn_ping.1 + btn_ping.3 / 2, 6, now, PEARL_TOP);
+                            comp.draw_text(btn_ping.0 + 34, btn_ping.1 + 4, "Ping", TEXT_PRIMARY, btn_ping.0 + btn_ping.2 - 6);
+                        } else {
+                            comp.draw_text_centered(btn_ping, "Ping GW", TEXT_PRIMARY);
+                        }
 
                         // Update Server URL input well
                         let uy = win.y + TITLEBAR_H + 162;
@@ -1681,29 +1958,42 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         }
 
                         // Updater action buttons
-                        let btn_check = (win.x + 20, win.y + TITLEBAR_H + 228, 128, 30);
-                        let btn_dl = (win.x + 158, win.y + TITLEBAR_H + 228, 120, 30);
-                        let btn_reset = (win.x + 288, win.y + TITLEBAR_H + 228, 86, 30);
+                        let is_checking = matches!(update_state, UpdateState::Checking(_));
+                        let is_downloading = matches!(update_state, UpdateState::Downloading(_));
+                        let btn_check = (win.x + 20, win.y + TITLEBAR_H + 228, 136, 30);
+                        let btn_dl = (win.x + 166, win.y + TITLEBAR_H + 228, 132, 30);
+                        let btn_reset = (win.x + 308, win.y + TITLEBAR_H + 228, 86, 30);
                         comp.draw_clay_rect(btn_check.0, btn_check.1, btn_check.2, btn_check.3, 11, PEARL_TOP, PEARL_BOT, 90, true);
-                        comp.draw_text_centered(btn_check, "Check", TEXT_DARK);
+                        if is_checking {
+                            comp.draw_spinner(btn_check.0 + 22, btn_check.1 + btn_check.3 / 2, 6, now, TEXT_DARK);
+                            comp.draw_text(btn_check.0 + 40, btn_check.1 + 5, "Cancel", TEXT_DARK, btn_check.0 + btn_check.2 - 6);
+                        } else {
+                            comp.draw_text_centered(btn_check, "Check", TEXT_DARK);
+                        }
 
                         let can_dl = matches!(update_state, UpdateState::Available(_));
+                        let dl_highlight = can_dl || is_downloading;
                         comp.draw_clay_rect(
                             btn_dl.0,
                             btn_dl.1,
                             btn_dl.2,
                             btn_dl.3,
                             11,
-                            if can_dl { CLAY_ACTIVE_TOP } else { CLAY_BOTTOM },
-                            if can_dl { CLAY_ACTIVE_BOT } else { CLAY_WELL },
-                            if can_dl { 46 } else { 14 },
-                            can_dl,
+                            if dl_highlight { CLAY_ACTIVE_TOP } else { CLAY_BOTTOM },
+                            if dl_highlight { CLAY_ACTIVE_BOT } else { CLAY_WELL },
+                            if dl_highlight { 46 } else { 14 },
+                            dl_highlight,
                         );
-                        comp.draw_text_centered(
-                            btn_dl,
-                            "Download",
-                            if can_dl { TEXT_PRIMARY } else { TEXT_DIM },
-                        );
+                        if is_downloading {
+                            comp.draw_spinner(btn_dl.0 + 20, btn_dl.1 + btn_dl.3 / 2, 6, now, PEARL_TOP);
+                            comp.draw_text(btn_dl.0 + 38, btn_dl.1 + 5, "Loading", TEXT_PRIMARY, btn_dl.0 + btn_dl.2 - 6);
+                        } else {
+                            comp.draw_text_centered(
+                                btn_dl,
+                                "Download",
+                                if can_dl { TEXT_PRIMARY } else { TEXT_DIM },
+                            );
+                        }
 
                         comp.draw_clay_rect(btn_reset.0, btn_reset.1, btn_reset.2, btn_reset.3, 11, CLAY_TOP, CLAY_BOTTOM, 30, true);
                         comp.draw_text_centered(btn_reset, "Reset", TEXT_MUTED);
@@ -1716,6 +2006,24 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                             UpdateState::Idle => {
                                 comp.draw_text(bx + 14, sy + 14, "Ready. Click Check to query manifest.", TEXT_MUTED, bx + card_w - 12);
                                 comp.draw_text(bx + 14, sy + 38, "Run scripts/update_server.py on host.", TEXT_DIM, bx + card_w - 12);
+                            }
+                            UpdateState::Checking(stage) => {
+                                comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
+                                comp.draw_text(bx + 36, sy + 10, "Checking for updates...", PEARL_TOP, bx + card_w - 12);
+                                comp.draw_indeterminate_bar(bx + 14, sy + 38, card_w - 28, 10, now);
+                                comp.draw_text(bx + 14, sy + 55, stage, TEXT_DIM, bx + card_w - 12);
+                            }
+                            UpdateState::Downloading(stage) => {
+                                let hdr = match &update_job {
+                                    Some(UpdateJob::Download { manifest, .. }) => {
+                                        format!("Downloading v{}...", manifest.version.trim_start_matches('v'))
+                                    }
+                                    _ => String::from("Downloading update..."),
+                                };
+                                comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
+                                comp.draw_text(bx + 36, sy + 10, &hdr, PEARL_TOP, bx + card_w - 12);
+                                comp.draw_indeterminate_bar(bx + 14, sy + 38, card_w - 28, 10, now);
+                                comp.draw_text(bx + 14, sy + 55, stage, TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::UpToDate(v) => {
                                 comp.draw_text(bx + 14, sy + 16, &format!("Up to date (remote: v{})", v.trim_start_matches('v')), STATUS_SAGE, bx + card_w - 12);

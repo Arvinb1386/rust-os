@@ -1,10 +1,10 @@
-//! In-OS HTTP OTA Updater with semantic version check, JSON manifest parser, and SHA-256 verification.
+//! Non-blocking HTTP OTA Updater with semantic version check, JSON manifest parser, and SHA-256 verification.
 
 use alloc::format;
 use alloc::string::String;
 
 use crate::interrupts::TIMER_HZ;
-use crate::net;
+use crate::net::{HttpJob, HttpResponse, JobPoll};
 use crate::ramfs::RamFs;
 use crate::version;
 
@@ -21,6 +21,8 @@ pub struct UpdateManifest {
 #[derive(Clone, Debug)]
 pub enum UpdateState {
     Idle,
+    Checking(String),
+    Downloading(String),
     UpToDate(String),
     Available(UpdateManifest),
     Downloaded {
@@ -30,6 +32,45 @@ pub enum UpdateState {
         verified: bool,
     },
     Error(String),
+}
+
+pub enum UpdateJob {
+    Check(HttpJob),
+    Download {
+        manifest: UpdateManifest,
+        http: HttpJob,
+    },
+}
+
+impl UpdateJob {
+    pub fn start_check(manifest_url: &str) -> Result<Self, &'static str> {
+        Ok(Self::Check(HttpJob::start(manifest_url, TIMER_HZ * 3)?))
+    }
+
+    pub fn start_download(manifest: UpdateManifest) -> Result<Self, &'static str> {
+        if manifest.url.is_empty() {
+            return Err("Manifest missing 'url'");
+        }
+        let http = HttpJob::start(&manifest.url, TIMER_HZ * 6)?;
+        Ok(Self::Download { manifest, http })
+    }
+
+    pub fn step(&mut self, ramfs: &mut RamFs) -> Option<UpdateState> {
+        match self {
+            Self::Check(http) => match http.step() {
+                JobPoll::Pending(stage) => Some(UpdateState::Checking(stage)),
+                JobPoll::Done(res) => Some(finish_check(res)),
+            },
+            Self::Download { manifest, http } => match http.step() {
+                JobPoll::Pending(stage) => Some(UpdateState::Downloading(stage)),
+                JobPoll::Done(res) => Some(finish_download(manifest, res, ramfs)),
+            },
+        }
+    }
+
+    pub fn is_done_state(state: &UpdateState) -> bool {
+        !matches!(state, UpdateState::Checking(_) | UpdateState::Downloading(_))
+    }
 }
 
 fn parse_semver(s: &str) -> (u32, u32, u32) {
@@ -45,7 +86,6 @@ pub fn is_newer(remote: &str, local: &str) -> bool {
     parse_semver(remote) > parse_semver(local)
 }
 
-/// Minimal flat JSON string field extractor (e.g. `"version": "0.6.1"`).
 fn json_str_field(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", key);
     let start = json.find(&needle)?;
@@ -76,8 +116,8 @@ fn json_str_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn check_for_updates(manifest_url: &str) -> UpdateState {
-    let resp = match net::http_get(manifest_url, TIMER_HZ * 4) {
+fn finish_check(res: Result<HttpResponse, &'static str>) -> UpdateState {
+    let resp = match res {
         Ok(r) => r,
         Err(e) => return UpdateState::Error(String::from(e)),
     };
@@ -94,7 +134,8 @@ pub fn check_for_updates(manifest_url: &str) -> UpdateState {
     };
     let url = json_str_field(text, "url").unwrap_or_default();
     let sha256 = json_str_field(text, "sha256").unwrap_or_default();
-    let notes = json_str_field(text, "notes").unwrap_or_else(|| String::from("New release available."));
+    let notes = json_str_field(text, "notes")
+        .unwrap_or_else(|| String::from("New release available."));
 
     if is_newer(&remote_ver, version::VERSION) {
         UpdateState::Available(UpdateManifest {
@@ -108,11 +149,12 @@ pub fn check_for_updates(manifest_url: &str) -> UpdateState {
     }
 }
 
-pub fn download_update(manifest: &UpdateManifest, ramfs: &mut RamFs) -> UpdateState {
-    if manifest.url.is_empty() {
-        return UpdateState::Error(String::from("Manifest missing 'url'"));
-    }
-    let resp = match net::http_get(&manifest.url, TIMER_HZ * 8) {
+fn finish_download(
+    manifest: &UpdateManifest,
+    res: Result<HttpResponse, &'static str>,
+    ramfs: &mut RamFs,
+) -> UpdateState {
+    let resp = match res {
         Ok(r) => r,
         Err(e) => return UpdateState::Error(String::from(e)),
     };

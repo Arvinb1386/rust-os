@@ -166,9 +166,6 @@ pub extern "C" fn _start() -> ! {
             net::format_mac(nic.mac),
             if nic.link_up { "UP" } else { "DOWN" }
         ));
-        if let Err(e) = net::dhcp_acquire(interrupts::TIMER_HZ * 2) {
-            serial::_print(format_args!("[WARN] Initial DHCP failed (will retry): {}\n", e));
-        }
     } else if let Some((vid, did)) = nic.unknown_pci {
         serial::_print(format_args!(
             "[WARN] Unsupported network controller {:04x}:{:04x}\n",

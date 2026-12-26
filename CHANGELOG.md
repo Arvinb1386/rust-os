@@ -3,6 +3,18 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.8.0] - 2026-12-26
+### Fixed
+- **Eliminated UI Freezes on Network Operations:** Rewrote `src/net.rs` and `src/updater.rs` as non-blocking tick-driven state machines (`DhcpJob`, `PingJob`, `HttpJob`, `UpdateJob`) and removed blocking DHCP from boot (`src/main.rs`). Moving the mouse, dragging windows, switching apps, and clicking `Cancel` stay responsive while waiting on DHCP, DNS, Ping, TCP connect timeouts, or HTTP downloads.
+
+### Added
+- **Animated Loading UI (`src/gui.rs`):**
+  - 8-dot integer-only rotating spinner (`draw_spinner`) inside busy `DHCP`, `Ping`, `Check`/`Cancel`, and `Download`/`Loading` buttons, next to the NIC status header during DHCP, and in the updater status card.
+  - Smoothly gliding indeterminate progress bar (`draw_indeterminate_bar`) inside the recessed clay status card during `Checking` and `Downloading` states with live stage messages.
+  - Pulsing top-bar `Net` indicator dot while acquiring DHCP lease.
+  - Click-to-cancel support on active `DHCP`, `Ping`, and `Check` operations, plus adaptive `20 FPS` animation refresh cadence when network jobs are active.
+- Built versioned ISO: `build/rust-os-v0.8.0.iso`.
+
 ## [0.7.0] - 2026-12-26
 ### Added
 - **Unified Auto-Detecting NIC Manager (`src/nic.rs`):** Scans all 256 PCI buses for class `0x02` network controllers and automatically loads the matching driver:
