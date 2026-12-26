@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::e1000;
+use crate::nic;
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::serial;
 
@@ -169,7 +169,7 @@ fn tcp_udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, segment: &[u8])
 }
 
 fn send_eth(dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) -> bool {
-    let src_mac = e1000::mac_addr();
+    let src_mac = nic::mac_addr();
     let mut frame = Vec::with_capacity(14 + payload.len().max(46));
     frame.extend_from_slice(&dst_mac);
     frame.extend_from_slice(&src_mac);
@@ -178,11 +178,11 @@ fn send_eth(dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) -> bool {
     while frame.len() < 60 {
         frame.push(0);
     }
-    e1000::send_frame(&frame)
+    nic::send_frame(&frame)
 }
 
 fn send_arp_reply(dst_mac: [u8; 6], dst_ip: [u8; 4], my_ip: [u8; 4]) {
-    let my_mac = e1000::mac_addr();
+    let my_mac = nic::mac_addr();
     let mut pkt = [0u8; 28];
     pkt[0..2].copy_from_slice(&1u16.to_be_bytes()); // Ethernet
     pkt[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
@@ -197,7 +197,7 @@ fn send_arp_reply(dst_mac: [u8; 6], dst_ip: [u8; 4], my_ip: [u8; 4]) {
 }
 
 fn send_arp_request(target_ip: [u8; 4], my_ip: [u8; 4]) {
-    let my_mac = e1000::mac_addr();
+    let my_mac = nic::mac_addr();
     let mut pkt = [0u8; 28];
     pkt[0..2].copy_from_slice(&1u16.to_be_bytes());
     pkt[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
@@ -304,7 +304,7 @@ fn handle_background_frame(frame: &[u8]) {
 /// Polls incoming background packets (ARP replies, ICMP echo requests).
 pub fn poll() {
     for _ in 0..8 {
-        match e1000::recv_frame() {
+        match nic::recv_frame() {
             Some(frame) => handle_background_frame(&frame),
             None => break,
         }
@@ -332,7 +332,7 @@ fn resolve_arp(target_ip: [u8; 4], timeout_ticks: u64) -> Option<[u8; 6]> {
             send_arp_request(target_ip, my_ip);
             last_send = ticks().max(1);
         }
-        while let Some(frame) = e1000::recv_frame() {
+        while let Some(frame) = nic::recv_frame() {
             handle_background_frame(&frame);
         }
         if let Some(mac) = NET.with(|s| s.lookup_arp(target_ip)) {
@@ -454,10 +454,10 @@ fn parse_dhcp_reply(frame: &[u8], expected_xid: u32) -> Option<DhcpReply> {
 
 /// Runs a real DHCP handshake (DISCOVER -> OFFER -> REQUEST -> ACK).
 pub fn dhcp_acquire(timeout_ticks: u64) -> Result<NetConfig, &'static str> {
-    if !e1000::info().present {
-        return Err("No Intel e1000 NIC found");
+    if !nic::info().present {
+        return Err("No supported NIC found");
     }
-    let mac = e1000::mac_addr();
+    let mac = nic::mac_addr();
     let xid = 0x5255_5354u32 ^ (ticks() as u32);
 
     let discover = build_dhcp_packet(xid, mac, 1, None, None);
@@ -466,7 +466,7 @@ pub fn dhcp_acquire(timeout_ticks: u64) -> Result<NetConfig, &'static str> {
     let start = ticks();
     let mut offer: Option<DhcpReply> = None;
     while ticks().saturating_sub(start) < timeout_ticks {
-        if let Some(frame) = e1000::recv_frame() {
+        if let Some(frame) = nic::recv_frame() {
             if let Some(rep) = parse_dhcp_reply(&frame, xid)
                 && rep.msg_type == 2
             {
@@ -485,7 +485,7 @@ pub fn dhcp_acquire(timeout_ticks: u64) -> Result<NetConfig, &'static str> {
 
     let start2 = ticks();
     while ticks().saturating_sub(start2) < timeout_ticks {
-        if let Some(frame) = e1000::recv_frame() {
+        if let Some(frame) = nic::recv_frame() {
             if let Some(rep) = parse_dhcp_reply(&frame, xid)
                 && rep.msg_type == 5
             {
@@ -540,7 +540,7 @@ pub fn ping(target_ip: [u8; 4], timeout_ticks: u64) -> Result<u64, &'static str>
     send_eth(mac, ETHERTYPE_IPV4, &ip_pkt);
 
     while ticks().saturating_sub(t0) < timeout_ticks {
-        if let Some(frame) = e1000::recv_frame() {
+        if let Some(frame) = nic::recv_frame() {
             if frame.len() >= 14 + 20 + 8 {
                 let et = u16::from_be_bytes([frame[12], frame[13]]);
                 if et == ETHERTYPE_IPV4 {
@@ -611,7 +611,7 @@ pub fn resolve_host(host: &str) -> Result<[u8; 4], &'static str> {
 
     let start = ticks();
     while ticks().saturating_sub(start) < TIMER_HZ * 2 {
-        if let Some(frame) = e1000::recv_frame() {
+        if let Some(frame) = nic::recv_frame() {
             if frame.len() >= 14 + 20 + 8 + 12 {
                 let et = u16::from_be_bytes([frame[12], frame[13]]);
                 if et == ETHERTYPE_IPV4 {
@@ -775,7 +775,7 @@ pub fn http_get(url: &str, timeout_ticks: u64) -> Result<HttpResponse, &'static 
     let start = ticks();
     let mut established = false;
     while ticks().saturating_sub(start) < timeout_ticks {
-        if let Some(frame) = e1000::recv_frame() {
+        if let Some(frame) = nic::recv_frame() {
             if let Some((rseq, _rack, flags, _)) = parse_tcp_frame(&frame, dst_ip, port, src_port) {
                 if (flags & TCP_RST) != 0 {
                     return Err("Connection refused");
@@ -819,7 +819,7 @@ pub fn http_get(url: &str, timeout_ticks: u64) -> Result<HttpResponse, &'static 
     let mut raw = Vec::new();
     let mut last_activity = ticks();
     while ticks().saturating_sub(last_activity) < timeout_ticks {
-        if let Some(frame) = e1000::recv_frame() {
+        if let Some(frame) = nic::recv_frame() {
             if let Some((rseq, _rack, flags, data)) = parse_tcp_frame(&frame, dst_ip, port, src_port) {
                 last_activity = ticks();
                 if !data.is_empty() && rseq == ack {

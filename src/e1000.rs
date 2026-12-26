@@ -12,8 +12,17 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::memory;
 use crate::pci::{self, PciDevice};
 
-const INTEL_VENDOR_ID: u16 = 0x8086;
-const E1000_DEVICE_IDS: &[u16] = &[0x100E, 0x100F, 0x10D3, 0x153A, 0x10EA, 0x1004];
+pub const INTEL_VENDOR_ID: u16 = 0x8086;
+pub const E1000_DEVICE_IDS: &[u16] = &[
+    0x100E, // 82540EM (VirtualBox / QEMU default)
+    0x100F, // 82545EM (VMware / VirtualBox Server)
+    0x1004, // 82543GC (VirtualBox T Server)
+    0x1008, 0x1009, 0x1010, 0x1011, 0x1012, 0x1013, 0x1015, 0x1016, 0x1017, 0x1019, 0x101D, 0x101E,
+    0x1026, 0x1075, 0x1076, 0x1077, 0x1079, 0x107C, 0x108B, 0x108C, 0x109A, 0x10B9, 0x10BD, 0x10CC,
+    0x10CE, 0x10D3, // 82574L (QEMU/VMware e1000e)
+    0x10EA, 0x10EB, 0x10EF, 0x10F0, 0x10F5, 0x1502, 0x1503, 0x153A, 0x153B, 0x155A, 0x1559, 0x156F,
+    0x1570, 0x15B7, 0x15B8, 0x15B9, 0x15D7, 0x15D8, 0x15E3,
+];
 
 // e1000 MMIO register offsets
 const REG_CTRL: usize = 0x0000;
@@ -178,11 +187,11 @@ impl E1000State {
     }
 
     fn init_with(&mut self, dev: PciDevice, hhdm_offset: u64) -> bool {
-        let bar0_phys = match pci::read_bar0_mmio(dev) {
+        let bar0_phys = match pci::read_bar_mmio(dev, 0) {
             Some(p) if p != 0 => p,
             _ => return false,
         };
-        pci::enable_mmio_and_bus_master(dev);
+        pci::enable_bus_master(dev);
 
         self.mmio = match memory::map_mmio(bar0_phys, 0x20000, hhdm_offset) {
             Some(addr) => addr,
@@ -420,14 +429,9 @@ pub struct NicInfo {
     pub rx_packets: u64,
 }
 
-pub fn init(hhdm_offset: u64) -> Option<NicInfo> {
-    let dev = pci::find_device(INTEL_VENDOR_ID, E1000_DEVICE_IDS)?;
+pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<NicInfo> {
     let ok = NIC.with(|nic| nic.init_with(dev, hhdm_offset));
-    if ok {
-        Some(info())
-    } else {
-        None
-    }
+    if ok { Some(info()) } else { None }
 }
 
 pub fn info() -> NicInfo {
@@ -443,6 +447,7 @@ pub fn info() -> NicInfo {
     })
 }
 
+#[allow(dead_code)]
 pub fn mac_addr() -> [u8; 6] {
     NIC.with(|nic| nic.mac)
 }

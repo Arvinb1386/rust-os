@@ -23,7 +23,7 @@ MANIFEST = json.dumps({
     "version": VERSION,
     "url": f"http://10.0.2.2:{PORT}/rust-os-v{VERSION}.pkg",
     "sha256": SHA256,
-    "notes": f"Test release v{VERSION} served over Intel e1000 HTTP!",
+    "notes": f"Test release v{VERSION} served over Rust OS HTTP!",
 }, indent=2).encode("utf-8")
 
 

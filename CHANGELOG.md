@@ -3,6 +3,16 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.7.0] - 2026-12-26
+### Added
+- **Unified Auto-Detecting NIC Manager (`src/nic.rs`):** Scans all 256 PCI buses for class `0x02` network controllers and automatically loads the matching driver:
+  - **Intel `e1000` / `e1000e` (`src/e1000.rs`)** — expanded device ID list covering VirtualBox, VMware, QEMU, and desktop adapters.
+  - **AMD `PCnet-PCI II / PCnet-FAST III` (`src/pcnet.rs`)** — default VirtualBox adapter for `Other/Unknown (64-bit)` VMs!
+  - **Realtek `RTL8139` (`src/rtl8139.rs`)** — QEMU, Bochs, and classic Realtek hardware.
+  - **VirtIO-Net Legacy PCI (`src/virtio_net.rs`)** — KVM, Proxmox, and QEMU.
+- **Diagnostics & Hands-Free DHCP:** Displays exact detected driver name or unsupported PCI `vendor:device` ID in `Network & Update`, auto-retries DHCP in the background, and runs DHCP automatically before clicking `Check`.
+- Built versioned ISO: `build/rust-os-v0.7.0.iso`.
+
 ## [0.6.0] - 2026-12-26
 ### Added
 - **PCI Bus Scanner (`src/pci.rs`):** Enumerates PCI devices, reads 32/64-bit MMIO `BAR0`, and enables Bus Mastering / DMA.

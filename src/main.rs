@@ -16,13 +16,17 @@ mod limine;
 mod memory;
 mod mouse;
 mod net;
+mod nic;
 mod pci;
+mod pcnet;
 mod pic;
 mod ramfs;
+mod rtl8139;
 mod serial;
 mod sysinfo;
 mod updater;
 mod version;
+mod virtio_net;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
@@ -150,24 +154,28 @@ pub extern "C" fn _start() -> ! {
     interrupts::enable();
     serial::_print(format_args!("[ OK ] PS/2 keyboard & mouse enabled\n"));
 
-    // Probe PCI for Intel e1000 NIC and attempt DHCP automatically.
-    match e1000::init(hhdm_offset) {
-        Some(nic) => {
-            serial::_print(format_args!(
-                "[ OK ] Intel e1000 NIC at PCI {:02x}:{:02x} (dev={:#06x}, mac={}, link={})\n",
-                nic.pci_bus,
-                nic.pci_slot,
-                nic.device_id,
-                net::format_mac(nic.mac),
-                if nic.link_up { "UP" } else { "DOWN" }
-            ));
-            if let Err(e) = net::dhcp_acquire(interrupts::TIMER_HZ * 2) {
-                serial::_print(format_args!("[WARN] DHCP skipped/failed: {}\n", e));
-            }
+    // Auto-detect any supported Ethernet NIC across all PCI buses and acquire DHCP.
+    let nic = nic::init_auto(hhdm_offset);
+    if nic.present {
+        serial::_print(format_args!(
+            "[ OK ] {} NIC at PCI {:02x}:{:02x} (dev={:#06x}, mac={}, link={})\n",
+            nic.driver_name,
+            nic.pci_bus,
+            nic.pci_slot,
+            nic.device_id,
+            net::format_mac(nic.mac),
+            if nic.link_up { "UP" } else { "DOWN" }
+        ));
+        if let Err(e) = net::dhcp_acquire(interrupts::TIMER_HZ * 2) {
+            serial::_print(format_args!("[WARN] Initial DHCP failed (will retry): {}\n", e));
         }
-        None => {
-            serial::_print(format_args!("[WARN] No Intel e1000 NIC detected on PCI bus.\n"));
-        }
+    } else if let Some((vid, did)) = nic.unknown_pci {
+        serial::_print(format_args!(
+            "[WARN] Unsupported network controller {:04x}:{:04x}\n",
+            vid, did
+        ));
+    } else {
+        serial::_print(format_args!("[WARN] No network controller detected on PCI bus.\n"));
     }
 
     let cpu_vendor = sysinfo::cpu_vendor_string();

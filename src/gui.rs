@@ -19,7 +19,7 @@ use crate::interrupts::{TIMER_HZ, ticks};
 use crate::keyboard::{self, KeyEvent};
 use crate::ramfs::RamFs;
 use crate::updater::{self, UpdateState};
-use crate::{console, e1000, memory, mouse, net, serial, sysinfo, version};
+use crate::{console, memory, mouse, net, nic, serial, sysinfo, version};
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
@@ -843,13 +843,20 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     let mut calc = CalcState::new();
     let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
     let mut update_state = UpdateState::Idle;
-    let mut net_status = if net::config().dhcp_ok {
-        format!("Online ({})", net::format_ip(net::config().ip))
-    } else if e1000::info().present {
-        String::from("NIC ready (click DHCP)")
-    } else {
-        String::from("No Intel e1000 NIC found")
+    let mut net_status = {
+        let st = nic::info();
+        if net::config().dhcp_ok {
+            format!("Online ({})", net::format_ip(net::config().ip))
+        } else if st.present {
+            format!("{} ready (auto-DHCP...)", st.driver_name)
+        } else if let Some((vid, did)) = st.unknown_pci {
+            format!("Unsupported {:04x}:{:04x}", vid, did)
+        } else {
+            String::from("No PCI NIC detected")
+        }
     };
+    let mut dhcp_retries: u8 = 0;
+    let mut last_dhcp_try: u64 = ticks();
 
     let mut menu_open = false;
     let mut dragging: Option<(usize, i32, i32)> = None;
@@ -1191,6 +1198,12 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                             };
                                         }
                                     } else if hit_rect(m.x, m.y, btn_check) {
+                                        if !net::config().dhcp_ok && nic::info().present {
+                                            net_status = match net::dhcp_acquire(TIMER_HZ * 2) {
+                                                Ok(cfg) => format!("DHCP OK: {}", net::format_ip(cfg.ip)),
+                                                Err(e) => format!("DHCP: {}", e),
+                                            };
+                                        }
                                         update_state = updater::check_for_updates(&update_url);
                                     } else if hit_rect(m.x, m.y, btn_dl) {
                                         if let UpdateState::Available(ref manifest) = update_state.clone() {
@@ -1228,6 +1241,19 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
         prev_buttons = m.buttons;
 
         let now = ticks();
+        if !net::config().dhcp_ok
+            && nic::info().present
+            && dhcp_retries < 3
+            && now.saturating_sub(last_dhcp_try) >= TIMER_HZ * 5
+        {
+            last_dhcp_try = now;
+            dhcp_retries += 1;
+            net_status = match net::dhcp_acquire(TIMER_HZ) {
+                Ok(cfg) => format!("Online ({})", net::format_ip(cfg.ip)),
+                Err(e) => format!("DHCP retry {}/3: {}", dhcp_retries, e),
+            };
+            dirty = true;
+        }
         if now.saturating_sub(last_tick) >= TIMER_HZ / 2 {
             last_tick = now;
             dirty = true;
@@ -1259,18 +1285,18 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
             let ram_w = (ram_str.len() * GLYPH_WIDTH) as i32;
             let ram_x = top_power_btn.0 - ram_w - 18;
             comp.fill_circle(
-                ram_x - 52,
+                ram_x - 62,
                 16,
                 4,
                 if net_online { STATUS_SAGE } else { TEXT_DIM },
                 230,
             );
             comp.draw_text(
-                ram_x - 42,
+                ram_x - 52,
                 7,
                 "Net",
                 if net_online { TEXT_PRIMARY } else { TEXT_DIM },
-                ram_x - 6,
+                ram_x - 12,
             );
             comp.draw_text(
                 ram_x,
@@ -1583,20 +1609,23 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                     }
                     WIN_UPDATER => {
                         let card_w = win.w - 40;
-                        let nic = e1000::info();
+                        let nic = nic::info();
                         let cfg = net::config();
 
                         // Network card info well
                         comp.draw_clay_rect(bx, by, card_w, 108, 14, CLAY_TOP, CLAY_BOTTOM, 32, true);
                         let nic_line = if nic.present {
                             format!(
-                                "Intel e1000 (PCI {:02x}:{:02x})  |  {}",
+                                "{} (PCI {:02x}:{:02x})  |  {}",
+                                nic.driver_name,
                                 nic.pci_bus,
                                 nic.pci_slot,
                                 if nic.link_up { "Link UP" } else { "Link DOWN" }
                             )
+                        } else if let Some((vid, did)) = nic.unknown_pci {
+                            format!("Unsupported PCI NIC ({:04x}:{:04x})", vid, did)
                         } else {
-                            String::from("No Intel e1000 adapter detected")
+                            String::from("No PCI network adapter detected")
                         };
                         comp.fill_circle(
                             bx + 18,

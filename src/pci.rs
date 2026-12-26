@@ -1,6 +1,7 @@
-//! Minimal x86_64 PCI Configuration Space scanner (ports 0xCF8 / 0xCFC).
+//! x86_64 PCI Configuration Space scanner (ports 0xCF8 / 0xCFC).
+//! Scans all 256 buses and supports both MMIO and I/O-port BARs.
 
-use crate::io::{inb, outb};
+use alloc::vec::Vec;
 use core::arch::asm;
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
@@ -11,9 +12,10 @@ pub struct PciDevice {
     pub bus: u8,
     pub slot: u8,
     pub func: u8,
-    #[allow(dead_code)]
     pub vendor_id: u16,
     pub device_id: u16,
+    pub class_code: u8,
+    pub subclass: u8,
 }
 
 #[inline]
@@ -56,57 +58,88 @@ pub fn write_u32(bus: u8, slot: u8, func: u8, offset: u8, val: u32) {
     }
 }
 
-/// Scans PCI buses for a matching vendor ID and any device ID from `device_ids`.
-pub fn find_device(vendor: u16, device_ids: &[u16]) -> Option<PciDevice> {
-    // Keep unused imports silent if future byte helpers aren't needed
-    let _ = (inb, outb);
-    for bus in 0..=8u8 {
+/// Enumerates all PCI network controllers (class code 0x02) across all 256 buses.
+pub fn list_network_devices() -> Vec<PciDevice> {
+    let mut found = Vec::new();
+    for bus in 0..=255u8 {
         for slot in 0..32u8 {
             let id = read_u32(bus, slot, 0, 0x00);
-            let v = (id & 0xFFFF) as u16;
-            if v == 0xFFFF {
+            if (id & 0xFFFF) as u16 == 0xFFFF {
                 continue;
             }
             let header = (read_u32(bus, slot, 0, 0x0C) >> 16) as u8;
             let max_func = if (header & 0x80) != 0 { 8u8 } else { 1u8 };
             for func in 0..max_func {
                 let fid = read_u32(bus, slot, func, 0x00);
-                let fv = (fid & 0xFFFF) as u16;
-                let fd = ((fid >> 16) & 0xFFFF) as u16;
-                if fv == vendor && device_ids.contains(&fd) {
-                    return Some(PciDevice {
+                let vendor_id = (fid & 0xFFFF) as u16;
+                if vendor_id == 0xFFFF {
+                    continue;
+                }
+                let device_id = ((fid >> 16) & 0xFFFF) as u16;
+                let class_reg = read_u32(bus, slot, func, 0x08);
+                let class_code = ((class_reg >> 24) & 0xFF) as u8;
+                let subclass = ((class_reg >> 16) & 0xFF) as u8;
+                if class_code == 0x02 {
+                    found.push(PciDevice {
                         bus,
                         slot,
                         func,
-                        vendor_id: fv,
-                        device_id: fd,
+                        vendor_id,
+                        device_id,
+                        class_code,
+                        subclass,
                     });
                 }
             }
         }
     }
-    None
+    found
 }
 
-/// Reads the physical MMIO base address from BAR0 (handles 32-bit and 64-bit BARs).
-pub fn read_bar0_mmio(dev: PciDevice) -> Option<u64> {
-    let bar0 = read_u32(dev.bus, dev.slot, dev.func, 0x10);
-    // Bit 0 == 1 means I/O space, not MMIO
-    if (bar0 & 0x01) != 0 {
+/// Reads a BAR (index 0..=5) physical MMIO base address (supports 32-bit and 64-bit BARs).
+pub fn read_bar_mmio(dev: PciDevice, bar_idx: u8) -> Option<u64> {
+    let offset = 0x10 + bar_idx * 4;
+    let bar = read_u32(dev.bus, dev.slot, dev.func, offset);
+    if (bar & 0x01) != 0 || bar == 0 {
         return None;
     }
-    let bar_type = (bar0 >> 1) & 0x03;
-    let base_low = (bar0 & 0xFFFF_FFF0) as u64;
-    if bar_type == 0x02 {
-        let bar1 = read_u32(dev.bus, dev.slot, dev.func, 0x14) as u64;
-        Some((bar1 << 32) | base_low)
+    let bar_type = (bar >> 1) & 0x03;
+    let base_low = (bar & 0xFFFF_FFF0) as u64;
+    if bar_type == 0x02 && bar_idx < 5 {
+        let bar_hi = read_u32(dev.bus, dev.slot, dev.func, offset + 4) as u64;
+        Some((bar_hi << 32) | base_low)
     } else {
         Some(base_low)
     }
 }
 
-/// Enables PCI Memory Space Access (bit 1) and Bus Mastering / DMA (bit 2).
-pub fn enable_mmio_and_bus_master(dev: PciDevice) {
+/// Reads a BAR (index 0..=5) I/O port base address.
+pub fn read_bar_io(dev: PciDevice, bar_idx: u8) -> Option<u16> {
+    let offset = 0x10 + bar_idx * 4;
+    let bar = read_u32(dev.bus, dev.slot, dev.func, offset);
+    if (bar & 0x01) == 0 {
+        return None;
+    }
+    let port = (bar & 0xFFFC) as u16;
+    if port == 0 {
+        None
+    } else {
+        Some(port)
+    }
+}
+
+/// Finds the first I/O-port BAR on a PCI device.
+pub fn find_io_bar(dev: PciDevice) -> Option<u16> {
+    for i in 0..6u8 {
+        if let Some(p) = read_bar_io(dev, i) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Enables PCI I/O Space (bit 0), Memory Space (bit 1), and Bus Mastering / DMA (bit 2).
+pub fn enable_bus_master(dev: PciDevice) {
     let cmd = read_u32(dev.bus, dev.slot, dev.func, 0x04);
-    write_u32(dev.bus, dev.slot, dev.func, 0x04, cmd | 0x06);
+    write_u32(dev.bus, dev.slot, dev.func, 0x04, cmd | 0x07);
 }
