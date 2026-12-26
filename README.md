@@ -2,15 +2,15 @@
 
 A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-> **Current Version:** `v0.9.0`  
-> **ISO Output:** `build/rust-os-v0.9.0.iso`  
+> **Current Version:** `v0.9.1`  
+> **ISO Output:** `build/rust-os-v0.9.1.iso`  
 > **Repository:** https://github.com/Arvinb1386/rust-os  
 > **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
 
 ---
 
 ## Table of Contents
-1. [Highlights (v0.9.0)](#highlights-v090)
+1. [Highlights (v0.9.1)](#highlights-v091)
 2. [Project Structure](#project-structure)
 3. [Prerequisites](#prerequisites)
 4. [Build & Run (QEMU)](#build--run-qemu)
@@ -23,7 +23,7 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 
 ---
 
-## Highlights (v0.9.0)
+## Highlights (v0.9.1)
 
 - **Pure-GUI Dark Claymorphism + Glassmorphism Desktop:**
   - Direct-to-GUI boot (no text-mode terminal screen on startup).
@@ -67,8 +67,8 @@ rust-os/
 ├── scripts/
 │   └── update_server.py  # Optional local HTTP OTA test server
 ├── build/
-│   └── rust-os-v0.9.0.iso
-├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.9.0)
+│   └── rust-os-v0.9.1.iso
+├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.9.1)
 ├── README.md             # English documentation (this file)
 ├── README.fa.md          # Complete Persian guide
 └── src/
@@ -158,14 +158,14 @@ To test a specific network card in QEMU, pass `-device`:
 3. Allocate at least **512 MiB RAM** (1024 MiB recommended).
 4. Set **Video Memory** to **32–64 MiB** (default works for `1024x768`).
 5. Under **Network → Adapter 1**, keep **NAT** enabled. All default VirtualBox adapters (**PCnet-FAST III**, **PCnet-PCI II**, and **Intel PRO/1000**) are auto-detected.
-6. Attach `build/rust-os-v0.9.0.iso` to the Optical Drive and start the VM.
+6. Attach `build/rust-os-v0.9.1.iso` to the Optical Drive and start the VM.
 7. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
 
 ---
 
 ## Using the Desktop & Built-in Apps
 
-- **Top Status Bar:** Shows `Rust OS v0.9.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
+- **Top Status Bar:** Shows `Rust OS v0.9.1`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
 - **Centered Dock:** Quick toggles for `Apps`, `System`, `Files`, `Editor`, `Calc`, and `Update`.
 - **Window Controls:** Drag titlebar to move, click `●` (grey) to maximize/restore, click `●` (muted rose) to close.
 - **Keyboard Shortcuts:**

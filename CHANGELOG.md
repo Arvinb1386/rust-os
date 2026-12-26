@@ -3,6 +3,15 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.9.1] - 2026-12-26
+### Fixed
+- **Concurrent Network RX Demultiplexer (`src/net.rs`):** Added `pump_rx()` and per-protocol bounded RX queues (`dhcp_rx`, `icmp_rx`, `dns_rx`, `tcp_rx`) so running `DHCP`, `Ping`, and `Check`/`Download` concurrently never drops packets across jobs.
+- **16 MiB Response Cap & Explicit Overflow Error (`src/net.rs`, `src/tls.rs`):** Raised HTTP/HTTPS body limit from `4 MiB` to `16 MiB` and return an explicit error instead of silently truncating oversized payloads.
+- **Real-Hardware Driver & MMIO Safety (`src/memory.rs`, `src/e1000.rs`, `src/pcnet.rs`, `src/rtl8139.rs`):** Split `2 MiB` huge pages in `map_mmio` when mapping uncacheable MMIO BARs; prevent overwriting busy TX descriptors in `e1000`/`pcnet` and active TX buffers in `rtl8139` (`TSD` `OWN` bit).
+- **Updater SemVer & JSON Parser (`src/updater.rs`):** Properly order pre-release tags (`1.0.0-rc1 < 1.0.0`) and parse top-level JSON fields (`tag_name`, `name`, `body`) plus nested `assets` download URLs.
+- **Minor Fixes:** Dynamic kernel heap sizing up to `64 MiB` (`src/memory.rs`), `115200` baud COM1 serial (`src/serial.rs`), shared `NicInfo` in `src/nic.rs`, and UTF-8 safe string slicing (`utf8_floor`/`utf8_ceil`) in `src/gui.rs`.
+- Built versioned ISO: `build/rust-os-v0.9.1.iso`.
+
 ## [0.9.0] - 2026-12-26
 ### Added
 - **Native TLS 1.3 / 1.2 HTTPS Stack (`src/tls.rs`):** Integrated pure-Rust, `no_std` unbuffered `rustls` (`0.23`), `rustls-rustcrypto` (`X25519`, `AES-128/256-GCM`, `ChaCha20-Poly1305`, `P-256`/`P-384`, `Ed25519`, `RSA`), and `webpki-roots` root CA bundle directly inside the kernel—zero external proxy required.
