@@ -14,13 +14,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 
+use crate::fat32::Fat32Volume;
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
+use crate::installer::{InstallJob, InstallState, SetupPayload};
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::keyboard::{self, KeyEvent};
 use crate::net::{DhcpJob, JobPoll, PingJob};
 use crate::ramfs::RamFs;
 use crate::updater::{self, UpdateJob, UpdateState};
-use crate::{console, memory, mouse, net, nic, serial, sysinfo, version};
+use crate::{console, disk, memory, mouse, net, nic, serial, sysinfo, version};
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
@@ -91,7 +93,8 @@ const WIN_FILES: usize = 1;
 const WIN_EDITOR: usize = 2;
 const WIN_CALC: usize = 3;
 const WIN_UPDATER: usize = 4;
-const WIN_COUNT: usize = 5;
+const WIN_INSTALLER: usize = 5;
+const WIN_COUNT: usize = 6;
 
 const CURSOR_H: usize = 18;
 const CURSOR_SPRITE: [&str; CURSOR_H] = [
@@ -790,7 +793,14 @@ fn bring_to_front(order: &mut [usize; WIN_COUNT], target: usize) {
 }
 
 /// Launches the pure-GUI Dark Clay + Glassmorphism desktop (runs forever).
-pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str) -> ! {
+pub fn run(
+    ramfs: &mut RamFs,
+    firmware: &str,
+    cpu_vendor: &str,
+    cpu_brand: &str,
+    setup_payload: SetupPayload,
+    mounted_vol: Option<Fat32Volume>,
+) -> ! {
     let (sw, sh) = match console::screen_size() {
         Some(dims) => dims,
         None => {
@@ -850,6 +860,11 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     let upd_x = (sw_i - upd_w) / 2;
     let upd_y = work_top + (work_h - upd_h) / 2;
 
+    let inst_w = ((usable_w * 54) / 100).clamp(460, 580);
+    let inst_h = 360.min(work_h - 16);
+    let inst_x = (sw_i - inst_w) / 2;
+    let inst_y = work_top + (work_h - inst_h) / 2;
+
     let mut windows = [
         Window {
             id: WIN_SYS,
@@ -901,8 +916,41 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
             saved_rect: None,
             open: false,
         },
+        Window {
+            id: WIN_INSTALLER,
+            title: "Rust OS Setup",
+            x: inst_x,
+            y: inst_y,
+            w: inst_w,
+            h: inst_h,
+            saved_rect: None,
+            open: setup_payload.is_setup_iso,
+        },
     ];
-    let mut order: [usize; WIN_COUNT] = [WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES];
+    let mut order: [usize; WIN_COUNT] = if setup_payload.is_setup_iso {
+        [WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES, WIN_INSTALLER]
+    } else {
+        [WIN_INSTALLER, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES]
+    };
+
+    if let Some(ref vol) = mounted_vol {
+        if let Ok(entries) = vol.list_dir("/") {
+            for ent in entries {
+                if !ent.is_dir && ent.size <= 64 * 1024 {
+                    if let Ok(data) = vol.read_file(&format!("/{}", ent.name)) {
+                        if let Ok(text) = core::str::from_utf8(&data) {
+                            ramfs.write(&ent.name, text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut disks = disk::list();
+    let mut selected_disk: usize = 0;
+    let mut install_job: Option<InstallJob> = None;
+    let mut install_state = InstallState::Idle;
 
     let mut selected_file: usize = 0;
     let mut new_file_counter: usize = 1;
@@ -970,12 +1018,13 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
 
     // Floating control/apps popover above the dock
     let menu_w = 248;
-    let menu_items: [(&str, usize); 7] = [
+    let menu_items: [(&str, usize); 8] = [
         ("System Monitor", 0),
         ("Files", 1),
         ("Text Editor", 2),
         ("Calculator", 3),
         ("Network & Update", 4),
+        ("Setup / Install", 7),
         ("Restart", 5),
         ("Shut Down", 6),
     ];
@@ -1152,6 +1201,10 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                 }
                                 5 => sysinfo::power_reboot(),
                                 6 => sysinfo::power_shutdown(),
+                                7 => {
+                                    windows[WIN_INSTALLER].open = true;
+                                    bring_to_front(&mut order, WIN_INSTALLER);
+                                }
                                 _ => {}
                             }
                         }
@@ -1370,7 +1423,9 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                             }
                                         }
                                     } else if hit_rect(m.x, m.y, btn_dl) {
-                                        if let UpdateState::Available(manifest) = update_state.clone()
+                                        if matches!(update_state, UpdateState::Downloaded { disk_updated: true, .. }) {
+                                            sysinfo::power_reboot();
+                                        } else if let UpdateState::Available(manifest) = update_state.clone()
                                             && !manifest.url.is_empty()
                                         {
                                             match UpdateJob::start_download(manifest) {
@@ -1386,6 +1441,45 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                         pending_check_after_dhcp = false;
                                         update_url = String::from(updater::DEFAULT_MANIFEST_URL);
                                         update_state = UpdateState::Idle;
+                                    }
+                                }
+                                WIN_INSTALLER => {
+                                    let wx = windows[idx].x;
+                                    let wy = windows[idx].y;
+                                    let wh = windows[idx].h;
+                                    let ww = windows[idx].w;
+                                    let list_y = wy + TITLEBAR_H + 56;
+                                    for i in 0..disks.len().min(3) {
+                                        let row = (wx + 24, list_y + (i as i32) * 32, ww - 48, 28);
+                                        if hit_rect(m.x, m.y, row) {
+                                            selected_disk = i;
+                                        }
+                                    }
+                                    let btn_install = (wx + 20, wy + wh - 52, 168, 32);
+                                    let btn_close_live = (wx + 198, wy + wh - 52, 136, 32);
+                                    if hit_rect(m.x, m.y, btn_install) {
+                                        match &install_state {
+                                            InstallState::Done { .. } => sysinfo::power_reboot(),
+                                            InstallState::Installing { .. } => {}
+                                            _ => {
+                                                if let Some(d) = disks.get(selected_disk).cloned() {
+                                                    match InstallJob::start(d, setup_payload) {
+                                                        Ok(job) => {
+                                                            install_job = Some(job);
+                                                            install_state = InstallState::Installing {
+                                                                pct: 4,
+                                                                label: String::from("Preparing disk installation..."),
+                                                            };
+                                                        }
+                                                        Err(e) => install_state = InstallState::Error(String::from(e)),
+                                                    }
+                                                } else {
+                                                    install_state = InstallState::Error(String::from("No writable disk selected"));
+                                                }
+                                            }
+                                        }
+                                    } else if hit_rect(m.x, m.y, btn_close_live) {
+                                        windows[WIN_INSTALLER].open = false;
                                     }
                                 }
                                 _ => {}
@@ -1488,8 +1582,19 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
             }
         }
 
+        if let Some(job) = install_job.as_mut() {
+            let next_st = job.step();
+            let finished = matches!(next_st, InstallState::Done { .. } | InstallState::Error(_));
+            install_state = next_st;
+            if finished {
+                install_job = None;
+                disks = disk::list();
+            }
+            dirty = true;
+        }
+
         if let Some(job) = update_job.as_mut() {
-            if let Some(next_state) = job.step(ramfs) {
+            if let Some(next_state) = job.step(ramfs, mounted_vol.as_ref()) {
                 let done = UpdateJob::is_done_state(&next_state);
                 update_state = next_state;
                 if done {
@@ -1504,6 +1609,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
         let busy_net = dhcp_job.is_some()
             || ping_job.is_some()
             || update_job.is_some()
+            || install_job.is_some()
             || matches!(update_state, UpdateState::Checking(_) | UpdateState::Downloading(_));
         let refresh_interval = if busy_net { TIMER_HZ / 20 } else { TIMER_HZ / 2 };
         if now.saturating_sub(last_tick) >= refresh_interval {
@@ -1999,7 +2105,8 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         }
 
                         let can_dl = matches!(&update_state, UpdateState::Available(m) if !m.url.is_empty());
-                        let dl_highlight = can_dl || is_downloading;
+                        let can_reboot = matches!(update_state, UpdateState::Downloaded { disk_updated: true, .. });
+                        let dl_highlight = can_dl || is_downloading || can_reboot;
                         comp.draw_clay_rect(
                             btn_dl.0,
                             btn_dl.1,
@@ -2014,6 +2121,8 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         if is_downloading {
                             comp.draw_spinner(btn_dl.0 + 20, btn_dl.1 + btn_dl.3 / 2, 6, now, PEARL_TOP);
                             comp.draw_text(btn_dl.0 + 38, btn_dl.1 + 5, "Loading", TEXT_PRIMARY, btn_dl.0 + btn_dl.2 - 6);
+                        } else if can_reboot {
+                            comp.draw_text_centered(btn_dl, "Reboot", STATUS_SAGE);
                         } else {
                             comp.draw_text_centered(
                                 btn_dl,
@@ -2065,28 +2174,104 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                 };
                                 comp.draw_text(bx + 14, sy + 60, hint, TEXT_DIM, bx + card_w - 12);
                             }
-                            UpdateState::Downloaded { version, filename, bytes, verified } => {
+                            UpdateState::Downloaded { version, filename, bytes, verified, disk_updated } => {
                                 comp.draw_text(
                                     bx + 14,
                                     sy + 12,
-                                    &format!("Downloaded v{} ({} bytes)", version.trim_start_matches('v'), bytes),
+                                    &format!("{} v{} ({} bytes)", if *disk_updated { "Installed" } else { "Downloaded" }, version.trim_start_matches('v'), bytes),
                                     STATUS_SAGE,
                                     bx + card_w - 12,
                                 );
                                 comp.draw_text(
                                     bx + 14,
                                     sy + 36,
-                                    &format!("Saved to RamFS: {}  |  SHA-256: {}", filename, if *verified { "OK" } else { "N/A" }),
+                                    &format!("Target: {}  |  SHA-256: {}", filename, if *verified { "OK" } else { "N/A" }),
                                     TEXT_MUTED,
                                     bx + card_w - 12,
                                 );
-                                comp.draw_text(bx + 14, sy + 60, "Open in Files app to inspect package.", TEXT_DIM, bx + card_w - 12);
+                                let foot = if *disk_updated {
+                                    "Kernel flashed to disk! Click Reboot to apply."
+                                } else {
+                                    "Open in Files app to inspect package."
+                                };
+                                comp.draw_text(bx + 14, sy + 60, foot, TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::Error(msg) => {
                                 comp.draw_text(bx + 14, sy + 16, &format!("Error: {}", msg), DOT_CLOSE, bx + card_w - 12);
                                 comp.draw_text(bx + 14, sy + 40, "Check NAT/DNS or verify URL (http/https).", TEXT_DIM, bx + card_w - 12);
                             }
                         }
+                    }
+                    WIN_INSTALLER => {
+                        let card_w = win.w - 40;
+                        let mode_str = if mounted_vol.is_some() && !setup_payload.is_setup_iso {
+                            format!("Installed Mode  |  FAT32 Disk Mounted ({})", version::VERSION_TAG)
+                        } else if setup_payload.ready() {
+                            format!("Setup ISO Ready  |  Install {} to Hard Disk", version::VERSION_TAG)
+                        } else {
+                            String::from("Boot from Setup ISO to install Rust OS to disk.")
+                        };
+                        comp.draw_text(bx, by, &mode_str, TEXT_PRIMARY, max_x);
+
+                        // Disk list well
+                        let list_y = by + 30;
+                        let list_h = 114;
+                        comp.draw_recessed_well(bx, list_y, card_w, list_h, 12);
+                        if disks.is_empty() {
+                            comp.draw_text(bx + 14, list_y + 18, "No writable SATA/IDE disk detected.", DOT_CLOSE, bx + card_w - 12);
+                            comp.draw_text(bx + 14, list_y + 44, "Attach a virtual hard disk (>= 64 MiB).", TEXT_DIM, bx + card_w - 12);
+                        } else {
+                            for (i, d) in disks.iter().take(3).enumerate() {
+                                let row = (bx + 6, list_y + 8 + (i as i32) * 32, card_w - 12, 28);
+                                let sel = i == selected_disk;
+                                if sel {
+                                    comp.draw_clay_rect(row.0, row.1, row.2, row.3, 8, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 40, false);
+                                }
+                                let line = format!("Disk {}: {} | {} ({} MiB)", d.id, d.driver, d.model, d.size_mib);
+                                comp.draw_text(row.0 + 10, row.1 + 4, &line, if sel { TEXT_PRIMARY } else { TEXT_MUTED }, row.0 + row.2 - 8);
+                            }
+                        }
+
+                        // Status / Progress well
+                        let sy = list_y + list_h + 14;
+                        let sh_card = (win.y + win.h - 66 - sy).max(66);
+                        comp.draw_recessed_well(bx, sy, card_w, sh_card, 12);
+                        match &install_state {
+                            InstallState::Idle => {
+                                comp.draw_text(bx + 14, sy + 14, "Formats selected disk as MBR + FAT32 (UEFI + BIOS).", TEXT_MUTED, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 38, "Copies Limine bootloader and Rust OS kernel.", TEXT_DIM, bx + card_w - 12);
+                            }
+                            InstallState::Installing { pct, label } => {
+                                comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
+                                comp.draw_text(bx + 36, sy + 10, &format!("Installing... {}%", pct), PEARL_TOP, bx + card_w - 12);
+                                comp.draw_progress_bar(bx + 14, sy + 38, card_w - 28, 12, *pct);
+                                comp.draw_text(bx + 14, sy + 56, label, TEXT_DIM, bx + card_w - 12);
+                            }
+                            InstallState::Done { disk_id, size_mib } => {
+                                comp.draw_text(bx + 14, sy + 14, &format!("Installed to Disk {} ({} MiB)!", disk_id, size_mib), STATUS_SAGE, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 38, "Eject Setup ISO & click Reboot to boot from disk.", TEXT_MUTED, bx + card_w - 12);
+                            }
+                            InstallState::Error(msg) => {
+                                comp.draw_text(bx + 14, sy + 16, &format!("Setup Error: {}", msg), DOT_CLOSE, bx + card_w - 12);
+                            }
+                        }
+
+                        // Action buttons
+                        let btn_install = (win.x + 20, win.y + win.h - 52, 168, 32);
+                        let btn_close_live = (win.x + 198, win.y + win.h - 52, 136, 32);
+                        let is_busy = matches!(install_state, InstallState::Installing { .. });
+                        let is_done = matches!(install_state, InstallState::Done { .. });
+                        comp.draw_clay_rect(btn_install.0, btn_install.1, btn_install.2, btn_install.3, 11, PEARL_TOP, PEARL_BOT, 90, true);
+                        if is_busy {
+                            comp.draw_spinner(btn_install.0 + 20, btn_install.1 + btn_install.3 / 2, 6, now, TEXT_DARK);
+                            comp.draw_text(btn_install.0 + 36, btn_install.1 + 6, "Installing", TEXT_DARK, btn_install.0 + btn_install.2 - 6);
+                        } else if is_done {
+                            comp.draw_text_centered(btn_install, "Reboot Now", TEXT_DARK);
+                        } else {
+                            comp.draw_text_centered(btn_install, "Install OS", TEXT_DARK);
+                        }
+                        comp.draw_clay_rect(btn_close_live.0, btn_close_live.1, btn_close_live.2, btn_close_live.3, 11, CLAY_TOP, CLAY_BOTTOM, 32, true);
+                        comp.draw_text_centered(btn_close_live, "Use Live", TEXT_MUTED);
                     }
                     _ => {}
                 }
@@ -2133,7 +2318,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                 for (i, &(label, _)) in menu_items.iter().enumerate() {
                     let iy = menu_y + 42 + (i as i32) * menu_item_h;
                     let item_rect = (menu_x + 10, iy, menu_w - 20, menu_item_h - 4);
-                    if i == 5 {
+                    if i == 6 {
                         comp.draw_hline(menu_x + 18, iy - 2, menu_w - 36, DIVIDER, 130);
                     }
                     if hit_rect(m.x, m.y, item_rect) {
@@ -2143,7 +2328,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         menu_x + 22,
                         iy + 4,
                         label,
-                        if i == 6 { DOT_CLOSE } else { TEXT_PRIMARY },
+                        if i == 7 { DOT_CLOSE } else { TEXT_PRIMARY },
                         menu_x + menu_w - 14,
                     );
                 }

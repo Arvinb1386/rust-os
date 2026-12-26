@@ -58,8 +58,8 @@ pub fn write_u32(bus: u8, slot: u8, func: u8, offset: u8, val: u32) {
     }
 }
 
-/// Enumerates all PCI network controllers (class code 0x02) across all 256 buses.
-pub fn list_network_devices() -> Vec<PciDevice> {
+/// Enumerates all PCI devices matching a given class code across all 256 buses.
+pub fn list_devices_by_class(target_class: u8) -> Vec<PciDevice> {
     let mut found = Vec::new();
     for bus in 0..=255u8 {
         for slot in 0..32u8 {
@@ -79,7 +79,7 @@ pub fn list_network_devices() -> Vec<PciDevice> {
                 let class_reg = read_u32(bus, slot, func, 0x08);
                 let class_code = ((class_reg >> 24) & 0xFF) as u8;
                 let subclass = ((class_reg >> 16) & 0xFF) as u8;
-                if class_code == 0x02 {
+                if class_code == target_class {
                     found.push(PciDevice {
                         bus,
                         slot,
@@ -94,6 +94,16 @@ pub fn list_network_devices() -> Vec<PciDevice> {
         }
     }
     found
+}
+
+/// Enumerates all PCI network controllers (class code 0x02) across all 256 buses.
+pub fn list_network_devices() -> Vec<PciDevice> {
+    list_devices_by_class(0x02)
+}
+
+/// Enumerates all PCI mass storage controllers (class code 0x01) across all 256 buses.
+pub fn list_storage_devices() -> Vec<PciDevice> {
+    list_devices_by_class(0x01)
 }
 
 /// Reads a BAR (index 0..=5) physical MMIO base address (supports 32-bit and 64-bit BARs).

@@ -1,0 +1,159 @@
+//! Step-by-step Rust OS Setup Installer (writes MBR + Limine BIOS/UEFI + FAT32 + Kernel to disk).
+
+use alloc::format;
+use alloc::string::String;
+
+use crate::disk::{self, DiskInfo};
+use crate::fat32::{self, Fat32Volume};
+use crate::version;
+
+#[derive(Clone, Copy)]
+pub struct SetupPayload {
+    pub is_setup_iso: bool,
+    pub kernel_elf: &'static [u8],
+    pub bootx64_efi: &'static [u8],
+    pub limine_bios_sys: &'static [u8],
+    pub limine_hdd_boot: &'static [u8],
+}
+
+impl SetupPayload {
+    pub const fn empty() -> Self {
+        Self {
+            is_setup_iso: false,
+            kernel_elf: &[],
+            bootx64_efi: &[],
+            limine_bios_sys: &[],
+            limine_hdd_boot: &[],
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.is_setup_iso
+            && !self.kernel_elf.is_empty()
+            && !self.bootx64_efi.is_empty()
+            && !self.limine_bios_sys.is_empty()
+            && !self.limine_hdd_boot.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum InstallState {
+    Idle,
+    Installing {
+        pct: usize,
+        label: String,
+    },
+    Done {
+        disk_id: usize,
+        size_mib: u64,
+    },
+    Error(String),
+}
+
+pub struct InstallJob {
+    disk: DiskInfo,
+    payload: SetupPayload,
+    stage: u8,
+    vol: Option<Fat32Volume>,
+}
+
+impl InstallJob {
+    pub fn start(disk: DiskInfo, payload: SetupPayload) -> Result<Self, &'static str> {
+        if !payload.ready() {
+            return Err("Setup payload modules missing (boot from Setup ISO)");
+        }
+        Ok(Self {
+            disk,
+            payload,
+            stage: 0,
+            vol: None,
+        })
+    }
+
+    pub fn step(&mut self) -> InstallState {
+        match self.stage {
+            0 => {
+                self.stage = 1;
+                InstallState::Installing {
+                    pct: 8,
+                    label: format!("Formatting {} ({} MiB) as FAT32...", self.disk.model, self.disk.size_mib),
+                }
+            }
+            1 => {
+                match fat32::format_mbr_fat32(
+                    self.disk.id,
+                    self.disk.sectors,
+                    Some(self.payload.limine_hdd_boot),
+                ) {
+                    Ok(v) => {
+                        self.vol = Some(v);
+                        self.stage = 2;
+                        InstallState::Installing {
+                            pct: 25,
+                            label: String::from("Installing UEFI bootloader (/EFI/BOOT/BOOTX64.EFI)..."),
+                        }
+                    }
+                    Err(e) => InstallState::Error(String::from(e)),
+                }
+            }
+            2 => {
+                let Some(vol) = self.vol.as_ref() else {
+                    return InstallState::Error(String::from("Volume not formatted"));
+                };
+                if let Err(e) = vol.write_file("/EFI/BOOT/BOOTX64.EFI", self.payload.bootx64_efi) {
+                    return InstallState::Error(String::from(e));
+                }
+                self.stage = 3;
+                InstallState::Installing {
+                    pct: 45,
+                    label: String::from("Installing BIOS bootloader (/boot/limine/limine-bios.sys)..."),
+                }
+            }
+            3 => {
+                let Some(vol) = self.vol.as_ref() else {
+                    return InstallState::Error(String::from("Volume not formatted"));
+                };
+                if let Err(e) = vol.write_file("/boot/limine/limine-bios.sys", self.payload.limine_bios_sys) {
+                    return InstallState::Error(String::from(e));
+                }
+                let conf = format!(
+                    "timeout: 0\n\n/Rust OS {}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
+                    version::VERSION_TAG
+                );
+                if let Err(e) = vol.write_file("/boot/limine/limine.conf", conf.as_bytes()) {
+                    return InstallState::Error(String::from(e));
+                }
+                self.stage = 4;
+                InstallState::Installing {
+                    pct: 65,
+                    label: format!("Copying kernel ELF ({} KiB) to /boot/kernel...", self.payload.kernel_elf.len() / 1024),
+                }
+            }
+            4 => {
+                let Some(vol) = self.vol.as_ref() else {
+                    return InstallState::Error(String::from("Volume not formatted"));
+                };
+                if let Err(e) = vol.write_file("/boot/kernel", self.payload.kernel_elf) {
+                    return InstallState::Error(String::from(e));
+                }
+                let readme = format!(
+                    "Welcome to Rust OS {} (Installed on Disk)!\n\
+                     This file lives on your writable FAT32 hard disk.\n\
+                     Updates downloaded in the Update app replace /boot/kernel directly.\n",
+                    version::VERSION_TAG
+                );
+                let _ = vol.write_file("/readme.txt", readme.as_bytes());
+                let _ = disk::flush(self.disk.id);
+                self.stage = 5;
+                InstallState::Done {
+                    disk_id: self.disk.id,
+                    size_mib: self.disk.size_mib,
+                }
+            }
+            _ => InstallState::Done {
+                disk_id: self.disk.id,
+                size_mib: self.disk.size_mib,
+            },
+        }
+    }
+}

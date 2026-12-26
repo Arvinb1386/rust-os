@@ -1,0 +1,13 @@
+{
+  "tag_name": "v0.10.0",
+  "name": "Rust OS v0.10.0 (Setup ISO + Disk OTA)",
+  "body": "Setup-only ISO installer, AHCI/IDE + FAT32 disk support, and persistent /boot/kernel OTA updates.",
+  "assets": [
+    {
+      "name": "rust-os-v0.10.0-kernel.elf",
+      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.10.0-kernel.elf",
+      "sha256": "70e4f161c6e2dea5cb8863bc30427124de9a882c3802bee677c69bc1ac0e7215",
+      "size": 2134456
+    }
+  ]
+}

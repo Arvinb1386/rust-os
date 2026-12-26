@@ -21,7 +21,8 @@ iso: kernel
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp -v $(KERNEL_ELF) $(ISO_ROOT)/boot/kernel
-	printf 'timeout: 0\n\n/Rust OS v$(VERSION)\n    protocol: limine\n    path: boot():/boot/kernel\n' > $(ISO_ROOT)/boot/limine/limine.conf
+	python3 -c 'import struct,subprocess,os; img="/tmp/limine_mbr_tpl.img"; open(img,"wb").truncate(32*1024*1024); f=open(img,"r+b"); f.seek(0x1BE); f.write(struct.pack("<B3sB3sII",0x80,b"\xfe\xff\xff",0x0C,b"\xfe\xff\xff",2048,63488)); f.seek(0x1FE); f.write(b"\x55\xAA"); f.close(); subprocess.run(["mformat","-i",img+"@@1048576","-F","::"],check=True); subprocess.run(["./$(LIMINE_DIR)/limine","bios-install",img],check=True); open("$(ISO_ROOT)/boot/limine/limine-hdd-boot.bin","wb").write(open(img,"rb").read(64*512)); os.remove(img)'
+	printf 'timeout: 0\n\n/Rust OS v$(VERSION) Setup\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: setup=1\n    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n    module_string: bootx64.efi\n    module_path: boot():/boot/limine/limine-bios.sys\n    module_string: limine-bios.sys\n    module_path: boot():/boot/limine/limine-hdd-boot.bin\n    module_string: limine-hdd-boot.bin\n' > $(ISO_ROOT)/boot/limine/limine.conf
 	cp -v $(LIMINE_DIR)/limine-bios.sys \
 	      $(LIMINE_DIR)/limine-bios-cd.bin \
 	      $(LIMINE_DIR)/limine-uefi-cd.bin \
@@ -35,7 +36,7 @@ iso: kernel
 		-efi-boot-part --efi-boot-image --protective-msdos-label \
 		$(ISO_ROOT) -o $(ISO_NAME)
 	./$(LIMINE_DIR)/limine bios-install $(ISO_NAME)
-	@echo "Built versioned ISO: $(ISO_NAME)"
+	@echo "Built Setup ISO: $(ISO_NAME)"
 
 $(OVMF_VARS):
 	mkdir -p build

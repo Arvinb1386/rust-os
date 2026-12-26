@@ -4,11 +4,14 @@
 extern crate alloc;
 
 mod console;
+mod disk;
 mod e1000;
+mod fat32;
 mod font;
 mod framebuffer;
 mod gdt;
 mod gui;
+mod installer;
 mod interrupts;
 mod io;
 mod keyboard;
@@ -35,9 +38,9 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 
 use limine::{
-    BaseRevision, BootloaderInfoRequest, FIRMWARE_EFI32, FIRMWARE_EFI64, FIRMWARE_X86_BIOS,
-    FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest, RequestsEndMarker,
-    RequestsStartMarker,
+    BaseRevision, BootloaderInfoRequest, ExecutableFileRequest, FIRMWARE_EFI32, FIRMWARE_EFI64,
+    FIRMWARE_X86_BIOS, FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest,
+    ModuleRequest, RequestsEndMarker, RequestsStartMarker,
 };
 
 #[used]
@@ -67,6 +70,14 @@ static MEMMAP_REQUEST: MemmapRequest = MemmapRequest::default();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static FRAMEBUFFER_REQUEST: FramebufferRequest = FramebufferRequest::default();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static EXECUTABLE_FILE_REQUEST: ExecutableFileRequest = ExecutableFileRequest::default();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULE_REQUEST: ModuleRequest = ModuleRequest::default();
 
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
@@ -183,11 +194,49 @@ pub extern "C" fn _start() -> ! {
         serial::_print(format_args!("[WARN] No network controller detected on PCI bus.\n"));
     }
 
+    // Probe writable hard disks (AHCI SATA + ATA IDE) and mount FAT32 if installed.
+    let disks = disk::init(hhdm_offset);
+    let mut setup_payload = installer::SetupPayload::empty();
+    if let Some(exec_resp) = EXECUTABLE_FILE_REQUEST.response()
+        && let Some(exec_file) = exec_resp.data.file()
+    {
+        setup_payload.kernel_elf = exec_file.bytes();
+        let cmdline = exec_file.cmdline();
+        if cmdline.contains("setup=1") || exec_file.media_type == 1 {
+            setup_payload.is_setup_iso = true;
+        }
+    }
+    if let Some(mod_resp) = MODULE_REQUEST.response() {
+        for m in mod_resp.data.modules() {
+            match m.cmdline() {
+                "bootx64.efi" => setup_payload.bootx64_efi = m.bytes(),
+                "limine-bios.sys" => setup_payload.limine_bios_sys = m.bytes(),
+                "limine-hdd-boot.bin" => setup_payload.limine_hdd_boot = m.bytes(),
+                _ => {}
+            }
+        }
+        if !setup_payload.bootx64_efi.is_empty() {
+            setup_payload.is_setup_iso = true;
+        }
+    }
+
+    let mut mounted_vol = None;
+    for d in &disks {
+        if let Ok(vol) = fat32::mount(d.id) {
+            serial::_print(format_args!(
+                "[ OK ] FAT32 mounted on Disk {} ({} MiB)\n",
+                d.id, d.size_mib
+            ));
+            mounted_vol = Some(vol);
+            break;
+        }
+    }
+
     let cpu_vendor = sysinfo::cpu_vendor_string();
     let cpu_brand = sysinfo::cpu_brand_string();
 
     // Launch straight into the Dark Clay + Glassmorphism desktop!
-    gui::run(&mut ramfs, fw, cpu_vendor, &cpu_brand);
+    gui::run(&mut ramfs, fw, cpu_vendor, &cpu_brand, setup_payload, mounted_vol);
 }
 
 #[panic_handler]

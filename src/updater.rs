@@ -3,13 +3,14 @@
 use alloc::format;
 use alloc::string::String;
 
+use crate::fat32::Fat32Volume;
 use crate::interrupts::TIMER_HZ;
 use crate::net::{HttpJob, HttpResponse, JobPoll};
 use crate::ramfs::RamFs;
 use crate::version;
 
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://api.github.com/repos/Arvinb1386/rust-os/releases/latest";
+    "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/latest.json";
 
 #[derive(Clone, Debug)]
 pub struct UpdateManifest {
@@ -31,6 +32,7 @@ pub enum UpdateState {
         filename: String,
         bytes: usize,
         verified: bool,
+        disk_updated: bool,
     },
     Error(String),
 }
@@ -52,11 +54,15 @@ impl UpdateJob {
         if manifest.url.is_empty() {
             return Err("Release has no downloadable asset");
         }
-        let http = HttpJob::start(&manifest.url, TIMER_HZ * 15)?;
+        let http = HttpJob::start(&manifest.url, TIMER_HZ * 30)?;
         Ok(Self::Download { manifest, http })
     }
 
-    pub fn step(&mut self, ramfs: &mut RamFs) -> Option<UpdateState> {
+    pub fn step(
+        &mut self,
+        ramfs: &mut RamFs,
+        mounted_vol: Option<&Fat32Volume>,
+    ) -> Option<UpdateState> {
         match self {
             Self::Check(http) => match http.step() {
                 JobPoll::Pending(stage) => Some(UpdateState::Checking(stage)),
@@ -64,7 +70,7 @@ impl UpdateJob {
             },
             Self::Download { manifest, http } => match http.step() {
                 JobPoll::Pending(stage) => Some(UpdateState::Downloading(stage)),
-                JobPoll::Done(res) => Some(finish_download(manifest, res, ramfs)),
+                JobPoll::Done(res) => Some(finish_download(manifest, res, ramfs, mounted_vol)),
             },
         }
     }
@@ -276,6 +282,7 @@ fn finish_download(
     manifest: &UpdateManifest,
     res: Result<HttpResponse, String>,
     ramfs: &mut RamFs,
+    mounted_vol: Option<&Fat32Volume>,
 ) -> UpdateState {
     let resp = match res {
         Ok(r) => r,
@@ -295,21 +302,48 @@ fn finish_download(
         false
     };
 
-    let filename = format!("update-v{}.txt", manifest.version.trim_start_matches('v'));
+    let ver_clean = manifest.version.trim_start_matches('v');
+    let is_elf = resp.body.len() > 64 && &resp.body[0..4] == b"\x7fELF";
+
+    if is_elf {
+        if let Some(vol) = mounted_vol {
+            if let Err(e) = vol.write_file("/boot/kernel", &resp.body) {
+                return UpdateState::Error(format!("Disk write error: {}", e));
+            }
+            let conf = format!(
+                "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
+                ver_clean
+            );
+            if let Err(e) = vol.write_file("/boot/limine/limine.conf", conf.as_bytes()) {
+                return UpdateState::Error(format!("Config write error: {}", e));
+            }
+            return UpdateState::Downloaded {
+                version: manifest.version.clone(),
+                filename: String::from("/boot/kernel (Disk)"),
+                bytes: resp.body.len(),
+                verified,
+                disk_updated: true,
+            };
+        }
+    }
+
+    let filename = format!("update-v{}.txt", ver_clean);
     let report = format!(
         "Rust OS Update Package v{}\n\
          Source   : {}\n\
          Size     : {} bytes\n\
          SHA-256  : {}\n\
-         Verified : {}\n\n\
+         Verified : {}\n\
+         ELF      : {}\n\n\
          Notes:\n{}\n\n\
-         Note: Booted from read-only ISO.\n\
-         Disk flashing requires a writable HDD image.\n",
-        manifest.version.trim_start_matches('v'),
+         Note: Booted from live ISO or no writable FAT32 disk mounted.\n\
+         Install Rust OS to disk first to enable persistent Reboot updates.\n",
+        ver_clean,
         manifest.url,
         resp.body.len(),
         digest,
         if verified { "YES" } else { "SKIPPED (no hash)" },
+        if is_elf { "YES" } else { "NO (package)" },
         manifest.notes
     );
     ramfs.write(&filename, &report);
@@ -319,6 +353,7 @@ fn finish_download(
         filename,
         bytes: resp.body.len(),
         verified,
+        disk_updated: false,
     }
 }
 

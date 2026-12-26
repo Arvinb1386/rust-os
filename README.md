@@ -2,15 +2,15 @@
 
 A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-> **Current Version:** `v0.9.1`  
-> **ISO Output:** `build/rust-os-v0.9.1.iso`  
+> **Current Version:** `v0.10.0`  
+> **Setup ISO Output:** `build/rust-os-v0.10.0.iso`  
 > **Repository:** https://github.com/Arvinb1386/rust-os  
 > **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
 
 ---
 
 ## Table of Contents
-1. [Highlights (v0.9.1)](#highlights-v091)
+1. [Highlights (v0.10.0)](#highlights-v0100)
 2. [Project Structure](#project-structure)
 3. [Prerequisites](#prerequisites)
 4. [Build & Run (QEMU)](#build--run-qemu)
@@ -23,7 +23,13 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 
 ---
 
-## Highlights (v0.9.1)
+## Highlights (v0.10.0)
+
+- **Setup-Only ISO & Persistent Hard-Disk Installation (`src/disk.rs`, `src/fat32.rs`, `src/installer.rs`):**
+  - `build/rust-os-v0.10.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
+  - Includes AHCI SATA + ATA/IDE PIO disk drivers and a pure-Rust MBR + FAT32 (with VFAT LFN) formatter & filesystem.
+  - Installs **Limine UEFI + BIOS** bootloaders, `/boot/kernel`, and `/boot/limine/limine.conf` onto a virtual hard disk (`>= 64 MiB`).
+  - Once installed, eject the ISO and boot directly from the hard disk; **Network & Update** flashes new ELF kernels directly to `/boot/kernel` on disk and provides a **`Reboot`** button to apply updates across restarts.
 
 - **Pure-GUI Dark Claymorphism + Glassmorphism Desktop:**
   - Direct-to-GUI boot (no text-mode terminal screen on startup).
@@ -158,14 +164,15 @@ To test a specific network card in QEMU, pass `-device`:
 3. Allocate at least **512 MiB RAM** (1024 MiB recommended).
 4. Set **Video Memory** to **32–64 MiB** (default works for `1024x768`).
 5. Under **Network → Adapter 1**, keep **NAT** enabled. All default VirtualBox adapters (**PCnet-FAST III**, **PCnet-PCI II**, and **Intel PRO/1000**) are auto-detected.
-6. Attach `build/rust-os-v0.9.1.iso` to the Optical Drive and start the VM.
-7. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
+6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.10.0.iso` to the Optical Drive, and start the VM.
+7. In the **Rust OS Setup** window, select the hard disk and click **Install OS**. Once complete, eject the ISO from the Optical Drive and click **Reboot Now** to boot directly from the hard disk.
+8. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
 
 ---
 
 ## Using the Desktop & Built-in Apps
 
-- **Top Status Bar:** Shows `Rust OS v0.9.1`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
+- **Top Status Bar:** Shows `Rust OS v0.10.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
 - **Centered Dock:** Quick toggles for `Apps`, `System`, `Files`, `Editor`, `Calc`, and `Update`.
 - **Window Controls:** Drag titlebar to move, click `●` (grey) to maximize/restore, click `●` (muted rose) to close.
 - **Keyboard Shortcuts:**
@@ -195,10 +202,10 @@ Click **Check**. Rust OS performs a real **TLS 1.3 / 1.2** handshake verified ag
 If you want to test full manifest → download → SHA-256 verification locally (even offline):
 
 ```bash
-python3 scripts/update_server.py 8000 0.9.1
+python3 scripts/update_server.py 8000 0.10.1 target/x86_64-unknown-none/release/kernel
 ```
 
-Then type `http://10.0.2.2:8000/latest.json` into the **Update** window URL well, click **Check**, and click **Download**.
+Then type `http://10.0.2.2:8000/latest.json` into the **Update** window URL well, click **Check**, and click **Download**. When booted from an installed hard disk, `/boot/kernel` is flashed on disk and a **Reboot** button appears.
 
 ---
 
@@ -218,8 +225,7 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 |---|---|---|
 | `PANIC: limine: This CPU does not support 64-bit mode` | VirtualBox VM configured as 32-bit | Switch VM **Version** to `Other/Unknown (64-bit)` and enable VT-x/AMD-V. |
 | `Error: TLS: invalid peer certificate: UnknownIssuer` | Corporate/VPN/sandbox MITM proxy CA is intercepting TLS | Disable TLS interception or test on a direct NAT connection; production builds trust standard `webpki-roots`. |
-| `Error: HTTP 403` from `api.github.com` | Unauthenticated GitHub API rate limit (60 req/hr per IP) | Wait for the IP rate limit to reset, or use `scripts/update_server.py` locally. |
-| `Error: TCP connect timeout` on `10.0.2.2:8000` | No server is listening on host port `8000` | Run `python3 scripts/update_server.py 8000 0.9.1`, or click **Reset** to restore the GitHub HTTPS URL. |
+| `Error: TCP connect timeout` on `10.0.2.2:8000` | No server is listening on host port `8000` | Run `python3 scripts/update_server.py 8000 0.10.1`, or click **Reset** to restore the GitHub raw manifest URL. |
 | VirtualBox BIOS resolution looks smaller (`1024x768`) | Standard BIOS mode default | Enable **System → Enable EFI** in VirtualBox for `1280x800`. |
 | `rust-os` shows `Unsupported PCI NIC (xxxx:yyyy)` | Virtual adapter is not one of the 4 implemented drivers | Switch VirtualBox Network Adapter Type to `PCnet-FAST III` or `Intel PRO/1000 MT Desktop`. |
 
@@ -227,8 +233,8 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 
 ## Known Limitations & Roadmap
 
-- **Read-only ISO storage:** Because the OS boots from a read-only ISO image, downloaded OTA packages are staged in `RamFS` (volatile RAM) and are not flashed to disk across reboots.
 - **ASCII-only font:** `src/font.rs` (`DejaVu Sans Mono 10x20`) currently renders ASCII `0x20..=0x7E`; non-ASCII release notes are filtered to ASCII cleanly.
+- **Persistent user files:** Installing to disk creates a writable MBR + FAT32 volume (`/readme.txt`, `/boot/kernel`), while **Files** / **Editor** currently sync `/` text files at boot and stage edits in `RamFS`.
 - **Future ideas:**
   - `AHCI/SATA` or `IDE` disk driver + `FAT32`/`ext2` filesystem for persistent files and real on-disk self-updates.
   - Preemptive multitasking and user-space (Ring 3) processes.

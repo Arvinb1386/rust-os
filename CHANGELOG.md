@@ -3,6 +3,18 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.10.0] - 2026-12-26
+### Added
+- **Setup-Only ISO & On-Disk OS Installer (`src/installer.rs`, `src/gui.rs`, `Makefile`):**
+  - `build/rust-os-v0.10.0.iso` now boots strictly as the **Rust OS Setup** installer (`cmdline: setup=1`) carrying the kernel ELF and Limine UEFI/BIOS payloads via Limine `ModuleRequest`.
+  - Added **Rust OS Setup** GUI window (`WIN_INSTALLER`) to select a detected hard disk, format it as MBR + FAT32 (with Limine BIOS + UEFI bootloaders), write `/boot/kernel`, `/boot/limine/limine.conf`, and `/readme.txt`, and reboot into the installed OS.
+- **Unified Storage Driver & Pure-Rust FAT32 Filesystem (`src/disk.rs`, `src/fat32.rs`):**
+  - Added AHCI SATA and ATA/IDE PIO disk drivers (automatically skipping ATAPI optical drives).
+  - Implemented MBR partition formatting and read/write FAT32 with VFAT Long File Names (LFN).
+- **Persistent On-Disk Kernel OTA & Reboot (`src/updater.rs`, `src/gui.rs`, `scripts/update_server.py`):**
+  - Switched `DEFAULT_MANIFEST_URL` to `https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/latest.json` (no API rate limits).
+  - Downloading an ELF kernel binary (`\x7FELF`) when booted from an installed FAT32 disk flashes `/boot/kernel` and `/boot/limine/limine.conf` directly on disk and reveals a **`Reboot`** button in the Updater window.
+
 ## [0.9.1] - 2026-12-26
 ### Fixed
 - **Concurrent Network RX Demultiplexer (`src/net.rs`):** Added `pump_rx()` and per-protocol bounded RX queues (`dhcp_rx`, `icmp_rx`, `dns_rx`, `tcp_rx`) so running `DHCP`, `Ping`, and `Check`/`Download` concurrently never drops packets across jobs.

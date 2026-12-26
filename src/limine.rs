@@ -270,3 +270,100 @@ impl FramebufferRequest {
         Self::new([0x9d5827dcd881dd75, 0xa3148604f6fab11b], 0)
     }
 }
+
+// --- Executable File & Modules ---
+#[repr(C)]
+pub struct LimineUuid {
+    pub a: u32,
+    pub b: u16,
+    pub c: u16,
+    pub d: [u8; 8],
+}
+
+#[repr(C)]
+pub struct LimineFile {
+    pub revision: u64,
+    pub address: *const u8,
+    pub size: u64,
+    pub path: *const c_char,
+    pub string: *const c_char,
+    pub media_type: u32,
+    pub unused: u32,
+    pub tftp_ipv4: [u8; 4],
+    pub tftp_port: u32,
+    pub partition_index: u32,
+    pub mbr_disk_id: u32,
+    pub gpt_disk_uuid: LimineUuid,
+    pub gpt_part_uuid: LimineUuid,
+    pub part_uuid: LimineUuid,
+}
+
+impl LimineFile {
+    pub fn bytes(&self) -> &'static [u8] {
+        if self.address.is_null() || self.size == 0 {
+            &[]
+        } else {
+            unsafe { core::slice::from_raw_parts(self.address, self.size as usize) }
+        }
+    }
+
+    pub fn cmdline(&self) -> &str {
+        if self.string.is_null() {
+            ""
+        } else {
+            unsafe { CStr::from_ptr(self.string).to_str().unwrap_or("") }
+        }
+    }
+}
+
+#[repr(C)]
+pub struct ExecutableFileData {
+    pub executable_file: *const LimineFile,
+}
+
+impl ExecutableFileData {
+    pub fn file(&self) -> Option<&'static LimineFile> {
+        if self.executable_file.is_null() {
+            None
+        } else {
+            Some(unsafe { &*self.executable_file })
+        }
+    }
+}
+
+pub type ExecutableFileRequest = Request<ExecutableFileData>;
+
+impl ExecutableFileRequest {
+    pub const fn default() -> Self {
+        Self::new([0xad97e90e83f1ed67, 0x31eb5d1c5ff23b69], 0)
+    }
+}
+
+#[repr(C)]
+pub struct ModuleData {
+    module_count: u64,
+    modules: *const *const LimineFile,
+}
+
+impl ModuleData {
+    pub fn modules(&self) -> &[&'static LimineFile] {
+        if self.modules.is_null() {
+            &[]
+        } else {
+            unsafe {
+                core::slice::from_raw_parts(
+                    self.modules as *const &'static LimineFile,
+                    self.module_count as usize,
+                )
+            }
+        }
+    }
+}
+
+pub type ModuleRequest = Request<ModuleData>;
+
+impl ModuleRequest {
+    pub const fn default() -> Self {
+        Self::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee], 0)
+    }
+}
