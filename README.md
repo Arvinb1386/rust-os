@@ -1,39 +1,236 @@
 # Rust OS
 
-A modern, direct-to-GUI `x86_64` operating system built from scratch in **Rust** (`no_std` + `alloc`), booted via **Limine 11** (hybrid **UEFI + BIOS** ISO).
+A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-## Features (v0.8.0)
-- **Dark Claymorphism + Glassmorphism Desktop:** Monochrome obsidian & brushed-platinum theme with cached ambient wallpaper, frosted box-blur panels, anti-aliased SDF rounded rectangles, floating top status bar (with pulsing/live `Net` indicator), and centered glass dock.
-- **Auto-Detecting Non-Blocking Networking & OTA Updater:**
+> **Current Version:** `v0.9.0`  
+> **ISO Output:** `build/rust-os-v0.9.0.iso`  
+> **Repository:** https://github.com/Arvinb1386/rust-os  
+> **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
+
+---
+
+## Table of Contents
+1. [Highlights (v0.9.0)](#highlights-v090)
+2. [Project Structure](#project-structure)
+3. [Prerequisites](#prerequisites)
+4. [Build & Run (QEMU)](#build--run-qemu)
+5. [Running in Oracle VirtualBox](#running-in-oracle-virtualbox)
+6. [Using the Desktop & Built-in Apps](#using-the-desktop--built-in-apps)
+7. [Direct GitHub HTTPS OTA Updates & Local Test Server](#direct-github-https-ota-updates--local-test-server)
+8. [Versioning Rules](#versioning-rules)
+9. [Troubleshooting](#troubleshooting)
+10. [Known Limitations & Roadmap](#known-limitations--roadmap)
+
+---
+
+## Highlights (v0.9.0)
+
+- **Pure-GUI Dark Claymorphism + Glassmorphism Desktop:**
+  - Direct-to-GUI boot (no text-mode terminal screen on startup).
+  - Monochrome obsidian/charcoal and brushed-platinum palette with cached ambient wallpaper, 4x-downsampled frosted blur panels, anti-aliased SDF rounded rectangles, floating top status bar, and centered glass dock.
+  - Responsive layout that adapts cleanly to both `1280x800` (UEFI) and `1024x768` (VirtualBox BIOS).
+- **Native TLS 1.3 / 1.2 HTTPS Stack (No Proxy Required):**
+  - Pure-Rust, `no_std` unbuffered `rustls` (`0.23`) + `rustls-rustcrypto` + `webpki-roots`.
+  - Hardware-seeded entropy source (`src/rng.rs`: `RDRAND` when available, `RDTSC`, `PIT`, and `RTC` mixed via SplitMix64) providing the custom `getrandom` v0.4 backend.
+  - CMOS Real-Time Clock (`src/rtc.rs`) supplying UTC Unix timestamps for X.509 certificate validity checking.
+- **Auto-Detecting Non-Blocking Network Stack:**
   - Full 256-bus PCI scanner (`src/pci.rs`) + unified NIC manager (`src/nic.rs`) supporting:
     - **Intel `e1000` / `e1000e`** (`src/e1000.rs` — VirtualBox PRO/1000, VMware, QEMU, desktops)
     - **AMD `PCnet-PCI II / PCnet-FAST III`** (`src/pcnet.rs` — VirtualBox default for `Other/Unknown (64-bit)`)
     - **Realtek `RTL8139`** (`src/rtl8139.rs` — QEMU, Bochs, classic Realtek hardware)
     - **VirtIO-Net Legacy PCI** (`src/virtio_net.rs` — KVM, Proxmox, QEMU)
-  - Non-blocking state-machine stack (`src/net.rs`): Ethernet II, ARP, IPv4, ICMP (`PingJob`), UDP, auto-retry DHCP client (`DhcpJob`), DNS resolver, and TCP HTTP/1.0 GET (`HttpJob`) — zero UI freezes during timeouts or downloads.
-  - **Network & Update** GUI app (`src/updater.rs`): displays active driver (or exact unsupported PCI `vendor:device` ID), shows animated rotating spinners + gliding indeterminate progress bar + live stage text, supports cancelling pending operations, checks `latest.json`, verifies **SHA-256**, and stages downloaded packages into `RamFS`.
-- **Built-in Apps:** System Monitor, Files (RamFS explorer with New/Edit/Del), Text Editor (`Ctrl+S` save), Claymorphic Calculator, and Network & Update.
-- **Core Kernel:** Higher-half `x86_64`, `GDT/TSS` (`IST0`), `IDT`, `8259 PIC`, `PIT` (`100 Hz`), bitmap `PMM`, `32 MiB` coalescing heap (`GlobalAlloc`), heap-backed `RamFS`.
-- **Strict Versioning:** Single source of truth in `Cargo.toml`, synced across the kernel, Limine menu, and versioned ISO filenames (`build/rust-os-vX.Y.Z.iso`).
+  - Non-blocking state machines (`DhcpJob`, `PingJob`, `HttpJob`, `UpdateJob`) so moving the mouse, dragging windows, switching apps, and clicking `Cancel` never freeze during network timeouts or downloads.
+  - TCP with MSS advertisement (`1400` B), segmented writes, out-of-order reassembly, SYN/DNS retransmissions, HTTP/1.1 `Content-Length` & `chunked` decoding, and automatic `301`/`302`/`303`/`307`/`308` redirects.
+  - Animated 8-dot rotating spinners, gliding indeterminate progress bar, pulsing top-bar `Net` indicator, and `20 FPS` animation cadence while busy.
+- **Core Kernel:**
+  - Higher-half `x86_64` kernel, custom zero-dependency Limine 11 protocol bindings (`src/limine.rs`), `GDT/TSS` (`IST0` double-fault stack), `IDT`, `8259 PIC`, `PIT` (`100 Hz`), bitmap `PMM`, `32 MiB` coalescing heap (`GlobalAlloc`), heap-backed `RamFS`, `PS/2` keyboard (`IRQ1`) & mouse (`IRQ12`).
+- **Built-in Apps:**
+  - **System** — firmware type, CPU vendor/brand, live physical memory & kernel heap meters, keyboard/mouse/allocation counters.
+  - **Files** — `RamFS` explorer with preview pane and `New`, `Edit`, `Del` actions.
+  - **Editor** — multiline text editor with cursor and `Ctrl+S` / Save button writing straight back to `RamFS`.
+  - **Calc** — claymorphic calculator with clickable keypad and keyboard input.
+  - **Network & Update** — NIC diagnostics (`MAC`, `IP`, `GW`, `DNS`, `TX`/`RX`), `DHCP` & `Ping GW` controls, direct GitHub Releases HTTPS checker, SHA-256 verification, and `RamFS` staging.
 
-## Build & Run
-Prerequisites: Rust (`x86_64-unknown-none`), `qemu-system-x86_64`, `xorriso`, `ovmf`, and `limine` (`v11.x-binary` cloned into `./limine`).
+---
 
-```bash
-make version     # Show exact OS version and ISO output path
-make iso         # Build release kernel & hybrid UEFI+BIOS ISO
-make run-uefi    # Boot in QEMU (UEFI + NAT)
-make run-bios    # Boot in QEMU (BIOS + NAT)
+## Project Structure
+
+```text
+rust-os/
+├── Cargo.toml            # Single source of truth for OS version & TLS deps
+├── Cargo.lock            # Locked dependency versions
+├── Makefile              # Builds release kernel & hybrid UEFI+BIOS ISO
+├── linker-x86_64.ld      # Higher-half kernel linker script
+├── limine.conf           # Template config (build generates versioned copy)
+├── .cargo/config.toml    # x86_64-unknown-none & getrandom_backend="custom"
+├── limine/               # Limine v11.x-binary bootloader & host tool
+├── scripts/
+│   └── update_server.py  # Optional local HTTP OTA test server
+├── build/
+│   └── rust-os-v0.9.0.iso
+├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.9.0)
+├── README.md             # English documentation (this file)
+├── README.fa.md          # Complete Persian guide
+└── src/
+    ├── main.rs           # Kernel entry point (_start) & subsystem boot
+    ├── version.rs        # Single-source-of-truth version constants
+    ├── limine.rs         # Custom zero-dep Limine 11 protocol structs
+    ├── gdt.rs            # 64-bit GDT & TSS (IST0 double-fault stack)
+    ├── pic.rs            # 8259 PIC remapping & PIT 100 Hz timer
+    ├── interrupts.rs     # IDT & stable global_asm! ISR trampolines
+    ├── io.rs             # Port I/O helpers (inb/outb/inw/outw/inl/outl)
+    ├── serial.rs         # COM1 serial logger (115200 8N1)
+    ├── memory.rs         # Bitmap PMM, 32 MiB coalescing heap, MMIO mapper
+    ├── ramfs.rs          # Heap-backed in-memory filesystem
+    ├── rtc.rs            # CMOS Real-Time Clock (UTC Unix timestamp)
+    ├── rng.rs            # RDRAND/RDTSC/PIT/RTC entropy + getrandom backend
+    ├── keyboard.rs       # PS/2 keyboard driver (IRQ1, Scancode Set 1)
+    ├── mouse.rs          # PS/2 mouse driver (IRQ12, 3-byte packets)
+    ├── font.rs           # Anti-aliased DejaVu Sans Mono 10x20 ASCII font
+    ├── framebuffer.rs    # Linear framebuffer blitting helpers
+    ├── console.rs        # Shared screen & serial logging helpers
+    ├── sysinfo.rs        # CPUID detection & VM reboot/shutdown
+    ├── pci.rs            # 256-bus PCI enumerator (MMIO & I/O BARs)
+    ├── nic.rs            # Auto-detecting unified NIC manager
+    ├── e1000.rs          # Intel e1000 / e1000e driver
+    ├── pcnet.rs          # AMD PCnet-PCI II / PCnet-FAST III driver
+    ├── rtl8139.rs        # Realtek RTL8139 driver
+    ├── virtio_net.rs     # VirtIO-Net legacy PCI driver
+    ├── net.rs            # Non-blocking ETH/ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP
+    ├── tls.rs            # Non-blocking rustls TLS 1.3 / 1.2 sans-I/O client
+    ├── updater.rs        # GitHub Releases & custom JSON OTA updater + SHA-256
+    └── gui.rs            # Dark Clay + Glassmorphism desktop & all 5 apps
 ```
 
-## Testing In-OS HTTP OTA Updates
-1. Start the included update server on your host machine:
-   ```bash
-   python3 scripts/update_server.py 8000 0.8.1
-   ```
-2. Boot **Rust OS** in QEMU or VirtualBox (default NAT network — works automatically with **PCnet**, **Intel PRO/1000**, **RTL8139**, and **VirtIO-Net**).
-3. Open **Update** from the dock, confirm `http://10.0.2.2:8000/latest.json`, click **Check**, then **Download**.
-   *(Because `.iso` images are read-only, downloaded packages are SHA-256 verified and staged into `RamFS` for inspection in the Files app.)*
+---
 
-## VirtualBox Notes
-Create a **64-bit** VM (`Other/Unknown (64-bit)`), allocate at least **512 MiB RAM**, keep Network set to **NAT** (any of **PCnet-FAST III**, **PCnet-PCI II**, or **Intel PRO/1000** is auto-detected!), and attach `build/rust-os-v0.8.0.iso`.
+## Prerequisites
+
+On Ubuntu / Debian:
+
+```bash
+# Rust toolchain (stable; no nightly required)
+rustup target add x86_64-unknown-none
+rustup component add rust-src llvm-tools
+
+# Build, ISO, and QEMU tools
+sudo apt-get update
+sudo apt-get install -y build-essential git xorriso mtools qemu-system-x86 ovmf nasm
+```
+
+If `./limine/limine` is not already built in your copy:
+
+```bash
+git clone https://github.com/limine-bootloader/limine.git --branch=v11.x-binary --depth=1
+make -C limine
+```
+
+---
+
+## Build & Run (QEMU)
+
+```bash
+# Show exact OS version and output ISO path
+make version
+
+# Build release kernel and hybrid UEFI + BIOS ISO
+make iso
+
+# Boot in QEMU (UEFI + NAT networking)
+make run-uefi
+
+# Boot in QEMU (BIOS + NAT networking)
+make run-bios
+```
+
+To test a specific network card in QEMU, pass `-device`:
+- Intel e1000: `-netdev user,id=net0 -device e1000,netdev=net0`
+- AMD PCnet (matches VirtualBox default): `-netdev user,id=net0 -device pcnet,netdev=net0`
+- Realtek RTL8139: `-netdev user,id=net0 -device rtl8139,netdev=net0`
+- VirtIO-Net: `-netdev user,id=net0 -device virtio-net-pci,netdev=net0`
+
+---
+
+## Running in Oracle VirtualBox
+
+1. Click **New** in VirtualBox.
+2. Set **Type:** `Other`, **Version:** `Other/Unknown (64-bit)` *(important: do NOT choose 32-bit, or Limine will report `This CPU does not support 64-bit mode`)*.
+3. Allocate at least **512 MiB RAM** (1024 MiB recommended).
+4. Set **Video Memory** to **32–64 MiB** (default works for `1024x768`).
+5. Under **Network → Adapter 1**, keep **NAT** enabled. All default VirtualBox adapters (**PCnet-FAST III**, **PCnet-PCI II**, and **Intel PRO/1000**) are auto-detected.
+6. Attach `build/rust-os-v0.9.0.iso` to the Optical Drive and start the VM.
+7. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
+
+---
+
+## Using the Desktop & Built-in Apps
+
+- **Top Status Bar:** Shows `Rust OS v0.9.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
+- **Centered Dock:** Quick toggles for `Apps`, `System`, `Files`, `Editor`, `Calc`, and `Update`.
+- **Window Controls:** Drag titlebar to move, click `●` (grey) to maximize/restore, click `●` (muted rose) to close.
+- **Keyboard Shortcuts:**
+  - `Esc` closes the menu popup (or top window if menu is closed).
+  - `Ctrl+S` inside **Editor** saves immediately to `RamFS`.
+  - `Enter` inside the **Update** URL field triggers a non-blocking update check.
+- **Menu Actions:** Launch any app, **Reboot**, or **Shutdown** (QEMU/VirtualBox ACPI power-off).
+
+---
+
+## Direct GitHub HTTPS OTA Updates & Local Test Server
+
+### 1. Direct GitHub Releases (Default)
+Open **Update** from the dock. Once `Net` is online, the default URL is:
+
+```text
+https://api.github.com/repos/Arvinb1386/rust-os/releases/latest
+```
+
+Click **Check**. Rust OS performs a real **TLS 1.3 / 1.2** handshake verified against `webpki-roots` and the CMOS RTC clock, fetches the JSON release metadata, and compares the remote `tag_name` against the running version in `Cargo.toml`.
+
+- Clicking **Check** while loading turns it into **Cancel**.
+- The **Download** button activates automatically when a newer release includes a downloadable binary asset (`browser_download_url` or custom `url`).
+- Downloaded files are checked with pure-Rust **SHA-256** (when provided by the manifest) and staged into `RamFS` (`update-vX.Y.Z.txt`), visible in the **Files** app.
+
+### 2. Testing with the Included Local HTTP Server
+If you want to test full manifest → download → SHA-256 verification locally (even offline):
+
+```bash
+python3 scripts/update_server.py 8000 0.9.1
+```
+
+Then type `http://10.0.2.2:8000/latest.json` into the **Update** window URL well, click **Check**, and click **Download**.
+
+---
+
+## Versioning Rules
+
+`Cargo.toml` is the **single source of truth**:
+- `src/version.rs` reads `env!("CARGO_PKG_VERSION")` at compile time.
+- `Makefile` reads `Cargo.toml` to generate `build/rust-os-v$(VERSION).iso` and `boot/limine/limine.conf` (`/Rust OS v$(VERSION)`).
+
+To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `PANIC: limine: This CPU does not support 64-bit mode` | VirtualBox VM configured as 32-bit | Switch VM **Version** to `Other/Unknown (64-bit)` and enable VT-x/AMD-V. |
+| `Error: TLS: invalid peer certificate: UnknownIssuer` | Corporate/VPN/sandbox MITM proxy CA is intercepting TLS | Disable TLS interception or test on a direct NAT connection; production builds trust standard `webpki-roots`. |
+| `Error: HTTP 403` from `api.github.com` | Unauthenticated GitHub API rate limit (60 req/hr per IP) | Wait for the IP rate limit to reset, or use `scripts/update_server.py` locally. |
+| `Error: TCP connect timeout` on `10.0.2.2:8000` | No server is listening on host port `8000` | Run `python3 scripts/update_server.py 8000 0.9.1`, or click **Reset** to restore the GitHub HTTPS URL. |
+| VirtualBox BIOS resolution looks smaller (`1024x768`) | Standard BIOS mode default | Enable **System → Enable EFI** in VirtualBox for `1280x800`. |
+| `rust-os` shows `Unsupported PCI NIC (xxxx:yyyy)` | Virtual adapter is not one of the 4 implemented drivers | Switch VirtualBox Network Adapter Type to `PCnet-FAST III` or `Intel PRO/1000 MT Desktop`. |
+
+---
+
+## Known Limitations & Roadmap
+
+- **Read-only ISO storage:** Because the OS boots from a read-only ISO image, downloaded OTA packages are staged in `RamFS` (volatile RAM) and are not flashed to disk across reboots.
+- **ASCII-only font:** `src/font.rs` (`DejaVu Sans Mono 10x20`) currently renders ASCII `0x20..=0x7E`; non-ASCII release notes are filtered to ASCII cleanly.
+- **Future ideas:**
+  - `AHCI/SATA` or `IDE` disk driver + `FAT32`/`ext2` filesystem for persistent files and real on-disk self-updates.
+  - Preemptive multitasking and user-space (Ring 3) processes.
+  - Audio driver (`AC97` / `Intel HDA`).
+  - Hardware-accelerated or partial-dirty-region GUI compositing.

@@ -1,7 +1,19 @@
 [package]
 name = "kernel"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
+
+[features]
+default = []
+sandbox-test-ca = []
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["alloc", "tls12"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["alloc"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["alloc"] }
+webpki-roots = { version = "1", default-features = false }
+getrandom = { version = "0.4", default-features = false }
 
 [profile.dev]
 panic = "abort"

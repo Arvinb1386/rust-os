@@ -1039,7 +1039,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                     },
                     Some(WIN_UPDATER) => match ev {
                         KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
-                            if update_url.len() < 64 {
+                            if update_url.len() < 128 {
                                 update_url.push(ch);
                                 dirty = true;
                             }
@@ -1350,7 +1350,9 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                             }
                                         }
                                     } else if hit_rect(m.x, m.y, btn_dl) {
-                                        if let UpdateState::Available(manifest) = update_state.clone() {
+                                        if let UpdateState::Available(manifest) = update_state.clone()
+                                            && !manifest.url.is_empty()
+                                        {
                                             match UpdateJob::start_download(manifest) {
                                                 Ok(job) => {
                                                     update_job = Some(job);
@@ -1949,9 +1951,12 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         let uy = win.y + TITLEBAR_H + 162;
                         comp.draw_text(bx, uy, &format!("OTA Update Server (current: {})", version::VERSION_TAG), TEXT_PRIMARY, max_x);
                         comp.draw_recessed_well(bx, uy + 24, card_w, 32, 10);
-                        comp.draw_text(bx + 12, uy + 30, &update_url, TEXT_MUTED, bx + card_w - 12);
+                        let max_url_chars = ((card_w - 28).max(10) as usize) / GLYPH_WIDTH;
+                        let url_start = update_url.len().saturating_sub(max_url_chars);
+                        let visible_url = &update_url[url_start..];
+                        comp.draw_text(bx + 12, uy + 30, visible_url, TEXT_MUTED, bx + card_w - 12);
                         if active && (now / (TIMER_HZ / 2)) % 2 == 0 {
-                            let cur_x = bx + 12 + (update_url.len() * GLYPH_WIDTH) as i32;
+                            let cur_x = bx + 12 + (visible_url.len() * GLYPH_WIDTH) as i32;
                             if cur_x + 2 < bx + card_w - 8 {
                                 comp.fill_rounded_rect(cur_x, uy + 32, 2, 16, 1, PEARL_TOP, 225);
                             }
@@ -1971,7 +1976,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                             comp.draw_text_centered(btn_check, "Check", TEXT_DARK);
                         }
 
-                        let can_dl = matches!(update_state, UpdateState::Available(_));
+                        let can_dl = matches!(&update_state, UpdateState::Available(m) if !m.url.is_empty());
                         let dl_highlight = can_dl || is_downloading;
                         comp.draw_clay_rect(
                             btn_dl.0,
@@ -2004,8 +2009,8 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         comp.draw_recessed_well(bx, sy, card_w, sh_card, 12);
                         match &update_state {
                             UpdateState::Idle => {
-                                comp.draw_text(bx + 14, sy + 14, "Ready. Click Check to query manifest.", TEXT_MUTED, bx + card_w - 12);
-                                comp.draw_text(bx + 14, sy + 38, "Run scripts/update_server.py on host.", TEXT_DIM, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 14, "Ready. Click Check to query GitHub Releases.", TEXT_MUTED, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 38, "Uses native TLS 1.3/1.2 HTTPS + webpki roots.", TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::Checking(stage) => {
                                 comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
@@ -2026,12 +2031,17 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                 comp.draw_text(bx + 14, sy + 55, stage, TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::UpToDate(v) => {
-                                comp.draw_text(bx + 14, sy + 16, &format!("Up to date (remote: v{})", v.trim_start_matches('v')), STATUS_SAGE, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 16, &format!("Up to date (latest: v{})", v.trim_start_matches('v')), STATUS_SAGE, bx + card_w - 12);
                             }
                             UpdateState::Available(m) => {
                                 comp.draw_text(bx + 14, sy + 12, &format!("Update available: v{}", m.version.trim_start_matches('v')), PEARL_TOP, bx + card_w - 12);
                                 comp.draw_text(bx + 14, sy + 36, &m.notes, TEXT_MUTED, bx + card_w - 12);
-                                comp.draw_text(bx + 14, sy + 60, "Click Download to fetch & verify SHA-256.", TEXT_DIM, bx + card_w - 12);
+                                let hint = if m.url.is_empty() {
+                                    "Release notes found (no binary asset attached)."
+                                } else {
+                                    "Click Download to fetch & verify SHA-256."
+                                };
+                                comp.draw_text(bx + 14, sy + 60, hint, TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::Downloaded { version, filename, bytes, verified } => {
                                 comp.draw_text(
@@ -2052,7 +2062,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                             }
                             UpdateState::Error(msg) => {
                                 comp.draw_text(bx + 14, sy + 16, &format!("Error: {}", msg), DOT_CLOSE, bx + card_w - 12);
-                                comp.draw_text(bx + 14, sy + 40, "Ensure server is running & NAT enabled.", TEXT_DIM, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 40, "Check NAT/DNS or verify URL (http/https).", TEXT_DIM, bx + card_w - 12);
                             }
                         }
                     }

@@ -8,7 +8,8 @@ use crate::net::{HttpJob, HttpResponse, JobPoll};
 use crate::ramfs::RamFs;
 use crate::version;
 
-pub const DEFAULT_MANIFEST_URL: &str = "http://10.0.2.2:8000/latest.json";
+pub const DEFAULT_MANIFEST_URL: &str =
+    "https://api.github.com/repos/Arvinb1386/rust-os/releases/latest";
 
 #[derive(Clone, Debug)]
 pub struct UpdateManifest {
@@ -44,14 +45,14 @@ pub enum UpdateJob {
 
 impl UpdateJob {
     pub fn start_check(manifest_url: &str) -> Result<Self, &'static str> {
-        Ok(Self::Check(HttpJob::start(manifest_url, TIMER_HZ * 3)?))
+        Ok(Self::Check(HttpJob::start(manifest_url, TIMER_HZ * 12)?))
     }
 
     pub fn start_download(manifest: UpdateManifest) -> Result<Self, &'static str> {
         if manifest.url.is_empty() {
-            return Err("Manifest missing 'url'");
+            return Err("Release has no downloadable asset");
         }
-        let http = HttpJob::start(&manifest.url, TIMER_HZ * 6)?;
+        let http = HttpJob::start(&manifest.url, TIMER_HZ * 15)?;
         Ok(Self::Download { manifest, http })
     }
 
@@ -116,10 +117,32 @@ fn json_str_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn finish_check(res: Result<HttpResponse, &'static str>) -> UpdateState {
+fn sanitize_ascii_line(s: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for line in s.lines() {
+        let trimmed = line.trim().trim_start_matches('#').trim_start_matches('-').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for ch in trimmed.chars() {
+            if out.len() >= max_len {
+                return out;
+            }
+            if ch.is_ascii() && !ch.is_ascii_control() {
+                out.push(ch);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    out
+}
+
+fn finish_check(res: Result<HttpResponse, String>) -> UpdateState {
     let resp = match res {
         Ok(r) => r,
-        Err(e) => return UpdateState::Error(String::from(e)),
+        Err(e) => return UpdateState::Error(e),
     };
     if resp.status_code != 200 {
         return UpdateState::Error(format!("HTTP {}", resp.status_code));
@@ -128,14 +151,30 @@ fn finish_check(res: Result<HttpResponse, &'static str>) -> UpdateState {
         Ok(s) => s,
         Err(_) => return UpdateState::Error(String::from("Invalid UTF-8 manifest")),
     };
-    let remote_ver = match json_str_field(text, "version") {
-        Some(v) => v,
-        None => return UpdateState::Error(String::from("Missing 'version' in JSON")),
+
+    // Support both GitHub Releases API JSON (`tag_name`) and custom `latest.json` (`version`).
+    let (remote_ver, url, sha256, notes) = if let Some(tag) = json_str_field(text, "tag_name") {
+        let asset_url = json_str_field(text, "browser_download_url").unwrap_or_default();
+        let name = json_str_field(text, "name").unwrap_or_default();
+        let body = json_str_field(text, "body").unwrap_or_default();
+        let note_src = if !name.is_empty() {
+            name
+        } else if !body.is_empty() {
+            body
+        } else {
+            String::from("GitHub release available.")
+        };
+        let notes = sanitize_ascii_line(&note_src, 56);
+        (tag, asset_url, String::new(), notes)
+    } else if let Some(ver) = json_str_field(text, "version") {
+        let url = json_str_field(text, "url").unwrap_or_default();
+        let sha256 = json_str_field(text, "sha256").unwrap_or_default();
+        let notes_raw = json_str_field(text, "notes")
+            .unwrap_or_else(|| String::from("New release available."));
+        (ver, url, sha256, sanitize_ascii_line(&notes_raw, 56))
+    } else {
+        return UpdateState::Error(String::from("Missing 'tag_name' or 'version'"));
     };
-    let url = json_str_field(text, "url").unwrap_or_default();
-    let sha256 = json_str_field(text, "sha256").unwrap_or_default();
-    let notes = json_str_field(text, "notes")
-        .unwrap_or_else(|| String::from("New release available."));
 
     if is_newer(&remote_ver, version::VERSION) {
         UpdateState::Available(UpdateManifest {
@@ -151,12 +190,12 @@ fn finish_check(res: Result<HttpResponse, &'static str>) -> UpdateState {
 
 fn finish_download(
     manifest: &UpdateManifest,
-    res: Result<HttpResponse, &'static str>,
+    res: Result<HttpResponse, String>,
     ramfs: &mut RamFs,
 ) -> UpdateState {
     let resp = match res {
         Ok(r) => r,
-        Err(e) => return UpdateState::Error(String::from(e)),
+        Err(e) => return UpdateState::Error(e),
     };
     if resp.status_code != 200 {
         return UpdateState::Error(format!("Download HTTP {}", resp.status_code));

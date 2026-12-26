@@ -12,7 +12,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::interrupts::{TIMER_HZ, ticks};
-use crate::{nic, serial};
+use crate::{nic, serial, tls, version};
 
 const ETHERTYPE_ARP: u16 = 0x0806;
 const ETHERTYPE_IPV4: u16 = 0x0800;
@@ -449,7 +449,7 @@ fn parse_dhcp_reply(frame: &[u8], expected_xid: u32) -> Option<DhcpReply> {
 // --- Non-Blocking DHCP Job ---
 pub enum JobPoll<T> {
     Pending(String),
-    Done(Result<T, &'static str>),
+    Done(Result<T, String>),
 }
 
 enum DhcpPhase {
@@ -542,10 +542,10 @@ impl DhcpJob {
         }
 
         if now.saturating_sub(self.started_at) >= self.timeout {
-            return JobPoll::Done(Err(match self.phase {
+            return JobPoll::Done(Err(String::from(match self.phase {
                 DhcpPhase::WaitOffer => "DHCP timeout (no OFFER)",
                 DhcpPhase::WaitAck { .. } => "DHCP timeout (no ACK)",
-            }));
+            })));
         }
 
         JobPoll::Pending(match self.phase {
@@ -616,7 +616,7 @@ impl PingJob {
                 }
                 poll();
                 if now.saturating_sub(self.started_at) >= self.timeout {
-                    return JobPoll::Done(Err("ARP failed"));
+                    return JobPoll::Done(Err(String::from("ARP failed")));
                 }
                 JobPoll::Pending(format!("Resolving {}...", format_ip(self.hop_ip)))
             }
@@ -643,7 +643,7 @@ impl PingJob {
                     handle_background_frame(&frame);
                 }
                 if now.saturating_sub(sent_at) >= self.timeout {
-                    return JobPoll::Done(Err("Ping timed out"));
+                    return JobPoll::Done(Err(String::from("Ping timed out")));
                 }
                 JobPoll::Pending(format!("Pinging {}...", format_ip(self.target_ip)))
             }
@@ -658,6 +658,41 @@ const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
 
+fn send_tcp_with_opts(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    dst_mac: [u8; 6],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    options: &[u8],
+    payload: &[u8],
+) -> bool {
+    let opt_words = (options.len() + 3) / 4;
+    let header_len = 20 + opt_words * 4;
+    let mut tcp = Vec::with_capacity(header_len + payload.len());
+    tcp.extend_from_slice(&src_port.to_be_bytes());
+    tcp.extend_from_slice(&dst_port.to_be_bytes());
+    tcp.extend_from_slice(&seq.to_be_bytes());
+    tcp.extend_from_slice(&ack.to_be_bytes());
+    tcp.push(((header_len / 4) as u8) << 4);
+    tcp.push(flags);
+    tcp.extend_from_slice(&65535u16.to_be_bytes());
+    tcp.extend_from_slice(&[0, 0]);
+    tcp.extend_from_slice(&[0, 0]);
+    tcp.extend_from_slice(options);
+    while tcp.len() < header_len {
+        tcp.push(0);
+    }
+    tcp.extend_from_slice(payload);
+    let csum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_TCP, &tcp);
+    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+    let ip_pkt = build_ipv4_packet(src_ip, dst_ip, IP_PROTO_TCP, &tcp);
+    send_eth(dst_mac, ETHERTYPE_IPV4, &ip_pkt)
+}
+
 fn send_tcp(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
@@ -669,21 +704,20 @@ fn send_tcp(
     flags: u8,
     payload: &[u8],
 ) -> bool {
-    let mut tcp = Vec::with_capacity(20 + payload.len());
-    tcp.extend_from_slice(&src_port.to_be_bytes());
-    tcp.extend_from_slice(&dst_port.to_be_bytes());
-    tcp.extend_from_slice(&seq.to_be_bytes());
-    tcp.extend_from_slice(&ack.to_be_bytes());
-    tcp.push(0x50);
-    tcp.push(flags);
-    tcp.extend_from_slice(&16384u16.to_be_bytes());
-    tcp.extend_from_slice(&[0, 0]);
-    tcp.extend_from_slice(&[0, 0]);
-    tcp.extend_from_slice(payload);
-    let csum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_TCP, &tcp);
-    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-    let ip_pkt = build_ipv4_packet(src_ip, dst_ip, IP_PROTO_TCP, &tcp);
-    send_eth(dst_mac, ETHERTYPE_IPV4, &ip_pkt)
+    send_tcp_with_opts(src_ip, dst_ip, dst_mac, src_port, dst_port, seq, ack, flags, &[], payload)
+}
+
+fn send_tcp_syn(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    dst_mac: [u8; 6],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+) -> bool {
+    // Advertise MSS = 1400 bytes so servers avoid tiny 536B segments or IP fragmentation.
+    let mss_opt = [0x02u8, 0x04, 0x05, 0x78];
+    send_tcp_with_opts(src_ip, dst_ip, dst_mac, src_port, dst_port, seq, 0, TCP_SYN, &mss_opt, &[])
 }
 
 fn parse_tcp_frame(
@@ -724,34 +758,189 @@ fn parse_tcp_frame(
     Some((seq, ack, flags, data))
 }
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String), &'static str> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or("Only http:// URLs supported")?;
+fn parse_url(url: &str) -> Result<(bool, String, u16, String), &'static str> {
+    let (use_tls, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r, 443u16)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r, 80u16)
+    } else {
+        return Err("URL must start with http:// or https://");
+    };
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "Invalid port")?),
-        None => (host_port, 80),
+        None => (host_port, default_port),
     };
     if host.is_empty() {
         return Err("Empty host");
     }
-    Ok((String::from(host), port, String::from(path)))
+    Ok((use_tls, String::from(host), port, String::from(path)))
+}
+
+fn build_http_request(host: &str, port: u16, use_tls: bool, path: &str) -> Vec<u8> {
+    let default_port = if use_tls { 443 } else { 80 };
+    let host_hdr = if port == default_port {
+        String::from(host)
+    } else {
+        format!("{}:{}", host, port)
+    };
+    format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustOS/{}\r\nAccept: application/vnd.github+json, application/json, */*\r\nConnection: close\r\n\r\n",
+        path, host_hdr, version::VERSION
+    )
+    .into_bytes()
+}
+
+fn find_header_value<'a>(headers: &'a str, key: &str) -> Option<&'a str> {
+    for line in headers.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rel = data[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let line = core::str::from_utf8(&data[pos..pos + rel]).ok()?;
+        let size_hex = line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += rel + 2;
+        if size == 0 {
+            return Some(out);
+        }
+        if pos + size + 2 > data.len() {
+            return None;
+        }
+        out.extend_from_slice(&data[pos..pos + size]);
+        pos += size + 2;
+    }
+}
+
+fn http_response_complete(raw: &[u8]) -> bool {
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let header_str = core::str::from_utf8(&raw[..sep]).unwrap_or("");
+    let body = &raw[sep + 4..];
+    if let Some(te) = find_header_value(header_str, "transfer-encoding")
+        && te.to_ascii_lowercase().contains("chunked")
+    {
+        return decode_chunked(body).is_some();
+    }
+    if let Some(cl) = find_header_value(header_str, "content-length")
+        && let Ok(len) = cl.parse::<usize>()
+    {
+        return body.len() >= len;
+    }
+    false
+}
+
+enum ParsedHttp {
+    Redirect(String),
+    Response(HttpResponse),
+}
+
+fn parse_http_response(raw: &[u8], use_tls: bool, host: &str, port: u16) -> Result<ParsedHttp, String> {
+    if raw.is_empty() {
+        return Err(String::from("Empty HTTP response"));
+    }
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(String::from("Malformed HTTP response"));
+    };
+    let header_str = core::str::from_utf8(&raw[..sep]).unwrap_or("");
+    let status_line = header_str.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    if matches!(status_code, 301 | 302 | 303 | 307 | 308)
+        && let Some(loc) = find_header_value(header_str, "location")
+    {
+        let next_url = if loc.starts_with("http://") || loc.starts_with("https://") {
+            String::from(loc)
+        } else if loc.starts_with('/') {
+            let scheme = if use_tls { "https" } else { "http" };
+            let default_port = if use_tls { 443 } else { 80 };
+            if port == default_port {
+                format!("{}://{}{}", scheme, host, loc)
+            } else {
+                format!("{}://{}:{}{}", scheme, host, port, loc)
+            }
+        } else {
+            return Err(format!("Unsupported redirect: {}", loc));
+        };
+        return Ok(ParsedHttp::Redirect(next_url));
+    }
+
+    let raw_body = &raw[sep + 4..];
+    let body = if let Some(te) = find_header_value(header_str, "transfer-encoding")
+        && te.to_ascii_lowercase().contains("chunked")
+    {
+        decode_chunked(raw_body).unwrap_or_else(|| Vec::from(raw_body))
+    } else if let Some(cl) = find_header_value(header_str, "content-length")
+        && let Ok(len) = cl.parse::<usize>()
+    {
+        Vec::from(&raw_body[..raw_body.len().min(len)])
+    } else {
+        Vec::from(raw_body)
+    };
+
+    Ok(ParsedHttp::Response(HttpResponse { status_code, body }))
+}
+
+fn send_dns_query(cfg: NetConfig, dns_ip: [u8; 4], mac: [u8; 6], host: &str, src_port: u16, txid: u16) -> Result<(), String> {
+    let mut q = Vec::with_capacity(64);
+    q.extend_from_slice(&txid.to_be_bytes());
+    q.extend_from_slice(&0x0100u16.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes());
+    q.extend_from_slice(&[0; 6]);
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(String::from("Invalid host"));
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&1u16.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes());
+    send_udp_raw(cfg.ip, dns_ip, mac, src_port, 53, &q);
+    Ok(())
+}
+
+#[inline]
+fn seq_before(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[inline]
+fn seq_after(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) > 0
 }
 
 enum HttpPhase {
     ResolveDnsArp { dns_ip: [u8; 4], dns_hop: [u8; 4], last_arp: u64 },
-    WaitDns { src_port: u16, txid: u16 },
+    WaitDns { dns_ip: [u8; 4], dns_mac: [u8; 6], src_port: u16, txid: u16, last_send: u64 },
     WaitArp { hop_ip: [u8; 4], last_arp: u64 },
-    WaitSynAck,
+    WaitSynAck { last_syn: u64 },
     ReceiveBody,
+    TlsExchange(tls::TlsSession),
 }
 
 pub struct HttpJob {
     cfg: NetConfig,
+    use_tls: bool,
     host: String,
     port: u16,
     path: String,
@@ -761,22 +950,31 @@ pub struct HttpJob {
     seq: u32,
     ack: u32,
     raw: Vec<u8>,
+    ooo: Vec<(u32, Vec<u8>)>,
+    peer_fin_seq: Option<u32>,
+    peer_rst: bool,
+    fin_acked: bool,
     phase: HttpPhase,
     started_at: u64,
     last_activity: u64,
     timeout: u64,
+    redirects_left: u8,
 }
 
 impl HttpJob {
     pub fn start(url: &str, timeout_ticks: u64) -> Result<Self, &'static str> {
+        Self::start_inner(url, timeout_ticks, 4)
+    }
+
+    fn start_inner(url: &str, timeout_ticks: u64, redirects_left: u8) -> Result<Self, &'static str> {
         let cfg = config();
         if !cfg.dhcp_ok {
             return Err("Network offline (run DHCP)");
         }
-        let (host, port, path) = parse_http_url(url)?;
+        let (use_tls, host, port, path) = parse_url(url)?;
         let now = ticks();
         let src_port = NET.with(|s| s.next_port());
-        let seq = 0x1000_0000u32 ^ (now as u32);
+        let seq = 0x1000_0000u32 ^ (now.wrapping_mul(2654435761) as u32);
 
         let (dst_ip, phase) = if let Some(ip) = parse_ipv4(&host) {
             let hop_ip = next_hop(ip, cfg);
@@ -798,6 +996,7 @@ impl HttpJob {
 
         Ok(Self {
             cfg,
+            use_tls,
             host,
             port,
             path,
@@ -807,111 +1006,250 @@ impl HttpJob {
             seq,
             ack: 0,
             raw: Vec::new(),
+            ooo: Vec::new(),
+            peer_fin_seq: None,
+            peer_rst: false,
+            fin_acked: false,
             phase,
             started_at: now,
             last_activity: now,
             timeout: timeout_ticks,
+            redirects_left,
         })
+    }
+
+    fn send_segmented(&mut self, data: &[u8]) {
+        const MSS: usize = 1360;
+        let mut offset = 0;
+        while offset < data.len() {
+            let end = (offset + MSS).min(data.len());
+            let chunk = &data[offset..end];
+            let flags = if end == data.len() { TCP_PSH | TCP_ACK } else { TCP_ACK };
+            send_tcp(
+                self.cfg.ip,
+                self.dst_ip,
+                self.dst_mac,
+                self.src_port,
+                self.port,
+                self.seq,
+                self.ack,
+                flags,
+                chunk,
+            );
+            self.seq = self.seq.wrapping_add(chunk.len() as u32);
+            offset = end;
+        }
+    }
+
+    fn ingest_tcp_stream(&mut self, rseq: u32, flags: u8, data: Vec<u8>) -> Vec<u8> {
+        let mut delivered = Vec::new();
+        let mut need_ack = false;
+
+        if !data.is_empty() {
+            let end_seq = rseq.wrapping_add(data.len() as u32);
+            if rseq == self.ack {
+                delivered.extend_from_slice(&data);
+                self.ack = end_seq;
+                need_ack = true;
+            } else if seq_before(rseq, self.ack) && seq_after(end_seq, self.ack) {
+                let skip = self.ack.wrapping_sub(rseq) as usize;
+                delivered.extend_from_slice(&data[skip..]);
+                self.ack = end_seq;
+                need_ack = true;
+            } else if seq_after(rseq, self.ack) {
+                if self.ooo.len() < 64 && !self.ooo.iter().any(|(s, _)| *s == rseq) {
+                    self.ooo.push((rseq, data));
+                }
+                need_ack = true;
+            } else {
+                // Duplicate old segment: re-ACK so peer moves forward.
+                need_ack = true;
+            }
+        }
+
+        // Flush contiguous buffered out-of-order segments.
+        loop {
+            let mut found = None;
+            for (i, (s, d)) in self.ooo.iter().enumerate() {
+                let end_s = s.wrapping_add(d.len() as u32);
+                if *s == self.ack || (seq_before(*s, self.ack) && seq_after(end_s, self.ack)) {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let Some(idx) = found else {
+                break;
+            };
+            let (s, d) = self.ooo.swap_remove(idx);
+            let skip = self.ack.wrapping_sub(s) as usize;
+            if skip < d.len() {
+                delivered.extend_from_slice(&d[skip..]);
+                self.ack = self.ack.wrapping_add((d.len() - skip) as u32);
+                need_ack = true;
+            }
+        }
+
+        if (flags & TCP_RST) != 0 {
+            self.peer_rst = true;
+        }
+
+        if need_ack && !self.peer_rst {
+            send_tcp(
+                self.cfg.ip,
+                self.dst_ip,
+                self.dst_mac,
+                self.src_port,
+                self.port,
+                self.seq,
+                self.ack,
+                TCP_ACK,
+                &[],
+            );
+        }
+
+        delivered
+    }
+
+    fn process_tcp_frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        let (rseq, _rack, flags, data) =
+            parse_tcp_frame(frame, self.dst_ip, self.port, self.src_port)?;
+        let seg_len = data.len() as u32;
+        let has_fin = (flags & TCP_FIN) != 0;
+        let out = self.ingest_tcp_stream(rseq, flags & !TCP_FIN, data);
+        if has_fin {
+            let fin_seq = rseq.wrapping_add(seg_len);
+            self.peer_fin_seq = Some(fin_seq);
+        }
+        if let Some(fin_seq) = self.peer_fin_seq
+            && !self.fin_acked
+            && !self.peer_rst
+            && (fin_seq == self.ack || seq_before(fin_seq, self.ack))
+        {
+            self.ack = self.ack.wrapping_add(1);
+            send_tcp(
+                self.cfg.ip,
+                self.dst_ip,
+                self.dst_mac,
+                self.src_port,
+                self.port,
+                self.seq,
+                self.ack,
+                TCP_FIN | TCP_ACK,
+                &[],
+            );
+            self.fin_acked = true;
+        }
+        Some(out)
+    }
+
+    fn finish_http(&mut self, body_bytes: &[u8]) -> JobPoll<HttpResponse> {
+        match parse_http_response(body_bytes, self.use_tls, &self.host, self.port) {
+            Ok(ParsedHttp::Response(resp)) => JobPoll::Done(Ok(resp)),
+            Ok(ParsedHttp::Redirect(next_url)) => {
+                if self.redirects_left == 0 {
+                    return JobPoll::Done(Err(String::from("Too many redirects")));
+                }
+                match Self::start_inner(&next_url, self.timeout, self.redirects_left - 1) {
+                    Ok(next_job) => {
+                        *self = next_job;
+                        JobPoll::Pending(format!("Redirecting to {}...", self.host))
+                    }
+                    Err(e) => JobPoll::Done(Err(String::from(e))),
+                }
+            }
+            Err(e) => JobPoll::Done(Err(e)),
+        }
     }
 
     pub fn step(&mut self) -> JobPoll<HttpResponse> {
         let now = ticks();
-        match self.phase {
-            HttpPhase::ResolveDnsArp {
-                dns_ip,
-                dns_hop,
-                ref mut last_arp,
-            } => {
-                if let Some(mac) = NET.with(|s| s.lookup_arp(dns_hop)) {
+        let mut phase = core::mem::replace(&mut self.phase, HttpPhase::ReceiveBody);
+        let result = match &mut phase {
+            HttpPhase::ResolveDnsArp { dns_ip, dns_hop, last_arp } => {
+                if let Some(mac) = NET.with(|s| s.lookup_arp(*dns_hop)) {
                     let src_port = NET.with(|s| s.next_port());
                     let txid = 0xD15Cu16 ^ (now as u16);
-                    let mut q = Vec::with_capacity(64);
-                    q.extend_from_slice(&txid.to_be_bytes());
-                    q.extend_from_slice(&0x0100u16.to_be_bytes());
-                    q.extend_from_slice(&1u16.to_be_bytes());
-                    q.extend_from_slice(&[0; 6]);
-                    for label in self.host.split('.') {
-                        if label.is_empty() || label.len() > 63 {
-                            return JobPoll::Done(Err("Invalid host"));
-                        }
-                        q.push(label.len() as u8);
-                        q.extend_from_slice(label.as_bytes());
+                    if let Err(e) = send_dns_query(self.cfg, *dns_ip, mac, &self.host, src_port, txid) {
+                        self.phase = phase;
+                        return JobPoll::Done(Err(e));
                     }
-                    q.push(0);
-                    q.extend_from_slice(&1u16.to_be_bytes());
-                    q.extend_from_slice(&1u16.to_be_bytes());
-                    send_udp_raw(self.cfg.ip, dns_ip, mac, src_port, 53, &q);
-                    self.phase = HttpPhase::WaitDns { src_port, txid };
+                    phase = HttpPhase::WaitDns {
+                        dns_ip: *dns_ip,
+                        dns_mac: mac,
+                        src_port,
+                        txid,
+                        last_send: now,
+                    };
                     self.started_at = now;
-                    return JobPoll::Pending(format!("Resolving {}...", self.host));
+                    JobPoll::Pending(format!("Resolving {}...", self.host))
+                } else {
+                    if *last_arp == 0 || now.saturating_sub(*last_arp) >= TIMER_HZ / 3 {
+                        send_arp_request(*dns_hop, self.cfg.ip);
+                        *last_arp = now.max(1);
+                    }
+                    poll();
+                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 2 {
+                        self.phase = phase;
+                        return JobPoll::Done(Err(String::from("DNS ARP failed")));
+                    }
+                    JobPoll::Pending(format!("Resolving DNS {}...", format_ip(*dns_hop)))
                 }
-                if *last_arp == 0 || now.saturating_sub(*last_arp) >= TIMER_HZ / 3 {
-                    send_arp_request(dns_hop, self.cfg.ip);
-                    *last_arp = now.max(1);
-                }
-                poll();
-                if now.saturating_sub(self.started_at) >= TIMER_HZ * 2 {
-                    return JobPoll::Done(Err("DNS ARP failed"));
-                }
-                JobPoll::Pending(format!("Resolving DNS {}...", format_ip(dns_hop)))
             }
-            HttpPhase::WaitDns { src_port, txid } => {
+            HttpPhase::WaitDns { dns_ip, dns_mac, src_port, txid, last_send } => {
+                let mut resolved = None;
                 for _ in 0..16 {
                     let Some(frame) = nic::recv_frame() else {
                         break;
                     };
-                    if let Some(ip) = parse_dns_a_reply(&frame, src_port, txid) {
-                        self.dst_ip = ip;
-                        let hop_ip = next_hop(ip, self.cfg);
-                        self.phase = HttpPhase::WaitArp { hop_ip, last_arp: 0 };
-                        self.started_at = now;
-                        return JobPoll::Pending(format!("Connecting to {}:{}...", format_ip(ip), self.port));
+                    if let Some(ip) = parse_dns_a_reply(&frame, *src_port, *txid) {
+                        resolved = Some(ip);
+                        break;
                     }
                     handle_background_frame(&frame);
                 }
-                if now.saturating_sub(self.started_at) >= TIMER_HZ * 2 {
-                    return JobPoll::Done(Err("DNS timeout"));
+                if let Some(ip) = resolved {
+                    self.dst_ip = ip;
+                    let hop_ip = next_hop(ip, self.cfg);
+                    phase = HttpPhase::WaitArp { hop_ip, last_arp: 0 };
+                    self.started_at = now;
+                    JobPoll::Pending(format!("Connecting to {}:{}...", format_ip(ip), self.port))
+                } else {
+                    if now.saturating_sub(*last_send) >= (TIMER_HZ * 3) / 2 {
+                        let _ = send_dns_query(self.cfg, *dns_ip, *dns_mac, &self.host, *src_port, *txid);
+                        *last_send = now;
+                    }
+                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 4 {
+                        self.phase = phase;
+                        return JobPoll::Done(Err(String::from("DNS timeout")));
+                    }
+                    JobPoll::Pending(format!("Resolving {}...", self.host))
                 }
-                JobPoll::Pending(format!("Resolving {}...", self.host))
             }
-            HttpPhase::WaitArp {
-                hop_ip,
-                ref mut last_arp,
-            } => {
-                if let Some(mac) = NET.with(|s| s.lookup_arp(hop_ip)) {
+            HttpPhase::WaitArp { hop_ip, last_arp } => {
+                if let Some(mac) = NET.with(|s| s.lookup_arp(*hop_ip)) {
                     self.dst_mac = mac;
-                    send_tcp(
-                        self.cfg.ip,
-                        self.dst_ip,
-                        self.dst_mac,
-                        self.src_port,
-                        self.port,
-                        self.seq,
-                        0,
-                        TCP_SYN,
-                        &[],
-                    );
+                    send_tcp_syn(self.cfg.ip, self.dst_ip, self.dst_mac, self.src_port, self.port, self.seq);
                     self.seq = self.seq.wrapping_add(1);
-                    self.phase = HttpPhase::WaitSynAck;
+                    phase = HttpPhase::WaitSynAck { last_syn: now };
                     self.started_at = now;
                     self.last_activity = now;
-                    return JobPoll::Pending(format!(
-                        "Connecting to {}:{}...",
-                        format_ip(self.dst_ip),
-                        self.port
-                    ));
+                    JobPoll::Pending(format!("Connecting to {}:{}...", format_ip(self.dst_ip), self.port))
+                } else {
+                    if *last_arp == 0 || now.saturating_sub(*last_arp) >= TIMER_HZ / 3 {
+                        send_arp_request(*hop_ip, self.cfg.ip);
+                        *last_arp = now.max(1);
+                    }
+                    poll();
+                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 2 {
+                        self.phase = phase;
+                        return JobPoll::Done(Err(String::from("Gateway ARP failed")));
+                    }
+                    JobPoll::Pending(format!("Resolving {}...", format_ip(*hop_ip)))
                 }
-                if *last_arp == 0 || now.saturating_sub(*last_arp) >= TIMER_HZ / 3 {
-                    send_arp_request(hop_ip, self.cfg.ip);
-                    *last_arp = now.max(1);
-                }
-                poll();
-                if now.saturating_sub(self.started_at) >= TIMER_HZ * 2 {
-                    return JobPoll::Done(Err("Gateway ARP failed"));
-                }
-                JobPoll::Pending(format!("Resolving {}...", format_ip(hop_ip)))
             }
-            HttpPhase::WaitSynAck => {
+            HttpPhase::WaitSynAck { last_syn } => {
+                let mut connected = false;
+                let mut refused = false;
                 for _ in 0..16 {
                     let Some(frame) = nic::recv_frame() else {
                         break;
@@ -920,7 +1258,8 @@ impl HttpJob {
                         parse_tcp_frame(&frame, self.dst_ip, self.port, self.src_port)
                     {
                         if (flags & TCP_RST) != 0 {
-                            return JobPoll::Done(Err("Connection refused"));
+                            refused = true;
+                            break;
                         }
                         if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) {
                             self.ack = rseq.wrapping_add(1);
@@ -935,113 +1274,138 @@ impl HttpJob {
                                 TCP_ACK,
                                 &[],
                             );
-                            let req = format!(
-                                "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: RustOS\r\nConnection: close\r\n\r\n",
-                                self.path, self.host
-                            );
-                            let bytes = req.as_bytes();
-                            send_tcp(
-                                self.cfg.ip,
-                                self.dst_ip,
-                                self.dst_mac,
-                                self.src_port,
-                                self.port,
-                                self.seq,
-                                self.ack,
-                                TCP_PSH | TCP_ACK,
-                                bytes,
-                            );
-                            self.seq = self.seq.wrapping_add(bytes.len() as u32);
-                            self.phase = HttpPhase::ReceiveBody;
-                            self.last_activity = now;
-                            return JobPoll::Pending(format!("Waiting for {}...", self.path));
+                            connected = true;
+                            break;
                         }
                     } else {
                         handle_background_frame(&frame);
                     }
                 }
-                if now.saturating_sub(self.started_at) >= self.timeout {
-                    return JobPoll::Done(Err("TCP connect timeout"));
+                if refused {
+                    self.phase = phase;
+                    return JobPoll::Done(Err(String::from("Connection refused")));
                 }
-                JobPoll::Pending(format!(
-                    "Connecting to {}:{}...",
-                    format_ip(self.dst_ip),
-                    self.port
-                ))
+                if connected {
+                    let req = build_http_request(&self.host, self.port, self.use_tls, &self.path);
+                    self.last_activity = now;
+                    if self.use_tls {
+                        match tls::TlsSession::new(&self.host, req) {
+                            Ok(mut session) => {
+                                let _ = session.step();
+                                let out = session.take_outgoing();
+                                if !out.is_empty() {
+                                    self.send_segmented(&out);
+                                }
+                                phase = HttpPhase::TlsExchange(session);
+                                JobPoll::Pending(String::from("TLS handshake..."))
+                            }
+                            Err(e) => {
+                                self.phase = phase;
+                                return JobPoll::Done(Err(e));
+                            }
+                        }
+                    } else {
+                        self.send_segmented(&req);
+                        phase = HttpPhase::ReceiveBody;
+                        JobPoll::Pending(format!("Waiting for {}...", self.path))
+                    }
+                } else {
+                    if now.saturating_sub(*last_syn) >= (TIMER_HZ * 6) / 5 {
+                        // Retransmit SYN with original ISN (self.seq - 1).
+                        send_tcp_syn(
+                            self.cfg.ip,
+                            self.dst_ip,
+                            self.dst_mac,
+                            self.src_port,
+                            self.port,
+                            self.seq.wrapping_sub(1),
+                        );
+                        *last_syn = now;
+                    }
+                    if now.saturating_sub(self.started_at) >= self.timeout {
+                        self.phase = phase;
+                        return JobPoll::Done(Err(String::from("TCP connect timeout")));
+                    }
+                    JobPoll::Pending(format!("Connecting to {}:{}...", format_ip(self.dst_ip), self.port))
+                }
             }
             HttpPhase::ReceiveBody => {
-                let mut finished = false;
-                for _ in 0..24 {
+                for _ in 0..32 {
                     let Some(frame) = nic::recv_frame() else {
                         break;
                     };
-                    if let Some((rseq, _rack, flags, data)) =
-                        parse_tcp_frame(&frame, self.dst_ip, self.port, self.src_port)
-                    {
+                    if let Some(chunk) = self.process_tcp_frame(&frame) {
                         self.last_activity = now;
-                        if !data.is_empty() && rseq == self.ack {
-                            if self.raw.len() + data.len() <= 4 * 1024 * 1024 {
-                                self.raw.extend_from_slice(&data);
-                            }
-                            self.ack = self.ack.wrapping_add(data.len() as u32);
-                            send_tcp(
-                                self.cfg.ip,
-                                self.dst_ip,
-                                self.dst_mac,
-                                self.src_port,
-                                self.port,
-                                self.seq,
-                                self.ack,
-                                TCP_ACK,
-                                &[],
-                            );
+                        if !chunk.is_empty() && self.raw.len() + chunk.len() <= 4 * 1024 * 1024 {
+                            self.raw.extend_from_slice(&chunk);
                         }
-                        if (flags & TCP_FIN) != 0 {
-                            self.ack = self.ack.wrapping_add(1);
-                            send_tcp(
-                                self.cfg.ip,
-                                self.dst_ip,
-                                self.dst_mac,
-                                self.src_port,
-                                self.port,
-                                self.seq,
-                                self.ack,
-                                TCP_FIN | TCP_ACK,
-                                &[],
-                            );
-                            finished = true;
-                            break;
-                        }
-                        if (flags & TCP_RST) != 0 {
-                            finished = true;
+                        if self.fin_acked || self.peer_rst {
                             break;
                         }
                     } else {
                         handle_background_frame(&frame);
                     }
                 }
-
-                if finished || now.saturating_sub(self.last_activity) >= self.timeout {
-                    if self.raw.is_empty() {
-                        return JobPoll::Done(Err("Empty HTTP response"));
-                    }
-                    let Some(sep) = self.raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        return JobPoll::Done(Err("Malformed HTTP response"));
-                    };
-                    let header_str = core::str::from_utf8(&self.raw[..sep]).unwrap_or("");
-                    let status_line = header_str.lines().next().unwrap_or("");
-                    let status_code = status_line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .unwrap_or(0);
-                    let body = Vec::from(&self.raw[sep + 4..]);
-                    return JobPoll::Done(Ok(HttpResponse { status_code, body }));
+                let complete = http_response_complete(&self.raw);
+                if complete || self.fin_acked || self.peer_rst || now.saturating_sub(self.last_activity) >= self.timeout {
+                    let buf = core::mem::take(&mut self.raw);
+                    self.phase = phase;
+                    return self.finish_http(&buf);
                 }
-
                 JobPoll::Pending(format!("Receiving ({} bytes)...", self.raw.len()))
             }
-        }
+            HttpPhase::TlsExchange(session) => {
+                for _ in 0..32 {
+                    let Some(frame) = nic::recv_frame() else {
+                        break;
+                    };
+                    if let Some(chunk) = self.process_tcp_frame(&frame) {
+                        self.last_activity = now;
+                        if !chunk.is_empty() {
+                            session.feed_tcp(&chunk);
+                        }
+                    } else {
+                        handle_background_frame(&frame);
+                    }
+                }
+
+                match session.step() {
+                    Ok(tls::TlsStep::Pending(stage)) => {
+                        let out = session.take_outgoing();
+                        if !out.is_empty() {
+                            self.send_segmented(&out);
+                        }
+                        let pt_len = session.plaintext().len();
+                        let complete = http_response_complete(session.plaintext());
+                        if complete || self.fin_acked || self.peer_rst || now.saturating_sub(self.last_activity) >= self.timeout {
+                            let buf = Vec::from(session.plaintext());
+                            self.phase = phase;
+                            return self.finish_http(&buf);
+                        }
+                        if pt_len > 0 {
+                            JobPoll::Pending(format!("HTTPS receiving ({} bytes)...", pt_len))
+                        } else {
+                            JobPoll::Pending(String::from(stage))
+                        }
+                    }
+                    Ok(tls::TlsStep::Done) => {
+                        let out = session.take_outgoing();
+                        if !out.is_empty() {
+                            self.send_segmented(&out);
+                        }
+                        let buf = Vec::from(session.plaintext());
+                        self.phase = phase;
+                        return self.finish_http(&buf);
+                    }
+                    Err(e) => {
+                        self.phase = phase;
+                        return JobPoll::Done(Err(e));
+                    }
+                }
+            }
+        };
+        self.phase = phase;
+        result
     }
 }
 

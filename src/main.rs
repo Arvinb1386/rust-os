@@ -21,9 +21,12 @@ mod pci;
 mod pcnet;
 mod pic;
 mod ramfs;
+mod rng;
+mod rtc;
 mod rtl8139;
 mod serial;
 mod sysinfo;
+mod tls;
 mod updater;
 mod version;
 mod virtio_net;
@@ -123,7 +126,12 @@ pub extern "C" fn _start() -> ! {
     pic::init();
     pic::init_pit(interrupts::TIMER_HZ as u32);
     interrupts::init();
-    serial::_print(format_args!("[ OK ] GDT/TSS, PIC, PIT, IDT ready\n"));
+    rng::seed();
+    let dt = rtc::read_datetime();
+    serial::_print(format_args!(
+        "[ OK ] GDT/TSS, PIC, PIT, IDT, RTC ({:04}-{:02}-{:02} {:02}:{:02}:{:02}Z) ready\n",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    ));
 
     let hhdm_offset = HHDM_REQUEST.response().map(|r| r.data.offset).unwrap_or(0);
     let memmap = MEMMAP_REQUEST

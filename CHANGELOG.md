@@ -3,6 +3,21 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.9.0] - 2026-12-26
+### Added
+- **Native TLS 1.3 / 1.2 HTTPS Stack (`src/tls.rs`):** Integrated pure-Rust, `no_std` unbuffered `rustls` (`0.23`), `rustls-rustcrypto` (`X25519`, `AES-128/256-GCM`, `ChaCha20-Poly1305`, `P-256`/`P-384`, `Ed25519`, `RSA`), and `webpki-roots` root CA bundle directly inside the kernel—zero external proxy required.
+- **CMOS Real-Time Clock (`src/rtc.rs`):** Reads UTC date/time from CMOS registers (`0x70`/`0x71`) and converts to Unix timestamps for strict X.509 certificate validity checking.
+- **Bare-Metal Entropy Source (`src/rng.rs`):** Custom `getrandom` v0.4 backend (`__getrandom_v03_custom`) mixing `RDRAND` (when supported), `RDTSC`, `PIT` ticks, and `RTC` seed through SplitMix64.
+- **Direct GitHub Releases OTA (`src/updater.rs`):** Default updater URL now points directly to `https://api.github.com/repos/Arvinb1386/rust-os/releases/latest`. Parses both GitHub Releases API JSON (`tag_name`, `name`, `body`, `browser_download_url`) and custom `latest.json` manifests, with horizontal URL scrolling inside the input well and ASCII-safe release note rendering.
+
+### Changed
+- **Hardened Non-Blocking TCP/HTTP Client (`src/net.rs`):** Added TCP MSS advertisement (`1400` bytes), segmented writes for TLS records, out-of-order segment reassembly, SYN/DNS retransmissions, HTTP/1.1 `Content-Length` and `Transfer-Encoding: chunked` decoding, and automatic `301`/`302`/`303`/`307`/`308` redirect following.
+- Built versioned ISO: `build/rust-os-v0.9.0.iso` (`6.1 MiB`, strict `webpki-roots`).
+
+### Verified
+- Booted cleanly on UEFI-64 (`AMD PCnet`) with live CMOS RTC (`2026-12-26`) and DHCP (`10.0.2.15`).
+- Verified real TLS 1.3 handshake against `api.github.com:443` in QEMU: strict `webpki-roots` rejected the sandbox proxy's MITM CA with `TLS: invalid peer certificate: UnknownIssuer`, and a temporary sandbox-CA test build completed the encrypted TLS 1.3 handshake + HTTP/1.1 GET and decrypted the live GitHub API response (`HTTP 403` rate limit on the shared sandbox IP).
+
 ## [0.8.0] - 2026-12-26
 ### Fixed
 - **Eliminated UI Freezes on Network Operations:** Rewrote `src/net.rs` and `src/updater.rs` as non-blocking tick-driven state machines (`DhcpJob`, `PingJob`, `HttpJob`, `UpdateJob`) and removed blocking DHCP from boot (`src/main.rs`). Moving the mouse, dragging windows, switching apps, and clicking `Cancel` stay responsive while waiting on DHCP, DNS, Ping, TCP connect timeouts, or HTTP downloads.
