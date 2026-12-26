@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
+The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
+
+## [0.5.0] - 2026-12-26
+### Changed
+- **Direct-to-GUI Boot:** Removed interactive text-mode terminal/shell on boot; the OS launches straight into the graphical desktop environment.
+- **Dark Claymorphism + Glassmorphism Redesign:** Replaced bright neon/colorful accents with a refined monochrome dark titanium & frosted-silver palette (`#0B0C10` obsidian backdrop, ambient monochrome depth orbs, frosted blurred glass windows with inner specular rim highlights, rounded soft-shadow clay buttons and cards, floating top status bar, and centered floating pill dock).
+- Expanded kernel heap from `16 MiB` to `32 MiB` to support cached wallpaper compositing and high-resolution frosted glass rendering.
+- Extracted `src/sysinfo.rs` (CPUID + VM reboot/shutdown) and removed `src/shell.rs`.
+- Built versioned ISO: `build/rust-os-v0.5.0.iso`.
+
+## [0.4.0] - 2026-12-26
+### Added
+- Single-source-of-truth versioning (`src/version.rs`, `env!("CARGO_PKG_VERSION")`) synced with `Makefile` and versioned ISO output (`rust-os-v0.4.0.iso`).
+- **Text Editor** GUI app with live editing, multiline cursor, `Ctrl+S` / Save button writing straight back to RamFS.
+- **Calculator** GUI app with clickable keypad and keyboard input (`0-9`, `+`, `-`, `*`, `/`, `=`, `C`).
+- **Start Menu** popup on the `Rust OS` taskbar button with app launchers, `Shell`, `Reboot`, and `Shutdown`.
+- **Files (RamFS)** toolbar actions (`New`, `Edit`, `Del`) directly inside the desktop explorer.
+- **Maximize / Restore (`□`)** toggle button on every desktop window titlebar.
+- `Ctrl+S` shortcut in the PS/2 keyboard driver (`KeyEvent::CtrlS`).
+- `version` and `edit <file>` shell commands.
+
+## [0.3.1] - 2026-12-26 *(fixed prior to v0.4.0)*
+### Fixed
+- Clamped `BackBuffer::fill_rect` / `fill_rect_alpha` bounds to eliminate out-of-bounds slice panics on `1024x768` (VirtualBox BIOS).
+- Made desktop window layout and Files list pane width responsive to any framebuffer resolution.
+
+## [0.3.0] - 2026-12-26
+### Added
+- Bitmap Physical Memory Manager (`PMM`) and 16 MiB coalescing kernel heap (`GlobalAlloc` + `alloc`).
+- Heap-backed `RamFS` filesystem (`ls`, `cat`, `touch`, `write`, `append`, `rm`, `heap`).
+- Interrupt-driven PS/2 mouse driver (`IRQ12`) with `IRQ2` cascade remapping.
+- Double-buffered graphical desktop (`gui`) with System Monitor, Files Explorer, Quick Terminal, draggable windows, and taskbar.
+
+## [0.2.0] - 2026-12-26
+### Added
+- 64-bit `GDT` and `TSS` with dedicated `IST0` double-fault stack.
+- `8259 PIC` remapping and `PIT` timer at `100 Hz`.
+- `IDT` with stable-Rust assembly trampolines for CPU exceptions and IRQs.
+- Interrupt-driven PS/2 keyboard driver (`IRQ1`) and interactive shell with history and `Tab` completion.
+
+## [0.1.0] - 2026-12-26
+### Added
+- Higher-half `x86_64` `no_std` kernel booted by **Limine 11** (hybrid UEFI + BIOS ISO).
+- Anti-aliased `DejaVu Sans Mono 10x20` framebuffer console and `COM1` serial mirroring.

@@ -1,0 +1,1547 @@
+//! Direct-to-GUI Dark Claymorphism + Glassmorphism Desktop (v0.5.0).
+//!
+//! Features:
+//! - Monochrome obsidian & brushed-platinum palette (calm, classy, zero neon)
+//! - Cached ambient wallpaper with soft sculpted monochrome light orbs
+//! - Real region-scoped separable box blur behind frosted glass windows, dock & top bar
+//! - Anti-aliased SDF rounded rectangles with pillowy clay bevels and soft multi-layer shadows
+//! - Floating top status bar + centered floating glass dock
+//! - Draggable, maximizable apps: System Monitor, Files (RamFS), Text Editor, Calculator
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::arch::asm;
+
+use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
+use crate::interrupts::{TIMER_HZ, ticks};
+use crate::keyboard::{self, KeyEvent};
+use crate::ramfs::RamFs;
+use crate::{console, memory, mouse, serial, sysinfo, version};
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+#[inline]
+fn blend(fg: u32, bg: u32, alpha: u8) -> u32 {
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let fr = (fg >> 16) & 0xFF;
+    let fg_g = (fg >> 8) & 0xFF;
+    let fb = fg & 0xFF;
+    let br = (bg >> 16) & 0xFF;
+    let bg_g = (bg >> 8) & 0xFF;
+    let bb = bg & 0xFF;
+    let r = (fr * a + br * inv + 127) / 255;
+    let g = (fg_g * a + bg_g * inv + 127) / 255;
+    let b = (fb * a + bb * inv + 127) / 255;
+    (r << 16) | (g << 8) | b
+}
+
+// Fast integer square root for smooth SDF rounded corners (zero floating point)
+#[inline]
+fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
+    loop {
+        let next = (x + n / x) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
+    }
+}
+
+// Refined monochrome dark clay & frosted-glass palette
+const WALL_TOP: u32 = rgb(11, 12, 16);        // Deep obsidian
+const WALL_BOTTOM: u32 = rgb(20, 22, 29);     // Soft charcoal
+const GLASS_TINT: u32 = rgb(24, 26, 34);      // Frosted dark glass body
+const GLASS_BAR_TINT: u32 = rgb(19, 21, 27);  // Top bar & dock tint
+const GLASS_TOP_RIM: u32 = rgb(255, 255, 255);
+const CLAY_TOP: u32 = rgb(44, 47, 57);        // Elevated pillowy clay highlight
+const CLAY_BOTTOM: u32 = rgb(31, 33, 41);     // Soft matte clay base
+const CLAY_ACTIVE_TOP: u32 = rgb(62, 66, 78);
+const CLAY_ACTIVE_BOT: u32 = rgb(45, 48, 58);
+const CLAY_WELL: u32 = rgb(15, 16, 21);       // Recessed well/input/track
+const PEARL_TOP: u32 = rgb(236, 238, 244);    // Primary understated accent
+const PEARL_BOT: u32 = rgb(196, 200, 212);
+const TEXT_PRIMARY: u32 = rgb(240, 241, 246);
+const TEXT_MUTED: u32 = rgb(146, 151, 166);
+const TEXT_DIM: u32 = rgb(104, 109, 124);
+const TEXT_DARK: u32 = rgb(18, 20, 26);
+const DOT_CLOSE: u32 = rgb(184, 108, 112);    // Subtle muted clay-rose
+const DOT_MAX: u32 = rgb(104, 110, 126);      // Brushed graphite
+const STATUS_SAGE: u32 = rgb(134, 168, 152);  // Restrained muted sage
+const DIVIDER: u32 = rgb(64, 68, 82);
+const SHADOW_COLOR: u32 = rgb(4, 5, 8);
+
+const TOPBAR_H: i32 = 34;
+const DOCK_H: i32 = 52;
+const DOCK_BOTTOM_MARGIN: i32 = 14;
+const TITLEBAR_H: i32 = 38;
+
+const WIN_SYS: usize = 0;
+const WIN_FILES: usize = 1;
+const WIN_EDITOR: usize = 2;
+const WIN_CALC: usize = 3;
+const WIN_COUNT: usize = 4;
+
+const CURSOR_H: usize = 18;
+const CURSOR_SPRITE: [&str; CURSOR_H] = [
+    "B           ",
+    "BB          ",
+    "BWB         ",
+    "BWWB        ",
+    "BWWWB       ",
+    "BWWWWB      ",
+    "BWWWWWB     ",
+    "BWWWWWWB    ",
+    "BWWWWWWWB   ",
+    "BWWWWWWWWB  ",
+    "BWWWWWWWWWB ",
+    "BWWWWWWBBBB ",
+    "BWWBWWB     ",
+    "BWB BWWB    ",
+    "BB  BWWB    ",
+    "B    BWWB   ",
+    "     BWWB   ",
+    "      BB    ",
+];
+
+/// Returns coverage alpha (0..=255) for an anti-aliased rounded rectangle SDF.
+#[inline]
+fn rounded_rect_alpha(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, r: i32) -> u8 {
+    let rx = r.min(w / 2).min(h / 2).max(0);
+    let qx = (px - x).min(x + w - 1 - px);
+    let qy = (py - y).min(y + h - 1 - py);
+    if qx < 0 || qy < 0 {
+        return 0;
+    }
+    if qx >= rx || qy >= rx {
+        return 255;
+    }
+    let dx = (rx - qx) as i64;
+    let dy = (rx - qy) as i64;
+    let dist_fp = isqrt_u64((dx * dx + dy * dy) as u64 * 256) as i64; // 1/16 px units
+    let r_fp = (rx as i64) * 16;
+    let diff = r_fp - dist_fp;
+    if diff >= 8 {
+        255
+    } else if diff <= -8 {
+        0
+    } else {
+        (((diff + 8) * 255) / 16) as u8
+    }
+}
+
+struct Compositor {
+    w: usize,
+    h: usize,
+    wallpaper: Vec<u32>,
+    pixels: Vec<u32>,
+    blur_tmp: Vec<u32>,
+}
+
+impl Compositor {
+    fn new(w: usize, h: usize) -> Self {
+        let mut comp = Self {
+            w,
+            h,
+            wallpaper: vec![WALL_TOP; w * h],
+            pixels: vec![WALL_TOP; w * h],
+            blur_tmp: Vec::new(),
+        };
+        comp.generate_wallpaper();
+        comp
+    }
+
+    /// Generates a calm, sculpted monochrome dark backdrop with soft light orbs
+    /// and a subtle matte-clay arch/ring so frosted glass blur visibly shines through.
+    fn generate_wallpaper(&mut self) {
+        let w = self.w;
+        let h = self.h;
+        let wi = w as i64;
+        let hi = h as i64;
+
+        // Three restrained monochrome light sources (silver-graphite & warm pewter)
+        let o1x = (wi * 24) / 100;
+        let o1y = (hi * 28) / 100;
+        let o1r2 = ((wi * 36) / 100).max(120).pow(2);
+
+        let o2x = (wi * 76) / 100;
+        let o2y = (hi * 66) / 100;
+        let o2r2 = ((wi * 42) / 100).max(140).pow(2);
+
+        let o3x = (wi * 52) / 100;
+        let o3y = (hi * 92) / 100;
+        let o3r2 = ((wi * 30) / 100).max(100).pow(2);
+
+        // Soft floating monochrome ring/disc behind windows for authentic glass refraction
+        let ring_cx = (wi * 52) / 100;
+        let ring_cy = (hi * 44) / 100;
+        let ring_r = (hi * 31) / 100;
+        let ring_thick = (hi * 7) / 100;
+
+        for y in 0..h {
+            let yi = y as i64;
+            let ty = ((y * 255) / h.max(1)) as u8;
+            let base_row = blend(WALL_BOTTOM, WALL_TOP, ty);
+            let row_off = y * w;
+            for x in 0..w {
+                let xi = x as i64;
+                let mut c = base_row;
+
+                // Soft radial orb 1 (cool silver-graphite glow)
+                let d1 = (xi - o1x) * (xi - o1x) + (yi - o1y) * (yi - o1y);
+                if d1 < o1r2 {
+                    let s = (o1r2 - d1) * 100 / o1r2;
+                    let a = ((s * s) / 180).min(56) as u8;
+                    c = blend(rgb(96, 102, 120), c, a);
+                }
+
+                // Soft radial orb 2 (warm graphite glow)
+                let d2 = (xi - o2x) * (xi - o2x) + (yi - o2y) * (yi - o2y);
+                if d2 < o2r2 {
+                    let s = (o2r2 - d2) * 100 / o2r2;
+                    let a = ((s * s) / 190).min(48) as u8;
+                    c = blend(rgb(104, 100, 110), c, a);
+                }
+
+                // Subtle bottom-center ambient bounce under dock
+                let d3 = (xi - o3x) * (xi - o3x) + (yi - o3y) * (yi - o3y);
+                if d3 < o3r2 {
+                    let s = (o3r2 - d3) * 100 / o3r2;
+                    let a = ((s * s) / 220).min(42) as u8;
+                    c = blend(rgb(138, 142, 156), c, a);
+                }
+
+                // Soft sculpted monochrome clay ring (gives glass windows something rich to blur)
+                let dr2 = (xi - ring_cx) * (xi - ring_cx) + (yi - ring_cy) * (yi - ring_cy);
+                let inner = (ring_r - ring_thick).max(0);
+                let outer = ring_r + ring_thick;
+                if dr2 >= inner * inner && dr2 <= outer * outer {
+                    let dist = isqrt_u64(dr2 as u64) as i64;
+                    let edge = (dist - ring_r).abs();
+                    if edge < ring_thick {
+                        let f = ((ring_thick - edge) * 255) / ring_thick.max(1);
+                        let shade = if yi < ring_cy {
+                            rgb(148, 152, 168)
+                        } else {
+                            rgb(70, 74, 88)
+                        };
+                        let alpha = ((f * 42) / 255) as u8;
+                        c = blend(shade, c, alpha);
+                    }
+                }
+
+                self.wallpaper[row_off + x] = c;
+            }
+        }
+    }
+
+    fn reset_frame(&mut self) {
+        self.pixels.copy_from_slice(&self.wallpaper);
+    }
+
+    #[inline]
+    fn set_px(&mut self, x: i32, y: i32, color: u32) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            self.pixels[(y as usize) * self.w + (x as usize)] = color;
+        }
+    }
+
+    #[inline]
+    fn blend_px(&mut self, x: i32, y: i32, fg: u32, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            let idx = (y as usize) * self.w + (x as usize);
+            self.pixels[idx] = if alpha == 255 {
+                fg
+            } else {
+                blend(fg, self.pixels[idx], alpha)
+            };
+        }
+    }
+
+    /// Applies a fast 2x-downsampled frosted blur to a bounded region for silky-smooth glassmorphism.
+    fn blur_region(&mut self, x: i32, y: i32, w: i32, h: i32, _radius: usize) {
+        let x0 = x.clamp(0, self.w as i32) as usize;
+        let y0 = y.clamp(0, self.h as i32) as usize;
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32) as usize;
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        // 4x downsampled grid for creamy wide-radius glass blur at very low CPU cost
+        let dw = rw.div_ceil(4).max(1);
+        let dh = rh.div_ceil(4).max(1);
+        let need = dw * dh * 2;
+        if self.blur_tmp.len() < need {
+            self.blur_tmp.resize(need, 0);
+        }
+        let (ds, tmp) = self.blur_tmp.split_at_mut(dw * dh);
+
+        // Downsample 4x4 blocks by averaging corner/center samples
+        for gy in 0..dh {
+            let sy0 = (y0 + gy * 4).min(self.h - 1);
+            let sy1 = (sy0 + 2).min(self.h - 1);
+            for gx in 0..dw {
+                let sx0 = (x0 + gx * 4).min(self.w - 1);
+                let sx1 = (sx0 + 2).min(self.w - 1);
+                let p0 = self.pixels[sy0 * self.w + sx0];
+                let p1 = self.pixels[sy0 * self.w + sx1];
+                let p2 = self.pixels[sy1 * self.w + sx0];
+                let p3 = self.pixels[sy1 * self.w + sx1];
+                let r = (((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p2 >> 16) & 0xFF) + ((p3 >> 16) & 0xFF)) >> 2;
+                let g = (((p0 >> 8) & 0xFF) + ((p1 >> 8) & 0xFF) + ((p2 >> 8) & 0xFF) + ((p3 >> 8) & 0xFF)) >> 2;
+                let b = ((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF)) >> 2;
+                ds[gy * dw + gx] = (r << 16) | (g << 8) | b;
+            }
+        }
+
+        // Fast 3-tap horizontal + vertical pass on downsampled grid -> tmp then back to ds
+        for gy in 0..dh {
+            let row = gy * dw;
+            for gx in 0..dw {
+                let l = ds[row + gx.saturating_sub(1)];
+                let c = ds[row + gx];
+                let rt = ds[row + (gx + 1).min(dw - 1)];
+                let r = (((l >> 16) & 0xFF) + (((c >> 16) & 0xFF) << 1) + ((rt >> 16) & 0xFF)) >> 2;
+                let g = (((l >> 8) & 0xFF) + (((c >> 8) & 0xFF) << 1) + ((rt >> 8) & 0xFF)) >> 2;
+                let b = ((l & 0xFF) + ((c & 0xFF) << 1) + (rt & 0xFF)) >> 2;
+                tmp[row + gx] = (r << 16) | (g << 8) | b;
+            }
+        }
+        for gy in 0..dh {
+            let u = gy.saturating_sub(1) * dw;
+            let c_row = gy * dw;
+            let d = (gy + 1).min(dh - 1) * dw;
+            for gx in 0..dw {
+                let pu = tmp[u + gx];
+                let pc = tmp[c_row + gx];
+                let pd = tmp[d + gx];
+                let r = (((pu >> 16) & 0xFF) + (((pc >> 16) & 0xFF) << 1) + ((pd >> 16) & 0xFF)) >> 2;
+                let g = (((pu >> 8) & 0xFF) + (((pc >> 8) & 0xFF) << 1) + ((pd >> 8) & 0xFF)) >> 2;
+                let b = ((pu & 0xFF) + ((pc & 0xFF) << 1) + (pd & 0xFF)) >> 2;
+                ds[c_row + gx] = (r << 16) | (g << 8) | b;
+            }
+        }
+
+        // Write blurred result back into pixels
+        for ry in 0..rh {
+            let gy = (ry / 4).min(dh - 1);
+            let dst_row = (y0 + ry) * self.w + x0;
+            let src_row = gy * dw;
+            for rx in 0..rw {
+                self.pixels[dst_row + rx] = ds[src_row + (rx / 4).min(dw - 1)];
+            }
+        }
+    }
+
+    fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha: u8) {
+        if w <= 0 || h <= 0 || alpha == 0 {
+            return;
+        }
+        let x0 = x.clamp(0, self.w as i32);
+        let y0 = y.clamp(0, self.h as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let cov = rounded_rect_alpha(px, py, x, y, w, h, r);
+                if cov > 0 {
+                    let a = ((cov as u16 * alpha as u16) / 255) as u8;
+                    self.blend_px(px, py, color, a);
+                }
+            }
+        }
+    }
+
+    fn draw_rounded_border(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha_top: u8, alpha_bot: u8) {
+        if w <= 2 || h <= 2 {
+            return;
+        }
+        let x0 = x.clamp(0, self.w as i32);
+        let y0 = y.clamp(0, self.h as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let ir = (r - 1).max(0);
+        for py in y0..y1 {
+            let t = ((py - y).max(0) as u32 * 255) / (h.max(1) as u32);
+            let edge_alpha = ((alpha_top as u32 * (255 - t) + alpha_bot as u32 * t) / 255) as u8;
+            for px in x0..x1 {
+                let outer = rounded_rect_alpha(px, py, x, y, w, h, r);
+                if outer == 0 {
+                    continue;
+                }
+                let inner = rounded_rect_alpha(px, py, x + 1, y + 1, w - 2, h - 2, ir);
+                let ring = outer.saturating_sub(inner);
+                if ring > 0 {
+                    let a = ((ring as u16 * edge_alpha as u16) / 255) as u8;
+                    self.blend_px(px, py, color, a);
+                }
+            }
+        }
+    }
+
+    /// Soft multi-layer ambient shadow for floating clay & glass elements.
+    fn draw_soft_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, depth: i32) {
+        self.fill_rounded_rect(x - depth, y + depth / 2 + 2, w + depth * 2, h + depth, r + depth, SHADOW_COLOR, 28);
+        self.fill_rounded_rect(x - depth / 2, y + depth / 2 + 1, w + depth, h + depth / 2, r + depth / 2, SHADOW_COLOR, 42);
+        self.fill_rounded_rect(x, y + 3, w, h, r, SHADOW_COLOR, 65);
+    }
+
+    /// Frosted glass panel: shadow + live blur behind + dark tint + specular rim highlight.
+    fn draw_glass_panel(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, tint: u32, tint_alpha: u8, active: bool) {
+        self.draw_soft_shadow(x, y, w, h, r, if active { 14 } else { 9 });
+        // Fast frosted blur behind the panel
+        self.blur_region(x, y, w, h, 8);
+        self.fill_rounded_rect(x, y, w, h, r, tint, tint_alpha);
+        // Subtle inner top gloss sheen
+        self.fill_rounded_rect(x + 2, y + 2, w - 4, (h / 3).min(46), (r - 2).max(2), GLASS_TOP_RIM, if active { 10 } else { 6 });
+        // Specular rim (stronger on top edge like real thick glass)
+        self.draw_rounded_border(
+            x,
+            y,
+            w,
+            h,
+            r,
+            GLASS_TOP_RIM,
+            if active { 56 } else { 32 },
+            if active { 16 } else { 10 },
+        );
+    }
+
+    /// Tactile pillowy clay button/card with soft gradient, shadow, and inner bevel.
+    fn draw_clay_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, top_c: u32, bot_c: u32, highlight_alpha: u8, shadow: bool) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if shadow {
+            self.fill_rounded_rect(x, y + 3, w, h, r, SHADOW_COLOR, 78);
+        }
+        let x0 = x.clamp(0, self.w as i32);
+        let y0 = y.clamp(0, self.h as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let t = (((py - y).max(0) as u32) * 255 / h.max(1) as u32) as u8;
+            let row_c = blend(bot_c, top_c, t);
+            for px in x0..x1 {
+                let cov = rounded_rect_alpha(px, py, x, y, w, h, r);
+                if cov > 0 {
+                    self.blend_px(px, py, row_c, cov);
+                }
+            }
+        }
+        // Soft pillowy inner top rim highlight
+        self.draw_rounded_border(x, y, w, h, r, GLASS_TOP_RIM, highlight_alpha, 8);
+    }
+
+    fn draw_recessed_well(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32) {
+        self.fill_rounded_rect(x, y, w, h, r, CLAY_WELL, 215);
+        self.draw_rounded_border(x, y, w, h, r, SHADOW_COLOR, 110, 20);
+        self.draw_rounded_border(x, y, w, h, r, GLASS_TOP_RIM, 6, 22);
+    }
+
+    fn draw_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize) {
+        let r = h / 2;
+        self.draw_recessed_well(x, y, w, h, r);
+        let filled = ((w.saturating_sub(4).max(0) as usize) * pct.min(100)) / 100;
+        if filled >= 6 {
+            self.draw_clay_rect(x + 2, y + 2, filled as i32, h - 4, (h - 4) / 2, PEARL_TOP, PEARL_BOT, 85, false);
+        }
+    }
+
+    fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32, alpha: u8) {
+        self.fill_rounded_rect(cx - r, cy - r, r * 2 + 1, r * 2 + 1, r, color, alpha);
+    }
+
+    fn draw_hline(&mut self, x: i32, y: i32, w: i32, color: u32, alpha: u8) {
+        let x0 = x.clamp(0, self.w as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        for px in x0..x1 {
+            self.blend_px(px, y, color, alpha);
+        }
+    }
+
+    fn draw_text(&mut self, mut x: i32, y: i32, text: &str, color: u32, max_x: i32) {
+        for ch in text.chars() {
+            if x + (GLYPH_WIDTH as i32) > max_x {
+                break;
+            }
+            let bitmap = glyph(ch);
+            for row in 0..GLYPH_HEIGHT {
+                let off = row * GLYPH_WIDTH;
+                let py = y + row as i32;
+                for col in 0..GLYPH_WIDTH {
+                    let a = bitmap[off + col];
+                    if a > 0 {
+                        self.blend_px(x + col as i32, py, color, a);
+                    }
+                }
+            }
+            x += GLYPH_WIDTH as i32;
+        }
+    }
+
+    fn draw_text_centered(&mut self, rect: (i32, i32, i32, i32), text: &str, color: u32) {
+        let (x, y, w, h) = rect;
+        let tw = (text.len() * GLYPH_WIDTH) as i32;
+        let tx = x + ((w - tw).max(0)) / 2;
+        let ty = y + ((h - GLYPH_HEIGHT as i32).max(0)) / 2;
+        self.draw_text(tx, ty, text, color, x + w - 2);
+    }
+
+    fn draw_cursor(&mut self, mx: i32, my: i32) {
+        for (ry, line) in CURSOR_SPRITE.iter().enumerate() {
+            for (rx, b) in line.bytes().enumerate() {
+                match b {
+                    b'B' => self.set_px(mx + rx as i32, my + ry as i32, rgb(12, 14, 19)),
+                    b'W' => self.set_px(mx + rx as i32, my + ry as i32, rgb(248, 249, 252)),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+struct Window {
+    id: usize,
+    title: &'static str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    saved_rect: Option<(i32, i32, i32, i32)>,
+    open: bool,
+}
+
+impl Window {
+    fn close_dot(&self) -> (i32, i32) {
+        (self.x + self.w - 22, self.y + TITLEBAR_H / 2)
+    }
+
+    fn max_dot(&self) -> (i32, i32) {
+        (self.x + self.w - 46, self.y + TITLEBAR_H / 2)
+    }
+
+    fn hit_circle(mx: i32, my: i32, center: (i32, i32), r: i32) -> bool {
+        let dx = mx - center.0;
+        let dy = my - center.1;
+        dx * dx + dy * dy <= r * r
+    }
+
+    fn in_titlebar(&self, mx: i32, my: i32) -> bool {
+        mx >= self.x && mx < self.x + self.w - 60 && my >= self.y && my < self.y + TITLEBAR_H
+    }
+
+    fn in_bounds(&self, mx: i32, my: i32) -> bool {
+        mx >= self.x && mx < self.x + self.w && my >= self.y && my < self.y + self.h
+    }
+
+    fn toggle_maximize(&mut self, sw_i: i32, bottom_limit: i32) {
+        if let Some((ox, oy, ow, oh)) = self.saved_rect.take() {
+            self.x = ox;
+            self.y = oy;
+            self.w = ow;
+            self.h = oh;
+        } else {
+            self.saved_rect = Some((self.x, self.y, self.w, self.h));
+            self.x = 16;
+            self.y = TOPBAR_H + 10;
+            self.w = (sw_i - 32).max(260);
+            self.h = (bottom_limit - self.y - 10).max(200);
+        }
+    }
+}
+
+struct CalcState {
+    display: String,
+    acc: i64,
+    pending_op: Option<char>,
+    reset_on_digit: bool,
+    error: bool,
+}
+
+impl CalcState {
+    fn new() -> Self {
+        Self {
+            display: String::from("0"),
+            acc: 0,
+            pending_op: None,
+            reset_on_digit: true,
+            error: false,
+        }
+    }
+
+    fn press(&mut self, key: char) {
+        match key {
+            'C' | 'c' => *self = Self::new(),
+            '0'..='9' => {
+                if self.error || self.reset_on_digit || self.display == "0" {
+                    self.display.clear();
+                    self.error = false;
+                    self.reset_on_digit = false;
+                }
+                if self.display.len() < 15 {
+                    self.display.push(key);
+                }
+            }
+            'B' => {
+                if !self.error && !self.reset_on_digit {
+                    self.display.pop();
+                    if self.display.is_empty() || self.display == "-" {
+                        self.display = String::from("0");
+                        self.reset_on_digit = true;
+                    }
+                }
+            }
+            '+' | '-' | '*' | '/' => {
+                let val = self.parse_display();
+                if let Some(op) = self.pending_op
+                    && !self.reset_on_digit
+                {
+                    self.apply(op, val);
+                } else {
+                    self.acc = val;
+                }
+                if !self.error {
+                    self.pending_op = Some(key);
+                    self.reset_on_digit = true;
+                }
+            }
+            '=' => {
+                if let Some(op) = self.pending_op.take() {
+                    let val = self.parse_display();
+                    self.apply(op, val);
+                    self.reset_on_digit = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_display(&self) -> i64 {
+        self.display.parse::<i64>().unwrap_or(0)
+    }
+
+    fn apply(&mut self, op: char, rhs: i64) {
+        let res = match op {
+            '+' => self.acc.checked_add(rhs),
+            '-' => self.acc.checked_sub(rhs),
+            '*' => self.acc.checked_mul(rhs),
+            '/' => {
+                if rhs == 0 {
+                    None
+                } else {
+                    self.acc.checked_div(rhs)
+                }
+            }
+            _ => Some(rhs),
+        };
+        match res {
+            Some(v) => {
+                self.acc = v;
+                self.display = format!("{}", v);
+            }
+            None => {
+                self.display = String::from("Error");
+                self.pending_op = None;
+                self.error = true;
+                self.reset_on_digit = true;
+            }
+        }
+    }
+}
+
+struct EditorState {
+    filename: String,
+    buffer: String,
+    modified: bool,
+    status: String,
+}
+
+impl EditorState {
+    fn open_file(&mut self, ramfs: &RamFs, name: &str) {
+        self.filename = String::from(name);
+        self.buffer = String::from(ramfs.read(name).unwrap_or(""));
+        self.modified = false;
+        self.status = String::from("Saved");
+    }
+
+    fn save(&mut self, ramfs: &mut RamFs) {
+        if self.filename.is_empty() {
+            self.filename = String::from("untitled.txt");
+        }
+        ramfs.write(&self.filename, &self.buffer);
+        self.modified = false;
+        self.status = format!("Saved {}B", self.buffer.len());
+    }
+}
+
+fn hit_rect(mx: i32, my: i32, rect: (i32, i32, i32, i32)) -> bool {
+    let (x, y, w, h) = rect;
+    mx >= x && mx < x + w && my >= y && my < y + h
+}
+
+fn bring_to_front(order: &mut [usize; WIN_COUNT], target: usize) {
+    if let Some(pos) = order.iter().position(|&v| v == target) {
+        for i in pos..(WIN_COUNT - 1) {
+            order[i] = order[i + 1];
+        }
+        order[WIN_COUNT - 1] = target;
+    }
+}
+
+/// Launches the pure-GUI Dark Clay + Glassmorphism desktop (runs forever).
+pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str) -> ! {
+    let (sw, sh) = match console::screen_size() {
+        Some(dims) => dims,
+        None => {
+            serial::_print(format_args!("[FAIL] No framebuffer available for GUI.\n"));
+            loop {
+                unsafe {
+                    asm!("hlt", options(nomem, nostack));
+                }
+            }
+        }
+    };
+
+    mouse::set_bounds(sw, sh);
+    serial::_print(format_args!(
+        "[ OK ] Direct-to-GUI {} desktop launched ({}x{})\n",
+        version::VERSION_TAG,
+        sw,
+        sh
+    ));
+
+    let mut comp = Compositor::new(sw, sh);
+
+    let sw_i = sw as i32;
+    let sh_i = sh as i32;
+    let dock_y = sh_i - DOCK_H - DOCK_BOTTOM_MARGIN;
+    let dock_w = 516.min(sw_i - 32);
+    let dock_x = (sw_i - dock_w) / 2;
+    let work_top = TOPBAR_H + 18;
+    let work_bottom = dock_y - 18;
+    let work_h = (work_bottom - work_top).max(260);
+    let margin = if sw_i >= 1200 { 44 } else { 22 };
+    let gap = if sw_i >= 1200 { 28 } else { 18 };
+    let usable_w = (sw_i - margin * 2).max(400);
+
+    // Calm, airy, balanced two-window default layout
+    let sys_w = ((usable_w * 42) / 100).clamp(360, 500);
+    let sys_h = 330.min(work_h - 16);
+    let sys_y = work_top + (work_h - sys_h) / 3;
+
+    let files_x = margin + sys_w + gap;
+    let files_w = (usable_w - sys_w - gap).max(340);
+    let files_h = 410.min(work_h - 12);
+    let files_y = work_top + (work_h - files_h) / 2;
+
+    let ed_w = ((usable_w * 60) / 100).clamp(440, 680);
+    let ed_h = (work_h - 56).clamp(300, 440);
+    let ed_x = (sw_i - ed_w) / 2;
+    let ed_y = work_top + (work_h - ed_h) / 2;
+
+    let calc_w = 278;
+    let calc_h = 352;
+    let calc_x = (sw_i - calc_w) / 2;
+    let calc_y = work_top + (work_h - calc_h) / 2;
+
+    let mut windows = [
+        Window {
+            id: WIN_SYS,
+            title: "System",
+            x: margin,
+            y: sys_y,
+            w: sys_w,
+            h: sys_h,
+            saved_rect: None,
+            open: true,
+        },
+        Window {
+            id: WIN_FILES,
+            title: "Files",
+            x: files_x,
+            y: files_y,
+            w: files_w,
+            h: files_h,
+            saved_rect: None,
+            open: true,
+        },
+        Window {
+            id: WIN_EDITOR,
+            title: "Editor",
+            x: ed_x,
+            y: ed_y,
+            w: ed_w,
+            h: ed_h,
+            saved_rect: None,
+            open: false,
+        },
+        Window {
+            id: WIN_CALC,
+            title: "Calculator",
+            x: calc_x,
+            y: calc_y,
+            w: calc_w,
+            h: calc_h,
+            saved_rect: None,
+            open: false,
+        },
+    ];
+    let mut order: [usize; WIN_COUNT] = [WIN_EDITOR, WIN_CALC, WIN_SYS, WIN_FILES];
+
+    let mut selected_file: usize = 0;
+    let mut new_file_counter: usize = 1;
+    let mut editor = EditorState {
+        filename: String::from("readme.txt"),
+        buffer: String::new(),
+        modified: false,
+        status: String::from("Saved"),
+    };
+    if let Some(first) = ramfs.files().first() {
+        let name = first.name.clone();
+        editor.open_file(ramfs, &name);
+    }
+    let mut calc = CalcState::new();
+
+    let mut menu_open = false;
+    let mut dragging: Option<(usize, i32, i32)> = None;
+    let mut prev_buttons: u8 = 0;
+    let mut prev_mouse = mouse::state();
+    let mut last_tick = ticks();
+    let mut dirty = true;
+
+    // Dock pill geometry (centered 5 tactile buttons inside floating dock)
+    let pill_w = 88;
+    let pill_h = 34;
+    let pill_gap = 12;
+    let total_pills = 5 * pill_w + 4 * pill_gap;
+    let pills_x0 = dock_x + (dock_w - total_pills) / 2;
+    let pill_y = dock_y + (DOCK_H - pill_h) / 2 - 2;
+    let dock_apps = (pills_x0, pill_y, pill_w, pill_h);
+    let dock_sys = (pills_x0 + (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_files = (pills_x0 + 2 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_edit = (pills_x0 + 3 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_calc = (pills_x0 + 4 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+
+    // Top-right power/control button
+    let top_power_btn = (sw_i - 84, 5, 70, 24);
+
+    // Floating control/apps popover above the dock
+    let menu_w = 240;
+    let menu_items: [(&str, usize); 6] = [
+        ("System Monitor", 0),
+        ("Files", 1),
+        ("Text Editor", 2),
+        ("Calculator", 3),
+        ("Restart", 4),
+        ("Shut Down", 5),
+    ];
+    let menu_item_h = 32;
+    let menu_h = 42 + (menu_items.len() as i32) * menu_item_h + 12;
+    let menu_x = dock_x;
+    let menu_y = dock_y - menu_h - 10;
+
+    const CALC_KEYS: [[char; 4]; 4] = [
+        ['7', '8', '9', '/'],
+        ['4', '5', '6', '*'],
+        ['1', '2', '3', '-'],
+        ['C', '0', '=', '+'],
+    ];
+
+    loop {
+        let top_open = order.iter().rev().copied().find(|&id| windows[id].open);
+
+        // 1. Keyboard routing (Editor & Calculator)
+        while let Some(ev) = keyboard::pop_event() {
+            match ev {
+                KeyEvent::Esc => {
+                    if menu_open {
+                        menu_open = false;
+                        dirty = true;
+                    }
+                }
+                KeyEvent::CtrlS if top_open == Some(WIN_EDITOR) => {
+                    editor.save(ramfs);
+                    dirty = true;
+                }
+                _ => match top_open {
+                    Some(WIN_EDITOR) => match ev {
+                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+                            if editor.buffer.len() < 4096 {
+                                editor.buffer.push(ch);
+                                editor.modified = true;
+                                editor.status = String::from("Unsaved");
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Enter => {
+                            if editor.buffer.len() < 4096 {
+                                editor.buffer.push('\n');
+                                editor.modified = true;
+                                editor.status = String::from("Unsaved");
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Backspace => {
+                            if editor.buffer.pop().is_some() {
+                                editor.modified = true;
+                                editor.status = String::from("Unsaved");
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Tab => {
+                            if editor.buffer.len() + 2 < 4096 {
+                                editor.buffer.push_str("  ");
+                                editor.modified = true;
+                                editor.status = String::from("Unsaved");
+                                dirty = true;
+                            }
+                        }
+                        _ => {}
+                    },
+                    Some(WIN_CALC) => match ev {
+                        KeyEvent::Char(ch) => {
+                            calc.press(ch);
+                            dirty = true;
+                        }
+                        KeyEvent::Enter => {
+                            calc.press('=');
+                            dirty = true;
+                        }
+                        KeyEvent::Backspace => {
+                            calc.press('B');
+                            dirty = true;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                },
+            }
+        }
+
+        // 2. Mouse input
+        let m = mouse::state();
+        let left_down = (m.buttons & 1) != 0;
+        let left_pressed = left_down && (prev_buttons & 1) == 0;
+
+        if m.x != prev_mouse.x || m.y != prev_mouse.y {
+            dirty = true;
+            prev_mouse = m;
+        }
+
+        if left_pressed {
+            let mut handled = false;
+            if menu_open {
+                if hit_rect(m.x, m.y, (menu_x, menu_y, menu_w, menu_h)) {
+                    handled = true;
+                    let rel_y = m.y - (menu_y + 42);
+                    if rel_y >= 0 {
+                        let idx = (rel_y / menu_item_h) as usize;
+                        if let Some(&(_, action)) = menu_items.get(idx) {
+                            match action {
+                                0 => {
+                                    windows[WIN_SYS].open = true;
+                                    bring_to_front(&mut order, WIN_SYS);
+                                }
+                                1 => {
+                                    windows[WIN_FILES].open = true;
+                                    bring_to_front(&mut order, WIN_FILES);
+                                }
+                                2 => {
+                                    windows[WIN_EDITOR].open = true;
+                                    bring_to_front(&mut order, WIN_EDITOR);
+                                }
+                                3 => {
+                                    windows[WIN_CALC].open = true;
+                                    bring_to_front(&mut order, WIN_CALC);
+                                }
+                                4 => sysinfo::power_reboot(),
+                                5 => sysinfo::power_shutdown(),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                menu_open = false;
+                dirty = true;
+            }
+
+            if !handled {
+                if hit_rect(m.x, m.y, top_power_btn) {
+                    menu_open = !menu_open;
+                    dirty = true;
+                } else if hit_rect(m.x, m.y, (dock_x, dock_y, dock_w, DOCK_H)) {
+                    if hit_rect(m.x, m.y, dock_apps) {
+                        menu_open = !menu_open;
+                    } else if hit_rect(m.x, m.y, dock_sys) {
+                        windows[WIN_SYS].open = true;
+                        bring_to_front(&mut order, WIN_SYS);
+                    } else if hit_rect(m.x, m.y, dock_files) {
+                        windows[WIN_FILES].open = true;
+                        bring_to_front(&mut order, WIN_FILES);
+                    } else if hit_rect(m.x, m.y, dock_edit) {
+                        windows[WIN_EDITOR].open = true;
+                        bring_to_front(&mut order, WIN_EDITOR);
+                    } else if hit_rect(m.x, m.y, dock_calc) {
+                        windows[WIN_CALC].open = true;
+                        bring_to_front(&mut order, WIN_CALC);
+                    }
+                    dirty = true;
+                } else {
+                    let mut hit_idx: Option<usize> = None;
+                    for &idx in order.iter().rev() {
+                        if windows[idx].open && windows[idx].in_bounds(m.x, m.y) {
+                            hit_idx = Some(idx);
+                            break;
+                        }
+                    }
+                    if let Some(idx) = hit_idx {
+                        bring_to_front(&mut order, idx);
+                        let close_c = windows[idx].close_dot();
+                        let max_c = windows[idx].max_dot();
+                        if Window::hit_circle(m.x, m.y, close_c, 10) {
+                            windows[idx].open = false;
+                            dragging = None;
+                        } else if Window::hit_circle(m.x, m.y, max_c, 10) {
+                            windows[idx].toggle_maximize(sw_i, dock_y);
+                            dragging = None;
+                        } else if windows[idx].in_titlebar(m.x, m.y) {
+                            if windows[idx].saved_rect.is_none() {
+                                dragging = Some((idx, m.x - windows[idx].x, m.y - windows[idx].y));
+                            }
+                        } else {
+                            match windows[idx].id {
+                                WIN_FILES => {
+                                    let wx = windows[idx].x;
+                                    let wy = windows[idx].y;
+                                    let ww = windows[idx].w;
+                                    let tb_y = wy + TITLEBAR_H + 10;
+                                    let btn_new = (wx + 16, tb_y, 64, 26);
+                                    let btn_ed = (wx + 88, tb_y, 64, 26);
+                                    let btn_del = (wx + 160, tb_y, 64, 26);
+                                    if hit_rect(m.x, m.y, btn_new) {
+                                        let name = format!("note{}.txt", new_file_counter);
+                                        new_file_counter += 1;
+                                        ramfs.write(&name, "New note.\n");
+                                        selected_file = ramfs.files().len().saturating_sub(1);
+                                        editor.open_file(ramfs, &name);
+                                        windows[WIN_EDITOR].open = true;
+                                        bring_to_front(&mut order, WIN_EDITOR);
+                                    } else if hit_rect(m.x, m.y, btn_ed) {
+                                        if let Some(f) = ramfs.files().get(selected_file) {
+                                            let name = f.name.clone();
+                                            editor.open_file(ramfs, &name);
+                                            windows[WIN_EDITOR].open = true;
+                                            bring_to_front(&mut order, WIN_EDITOR);
+                                        }
+                                    } else if hit_rect(m.x, m.y, btn_del) {
+                                        if let Some(f) = ramfs.files().get(selected_file) {
+                                            let name = f.name.clone();
+                                            ramfs.remove(&name);
+                                            if selected_file >= ramfs.files().len()
+                                                && selected_file > 0
+                                            {
+                                                selected_file -= 1;
+                                            }
+                                        }
+                                    } else {
+                                        let list_x = wx + 16;
+                                        let list_y = wy + TITLEBAR_H + 52;
+                                        let list_w = ((ww * 34) / 100).clamp(145, 200);
+                                        if m.x >= list_x && m.x < list_x + list_w && m.y >= list_y {
+                                            let row = ((m.y - list_y) / 30) as usize;
+                                            if row < ramfs.files().len() {
+                                                selected_file = row;
+                                            }
+                                        }
+                                    }
+                                }
+                                WIN_EDITOR => {
+                                    let wx = windows[idx].x;
+                                    let wy = windows[idx].y;
+                                    let tb_y = wy + TITLEBAR_H + 10;
+                                    let btn_save = (wx + 16, tb_y, 72, 26);
+                                    let btn_new_ed = (wx + 96, tb_y, 64, 26);
+                                    if hit_rect(m.x, m.y, btn_save) {
+                                        editor.save(ramfs);
+                                    } else if hit_rect(m.x, m.y, btn_new_ed) {
+                                        let name = format!("note{}.txt", new_file_counter);
+                                        new_file_counter += 1;
+                                        ramfs.touch(&name);
+                                        editor.open_file(ramfs, &name);
+                                    }
+                                }
+                                WIN_CALC => {
+                                    let wx = windows[idx].x;
+                                    let wy = windows[idx].y;
+                                    let ww = windows[idx].w;
+                                    let pad = 16;
+                                    let grid_y = wy + TITLEBAR_H + 84;
+                                    let cell_gap = 10;
+                                    let cell_w = (ww - pad * 2 - cell_gap * 3) / 4;
+                                    let cell_h = 48;
+                                    for (r, row) in CALC_KEYS.iter().enumerate() {
+                                        for (c, &k) in row.iter().enumerate() {
+                                            let rx = wx + pad + (c as i32) * (cell_w + cell_gap);
+                                            let ry = grid_y + (r as i32) * (cell_h + cell_gap);
+                                            if hit_rect(m.x, m.y, (rx, ry, cell_w, cell_h)) {
+                                                calc.press(k);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
+        if left_down
+            && let Some((idx, ox, oy)) = dragging
+        {
+            let win = &mut windows[idx];
+            let new_x = (m.x - ox).clamp(0, (sw_i - win.w).max(0));
+            let new_y = (m.y - oy).clamp(TOPBAR_H + 2, (dock_y - TITLEBAR_H).max(TOPBAR_H + 2));
+            if win.x != new_x || win.y != new_y {
+                win.x = new_x;
+                win.y = new_y;
+                dirty = true;
+            }
+        }
+        if !left_down {
+            dragging = None;
+        }
+        prev_buttons = m.buttons;
+
+        let now = ticks();
+        if now.saturating_sub(last_tick) >= TIMER_HZ / 2 {
+            last_tick = now;
+            dirty = true;
+        }
+
+        // 3. Composite desktop frame
+        if dirty {
+            dirty = false;
+            comp.reset_frame();
+
+            let active_id = order.iter().rev().copied().find(|&id| windows[id].open);
+            let mem = memory::stats();
+            let secs = now / TIMER_HZ;
+
+            // --- Minimal Frosted Top Status Bar ---
+            comp.blur_region(0, 0, sw_i, TOPBAR_H, 6);
+            comp.fill_rounded_rect(0, 0, sw_i, TOPBAR_H, 0, GLASS_BAR_TINT, 178);
+            comp.draw_hline(0, TOPBAR_H - 1, sw_i, GLASS_TOP_RIM, 24);
+            comp.draw_text(16, 7, version::OS_NAME, TEXT_PRIMARY, 200);
+            comp.draw_text(98, 7, version::VERSION_TAG, TEXT_DIM, 220);
+
+            let clock_str = format!("{:02}:{:02}", secs / 60, secs % 60);
+            let clock_w = (clock_str.len() * GLYPH_WIDTH) as i32;
+            comp.draw_text((sw_i - clock_w) / 2, 7, &clock_str, TEXT_PRIMARY, sw_i);
+
+            let free_mib = (mem.free_frames * memory::PAGE_SIZE) / (1024 * 1024);
+            let ram_str = format!("{} MiB free", free_mib);
+            let ram_w = (ram_str.len() * GLYPH_WIDTH) as i32;
+            comp.draw_text(
+                top_power_btn.0 - ram_w - 18,
+                7,
+                &ram_str,
+                TEXT_MUTED,
+                top_power_btn.0 - 8,
+            );
+            comp.draw_clay_rect(
+                top_power_btn.0,
+                top_power_btn.1,
+                top_power_btn.2,
+                top_power_btn.3,
+                12,
+                if menu_open { CLAY_ACTIVE_TOP } else { CLAY_TOP },
+                if menu_open { CLAY_ACTIVE_BOT } else { CLAY_BOTTOM },
+                38,
+                false,
+            );
+            comp.draw_text_centered(top_power_btn, "Menu", TEXT_PRIMARY);
+
+            // --- Floating Frosted-Glass Windows ---
+            for &idx in &order {
+                let win = &windows[idx];
+                if !win.open {
+                    continue;
+                }
+                let active = Some(idx) == active_id;
+                comp.draw_glass_panel(win.x, win.y, win.w, win.h, 18, GLASS_TINT, if active { 188 } else { 164 }, active);
+
+                // Subtle titlebar divider
+                comp.draw_hline(win.x + 18, win.y + TITLEBAR_H, win.w - 36, GLASS_TOP_RIM, if active { 22 } else { 12 });
+
+                let title_text = if win.id == WIN_EDITOR {
+                    if editor.modified {
+                        format!("Editor  |  {}*", editor.filename)
+                    } else {
+                        format!("Editor  |  {}", editor.filename)
+                    }
+                } else {
+                    String::from(win.title)
+                };
+                comp.draw_text(
+                    win.x + 20,
+                    win.y + 9,
+                    &title_text,
+                    if active { TEXT_PRIMARY } else { TEXT_MUTED },
+                    win.x + win.w - 72,
+                );
+
+                // Tactile minimal circular window controls
+                let max_c = win.max_dot();
+                let close_c = win.close_dot();
+                comp.fill_circle(max_c.0, max_c.1, 6, DOT_MAX, if active { 215 } else { 130 });
+                comp.fill_circle(close_c.0, close_c.1, 6, DOT_CLOSE, if active { 235 } else { 145 });
+
+                let bx = win.x + 20;
+                let by = win.y + TITLEBAR_H + 16;
+                let max_x = win.x + win.w - 20;
+
+                match win.id {
+                    WIN_SYS => {
+                        let used_phys_mib = (mem.used_frames * memory::PAGE_SIZE) / (1024 * 1024);
+                        let total_phys_mib = (mem.total_frames * memory::PAGE_SIZE) / (1024 * 1024);
+                        let phys_pct = if mem.total_frames > 0 {
+                            (mem.used_frames * 100) / mem.total_frames
+                        } else {
+                            0
+                        };
+                        let heap_used_mib = mem.heap_used / (1024 * 1024);
+                        let heap_total_mib = mem.heap_total / (1024 * 1024);
+                        let heap_pct = if mem.heap_total > 0 {
+                            (mem.heap_used * 100) / mem.heap_total
+                        } else {
+                            0
+                        };
+
+                        // Soft clay summary header card
+                        let card_w = win.w - 40;
+                        comp.draw_clay_rect(bx, by, card_w, 92, 14, CLAY_TOP, CLAY_BOTTOM, 32, true);
+                        comp.draw_text(bx + 16, by + 12, version::OS_TITLE, TEXT_PRIMARY, bx + card_w - 14);
+                        comp.draw_text(
+                            bx + 16,
+                            by + 38,
+                            &format!("{}  |  {}", firmware, cpu_vendor),
+                            TEXT_MUTED,
+                            bx + card_w - 14,
+                        );
+                        comp.draw_text(bx + 16, by + 62, cpu_brand, TEXT_DIM, bx + card_w - 14);
+
+                        // Memory clay bars
+                        let my = by + 114;
+                        comp.draw_text(bx, my, "Memory", TEXT_PRIMARY, max_x);
+                        let phys_label = format!("{} / {} MiB ({}%)", used_phys_mib, total_phys_mib, phys_pct);
+                        let pw = (phys_label.len() * GLYPH_WIDTH) as i32;
+                        comp.draw_text(bx + card_w - pw, my, &phys_label, TEXT_MUTED, max_x);
+                        comp.draw_progress_bar(bx, my + 26, card_w, 16, phys_pct);
+
+                        let hy = my + 62;
+                        comp.draw_text(bx, hy, "Kernel Heap", TEXT_PRIMARY, max_x);
+                        let heap_label = format!("{} / {} MiB ({}%)", heap_used_mib, heap_total_mib, heap_pct);
+                        let hw = (heap_label.len() * GLYPH_WIDTH) as i32;
+                        comp.draw_text(bx + card_w - hw, hy, &heap_label, TEXT_MUTED, max_x);
+                        comp.draw_progress_bar(bx, hy + 26, card_w, 16, heap_pct);
+
+                        let iy = hy + 62;
+                        comp.draw_text(
+                            bx,
+                            iy,
+                            &format!(
+                                "Kbd: {}  Mouse: {}  Allocs: {}",
+                                keyboard::key_press_count(),
+                                mouse::packet_count(),
+                                mem.alloc_count
+                            ),
+                            TEXT_DIM,
+                            max_x,
+                        );
+                    }
+                    WIN_FILES => {
+                        let tb_y = win.y + TITLEBAR_H + 10;
+                        let btn_new = (win.x + 16, tb_y, 64, 26);
+                        let btn_ed = (win.x + 88, tb_y, 64, 26);
+                        let btn_del = (win.x + 160, tb_y, 64, 26);
+                        comp.draw_clay_rect(btn_new.0, btn_new.1, btn_new.2, btn_new.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
+                        comp.draw_text_centered(btn_new, "New", TEXT_PRIMARY);
+                        comp.draw_clay_rect(btn_ed.0, btn_ed.1, btn_ed.2, btn_ed.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
+                        comp.draw_text_centered(btn_ed, "Edit", TEXT_PRIMARY);
+                        comp.draw_clay_rect(btn_del.0, btn_del.1, btn_del.2, btn_del.3, 10, CLAY_TOP, CLAY_BOTTOM, 28, true);
+                        comp.draw_text_centered(btn_del, "Del", TEXT_MUTED);
+
+                        let list_top = win.y + TITLEBAR_H + 48;
+                        let content_h = (win.y + win.h - 16 - list_top).max(60);
+                        let list_w = ((win.w * 34) / 100).clamp(145, 200);
+
+                        comp.draw_recessed_well(win.x + 16, list_top, list_w, content_h, 14);
+
+                        let files = ramfs.files();
+                        if selected_file >= files.len() && !files.is_empty() {
+                            selected_file = 0;
+                        }
+                        for (i, f) in files.iter().enumerate() {
+                            let ry = list_top + 6 + (i as i32) * 30;
+                            if ry + 26 > list_top + content_h - 4 {
+                                break;
+                            }
+                            if i == selected_file {
+                                comp.draw_clay_rect(win.x + 22, ry, list_w - 12, 26, 9, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 44, false);
+                            }
+                            comp.draw_text(
+                                win.x + 30,
+                                ry + 3,
+                                &f.name,
+                                if i == selected_file { TEXT_PRIMARY } else { TEXT_MUTED },
+                                win.x + 16 + list_w - 10,
+                            );
+                        }
+
+                        let px = win.x + 16 + list_w + 12;
+                        let pw = (win.x + win.w - 16 - px).max(90);
+                        comp.draw_recessed_well(px, list_top, pw, content_h, 14);
+
+                        if let Some(file) = files.get(selected_file) {
+                            comp.draw_text(
+                                px + 14,
+                                list_top + 10,
+                                &format!("{}  ({}B)", file.name, file.data.len()),
+                                TEXT_PRIMARY,
+                                px + pw - 12,
+                            );
+                            comp.draw_hline(px + 12, list_top + 36, pw - 24, DIVIDER, 130);
+                            let content = core::str::from_utf8(&file.data).unwrap_or("(binary)");
+                            let max_cols = ((pw - 28).max(10) as usize) / GLYPH_WIDTH;
+                            let mut ly = list_top + 46;
+                            for raw_line in content.lines() {
+                                if raw_line.is_empty() {
+                                    ly += 14;
+                                    continue;
+                                }
+                                let mut remaining = raw_line;
+                                loop {
+                                    if ly + (GLYPH_HEIGHT as i32) > list_top + content_h - 10 {
+                                        break;
+                                    }
+                                    if remaining.len() <= max_cols {
+                                        comp.draw_text(px + 14, ly, remaining, TEXT_MUTED, px + pw - 14);
+                                        ly += 22;
+                                        break;
+                                    }
+                                    let split = remaining[..max_cols]
+                                        .rfind(' ')
+                                        .filter(|&pos| pos > 0)
+                                        .unwrap_or(max_cols);
+                                    comp.draw_text(px + 14, ly, &remaining[..split], TEXT_MUTED, px + pw - 14);
+                                    remaining = remaining[split..].trim_start();
+                                    ly += 22;
+                                }
+                            }
+                        } else {
+                            comp.draw_text(px + 14, list_top + 14, "No files.", TEXT_DIM, px + pw - 12);
+                        }
+                    }
+                    WIN_EDITOR => {
+                        let tb_y = win.y + TITLEBAR_H + 10;
+                        let btn_save = (win.x + 16, tb_y, 72, 26);
+                        let btn_new_ed = (win.x + 96, tb_y, 64, 26);
+                        comp.draw_clay_rect(btn_save.0, btn_save.1, btn_save.2, btn_save.3, 10, PEARL_TOP, PEARL_BOT, 90, true);
+                        comp.draw_text_centered(btn_save, "Save", TEXT_DARK);
+                        comp.draw_clay_rect(btn_new_ed.0, btn_new_ed.1, btn_new_ed.2, btn_new_ed.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
+                        comp.draw_text_centered(btn_new_ed, "New", TEXT_PRIMARY);
+
+                        let dot_color = if editor.modified { TEXT_PRIMARY } else { STATUS_SAGE };
+                        comp.fill_circle(win.x + 180, tb_y + 13, 3, dot_color, 230);
+                        comp.draw_text(win.x + 190, tb_y + 3, &editor.status, TEXT_MUTED, win.x + win.w - 16);
+
+                        let area_y = win.y + TITLEBAR_H + 48;
+                        let area_h = (win.y + win.h - 36 - area_y).max(70);
+                        let area_w = (win.w - 32).max(120);
+                        comp.draw_recessed_well(win.x + 16, area_y, area_w, area_h, 14);
+
+                        let max_cols = ((area_w - 28).max(10) as usize) / GLYPH_WIDTH;
+                        let max_lines = ((area_h - 18).max(20) as usize) / 22;
+                        let mut lines: Vec<&str> = Vec::new();
+                        for raw in editor.buffer.split('\n') {
+                            if raw.is_empty() {
+                                lines.push("");
+                                continue;
+                            }
+                            let mut s = raw;
+                            while s.len() > max_cols {
+                                lines.push(&s[..max_cols]);
+                                s = &s[max_cols..];
+                            }
+                            lines.push(s);
+                        }
+                        if lines.is_empty() {
+                            lines.push("");
+                        }
+                        let start_line = lines.len().saturating_sub(max_lines);
+                        let visible = &lines[start_line..];
+                        for (i, line) in visible.iter().enumerate() {
+                            let ly = area_y + 10 + (i as i32) * 22;
+                            comp.draw_text(win.x + 28, ly, line, TEXT_PRIMARY, win.x + 16 + area_w - 12);
+                        }
+                        if active && (now / (TIMER_HZ / 2)) % 2 == 0 {
+                            let last_i = visible.len().saturating_sub(1);
+                            let last_len = visible.last().map(|l| l.len()).unwrap_or(0);
+                            let cx_cur = win.x + 28 + (last_len * GLYPH_WIDTH) as i32;
+                            let cy_cur = area_y + 10 + (last_i as i32) * 22;
+                            if cx_cur + 2 < win.x + 16 + area_w - 6 {
+                                comp.fill_rounded_rect(cx_cur, cy_cur + 2, 2, 16, 1, PEARL_TOP, 235);
+                            }
+                        }
+
+                        comp.draw_text(
+                            win.x + 18,
+                            win.y + win.h - 27,
+                            &format!("{} lines  |  {} bytes  |  Ctrl+S", lines.len(), editor.buffer.len()),
+                            TEXT_DIM,
+                            win.x + win.w - 16,
+                        );
+                    }
+                    WIN_CALC => {
+                        let pad = 16;
+                        let disp_x = win.x + pad;
+                        let disp_y = win.y + TITLEBAR_H + 14;
+                        let disp_w = win.w - pad * 2;
+                        comp.draw_recessed_well(disp_x, disp_y, disp_w, 54, 14);
+                        if let Some(op) = calc.pending_op {
+                            comp.draw_text(disp_x + 14, disp_y + 17, &format!("{}", op), TEXT_DIM, disp_x + 34);
+                        }
+                        let dw = (calc.display.len() * GLYPH_WIDTH) as i32;
+                        let dx = (disp_x + disp_w - 16 - dw).max(disp_x + 36);
+                        comp.draw_text(
+                            dx,
+                            disp_y + 17,
+                            &calc.display,
+                            if calc.error { DOT_CLOSE } else { TEXT_PRIMARY },
+                            disp_x + disp_w - 8,
+                        );
+
+                        let grid_y = win.y + TITLEBAR_H + 84;
+                        let cell_gap = 10;
+                        let cell_w = (disp_w - cell_gap * 3) / 4;
+                        let cell_h = 48;
+                        for (r, row) in CALC_KEYS.iter().enumerate() {
+                            for (c, &k) in row.iter().enumerate() {
+                                let rx = disp_x + (c as i32) * (cell_w + cell_gap);
+                                let ry = grid_y + (r as i32) * (cell_h + cell_gap);
+                                match k {
+                                    '=' => {
+                                        comp.draw_clay_rect(rx, ry, cell_w, cell_h, 14, PEARL_TOP, PEARL_BOT, 100, true);
+                                        comp.draw_text_centered((rx, ry, cell_w, cell_h), "=", TEXT_DARK);
+                                    }
+                                    'C' => {
+                                        comp.draw_clay_rect(rx, ry, cell_w, cell_h, 14, rgb(64, 42, 46), rgb(44, 30, 34), 38, true);
+                                        comp.draw_text_centered((rx, ry, cell_w, cell_h), "C", TEXT_PRIMARY);
+                                    }
+                                    '+' | '-' | '*' | '/' => {
+                                        comp.draw_clay_rect(rx, ry, cell_w, cell_h, 14, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 44, true);
+                                        comp.draw_text_centered((rx, ry, cell_w, cell_h), &format!("{}", k), TEXT_PRIMARY);
+                                    }
+                                    _ => {
+                                        comp.draw_clay_rect(rx, ry, cell_w, cell_h, 14, CLAY_TOP, CLAY_BOTTOM, 32, true);
+                                        comp.draw_text_centered((rx, ry, cell_w, cell_h), &format!("{}", k), TEXT_PRIMARY);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // --- Centered Floating Glass-Clay Dock ---
+            comp.draw_glass_panel(dock_x, dock_y, dock_w, DOCK_H, 22, GLASS_BAR_TINT, 196, true);
+            let dock_specs: [((i32, i32, i32, i32), &str, bool); 5] = [
+                (dock_apps, "Apps", menu_open),
+                (dock_sys, "System", windows[WIN_SYS].open),
+                (dock_files, "Files", windows[WIN_FILES].open),
+                (dock_edit, "Editor", windows[WIN_EDITOR].open),
+                (dock_calc, "Calc", windows[WIN_CALC].open),
+            ];
+            for (rect, label, is_open) in dock_specs {
+                let (top_c, bot_c, fg) = if is_open && label == "Apps" {
+                    (PEARL_TOP, PEARL_BOT, TEXT_DARK)
+                } else if is_open {
+                    (CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, TEXT_PRIMARY)
+                } else {
+                    (CLAY_TOP, CLAY_BOTTOM, TEXT_MUTED)
+                };
+                comp.draw_clay_rect(rect.0, rect.1, rect.2, rect.3, 13, top_c, bot_c, if is_open { 52 } else { 28 }, true);
+                comp.draw_text_centered(rect, label, fg);
+                if is_open && label != "Apps" {
+                    comp.fill_rounded_rect(
+                        rect.0 + rect.2 / 2 - 7,
+                        dock_y + DOCK_H - 7,
+                        14,
+                        3,
+                        1,
+                        PEARL_TOP,
+                        210,
+                    );
+                }
+            }
+
+            // --- Frosted Popover Menu ---
+            if menu_open {
+                comp.draw_glass_panel(menu_x, menu_y, menu_w, menu_h, 18, GLASS_TINT, 218, true);
+                comp.draw_text(menu_x + 18, menu_y + 12, version::OS_TITLE, TEXT_PRIMARY, menu_x + menu_w - 14);
+                comp.draw_hline(menu_x + 14, menu_y + 36, menu_w - 28, GLASS_TOP_RIM, 24);
+                for (i, &(label, _)) in menu_items.iter().enumerate() {
+                    let iy = menu_y + 42 + (i as i32) * menu_item_h;
+                    let item_rect = (menu_x + 10, iy, menu_w - 20, menu_item_h - 4);
+                    if i == 4 {
+                        comp.draw_hline(menu_x + 18, iy - 2, menu_w - 36, DIVIDER, 130);
+                    }
+                    if hit_rect(m.x, m.y, item_rect) {
+                        comp.draw_clay_rect(item_rect.0, item_rect.1, item_rect.2, item_rect.3, 9, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 42, false);
+                    }
+                    comp.draw_text(
+                        menu_x + 22,
+                        iy + 4,
+                        label,
+                        if i == 5 { DOT_CLOSE } else { TEXT_PRIMARY },
+                        menu_x + menu_w - 14,
+                    );
+                }
+            }
+
+            comp.draw_cursor(m.x, m.y);
+            console::blit_frame(&comp.pixels);
+        }
+
+        unsafe {
+            asm!("hlt", options(nomem, nostack, preserves_flags));
+        }
+    }
+}
