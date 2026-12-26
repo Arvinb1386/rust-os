@@ -1,4 +1,4 @@
-//! Physical Memory Manager (PMM bitmap allocator) and 16 MiB Kernel Heap (`GlobalAlloc`).
+//! Physical Memory Manager (PMM bitmap allocator) and Dynamic Kernel Heap (`GlobalAlloc`, up to 64 MiB).
 //!
 //! Uses Limine's Higher-Half Direct Map (HHDM) to access physical frames safely.
 
@@ -11,7 +11,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::limine::{MEMMAP_USABLE, MemmapEntry};
 
 pub const PAGE_SIZE: usize = 4096;
-pub const HEAP_SIZE: usize = 32 * 1024 * 1024; // 32 MiB
+const HEAP_LARGE: usize = 64 * 1024 * 1024; // 64 MiB when >= 256 MiB RAM
+const HEAP_MEDIUM: usize = 32 * 1024 * 1024; // 32 MiB when >= 96 MiB RAM
+const HEAP_SMALL: usize = 16 * 1024 * 1024; // 16 MiB fallback
 const MIN_USABLE_ADDR: u64 = 0x10_0000; // Keep low 1 MiB reserved
 
 #[derive(Clone, Copy, Debug)]
@@ -192,8 +194,15 @@ impl Pmm {
             }
         }
 
-        // Carve out a contiguous HEAP_SIZE block for the kernel heap
-        let heap_pages = HEAP_SIZE / PAGE_SIZE;
+        let desired_heap = if self.usable_bytes >= 256 * 1024 * 1024 {
+            HEAP_LARGE
+        } else if self.usable_bytes >= 96 * 1024 * 1024 {
+            HEAP_MEDIUM
+        } else {
+            HEAP_SMALL
+        };
+        // Carve out a contiguous block for the kernel heap
+        let heap_pages = desired_heap / PAGE_SIZE;
         let mut heap_phys: Option<u64> = None;
         let mut run_start = 0usize;
         let mut run_len = 0usize;
@@ -219,7 +228,7 @@ impl Pmm {
         let heap_phys = heap_phys?;
         self.last_search = (heap_phys as usize) / PAGE_SIZE + heap_pages;
         self.initialized = true;
-        Some((hhdm_offset + heap_phys, HEAP_SIZE))
+        Some((hhdm_offset + heap_phys, desired_heap))
     }
 
     fn alloc_frame(&mut self) -> Option<u64> {
@@ -499,11 +508,19 @@ pub fn map_mmio(phys_base: u64, size: usize, hhdm_offset: u64) -> Option<usize> 
             }
             let pd_phys = ensure_table(pdpt.add(i3), hhdm_offset, PRESENT | WRITABLE)?;
             let pd = (hhdm_offset + pd_phys) as *mut u64;
-            if (*pd.add(i2) & (PRESENT | HUGE_PAGE)) == (PRESENT | HUGE_PAGE) {
-                phys += PAGE_SIZE as u64;
-                continue;
+            let pd_entry = pd.add(i2);
+            if (*pd_entry & (PRESENT | HUGE_PAGE)) == (PRESENT | HUGE_PAGE) {
+                // Split 2 MiB huge page into 512 x 4 KiB pages preserving existing flags.
+                let pt_phys = alloc_frame()?;
+                let pt = (hhdm_offset + pt_phys) as *mut u64;
+                let base_2m = *pd_entry & 0x000F_FFFF_FFE0_0000;
+                let base_flags = *pd_entry & !(ADDR_MASK | HUGE_PAGE);
+                for k in 0..512usize {
+                    *pt.add(k) = (base_2m + (k * PAGE_SIZE) as u64) | base_flags;
+                }
+                *pd_entry = (pt_phys & ADDR_MASK) | PRESENT | WRITABLE;
             }
-            let pt_phys = ensure_table(pd.add(i2), hhdm_offset, PRESENT | WRITABLE)?;
+            let pt_phys = ensure_table(pd_entry, hhdm_offset, PRESENT | WRITABLE)?;
             let pt = (hhdm_offset + pt_phys) as *mut u64;
             let entry = pt.add(i1);
             *entry = (phys & ADDR_MASK) | PRESENT | WRITABLE | WRITE_THROUGH | CACHE_DISABLE;

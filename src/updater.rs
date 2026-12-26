@@ -74,47 +74,131 @@ impl UpdateJob {
     }
 }
 
-fn parse_semver(s: &str) -> (u32, u32, u32) {
+#[derive(Eq, PartialEq)]
+struct SemVer<'a> {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    is_stable: bool,
+    pre: &'a str,
+}
+
+impl Ord for SemVer<'_> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (self.major, self.minor, self.patch, self.is_stable, self.pre).cmp(&(
+            other.major,
+            other.minor,
+            other.patch,
+            other.is_stable,
+            other.pre,
+        ))
+    }
+}
+
+impl PartialOrd for SemVer<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(s: &str) -> SemVer<'_> {
     let clean = s.trim().trim_start_matches('v');
-    let mut it = clean.split('.');
+    let no_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre) = match no_build.split_once('-') {
+        Some((c, p)) => (c, p),
+        None => (no_build, ""),
+    };
+    let mut it = core.split('.');
     let major = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
     let minor = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
     let patch = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
-    (major, minor, patch)
+    SemVer {
+        major,
+        minor,
+        patch,
+        is_stable: pre.is_empty(),
+        pre,
+    }
 }
 
 pub fn is_newer(remote: &str, local: &str) -> bool {
     parse_semver(remote) > parse_semver(local)
 }
 
-fn json_str_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let start = json.find(&needle)?;
-    let rest = &json[start + needle.len()..];
-    let colon = rest.find(':')?;
-    let val = rest[colon + 1..].trim_start();
-    let after_quote = val.strip_prefix('"')?;
+fn parse_json_string_at(bytes: &[u8], mut i: usize) -> Option<(String, usize)> {
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
     let mut out = String::new();
     let mut escaped = false;
-    for ch in after_quote.chars() {
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
         if escaped {
-            match ch {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                other => out.push(other),
+            match b {
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                b'r' => {}
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                other => out.push(other as char),
             }
             escaped = false;
-        } else if ch == '\\' {
+        } else if b == b'\\' {
             escaped = true;
-        } else if ch == '"' {
-            return Some(out);
+        } else if b == b'"' {
+            return Some((out, i));
         } else {
-            out.push(ch);
+            out.push(b as char);
         }
     }
     None
+}
+
+fn json_str_field_at_depth(json: &str, key: &str, target_depth: usize) -> Option<String> {
+    let b = json.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let (s, next_i) = parse_json_string_at(b, i)?;
+                i = next_i;
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b':' {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if depth == target_depth && s == key && b.get(j) == Some(&b'"') {
+                        return parse_json_string_at(b, j).map(|(v, _)| v);
+                    }
+                    i = j;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn json_asset_download_url(json: &str) -> Option<String> {
+    // Look for "browser_download_url" inside any object nested under "assets" (depth >= 2).
+    json_str_field_at_depth(json, "browser_download_url", 2)
+        .or_else(|| json_str_field_at_depth(json, "browser_download_url", 1))
 }
 
 fn sanitize_ascii_line(s: &str, max_len: usize) -> String {
@@ -153,10 +237,10 @@ fn finish_check(res: Result<HttpResponse, String>) -> UpdateState {
     };
 
     // Support both GitHub Releases API JSON (`tag_name`) and custom `latest.json` (`version`).
-    let (remote_ver, url, sha256, notes) = if let Some(tag) = json_str_field(text, "tag_name") {
-        let asset_url = json_str_field(text, "browser_download_url").unwrap_or_default();
-        let name = json_str_field(text, "name").unwrap_or_default();
-        let body = json_str_field(text, "body").unwrap_or_default();
+    let (remote_ver, url, sha256, notes) = if let Some(tag) = json_str_field_at_depth(text, "tag_name", 1) {
+        let asset_url = json_asset_download_url(text).unwrap_or_default();
+        let name = json_str_field_at_depth(text, "name", 1).unwrap_or_default();
+        let body = json_str_field_at_depth(text, "body", 1).unwrap_or_default();
         let note_src = if !name.is_empty() {
             name
         } else if !body.is_empty() {
@@ -166,10 +250,10 @@ fn finish_check(res: Result<HttpResponse, String>) -> UpdateState {
         };
         let notes = sanitize_ascii_line(&note_src, 56);
         (tag, asset_url, String::new(), notes)
-    } else if let Some(ver) = json_str_field(text, "version") {
-        let url = json_str_field(text, "url").unwrap_or_default();
-        let sha256 = json_str_field(text, "sha256").unwrap_or_default();
-        let notes_raw = json_str_field(text, "notes")
+    } else if let Some(ver) = json_str_field_at_depth(text, "version", 1) {
+        let url = json_str_field_at_depth(text, "url", 1).unwrap_or_default();
+        let sha256 = json_str_field_at_depth(text, "sha256", 1).unwrap_or_default();
+        let notes_raw = json_str_field_at_depth(text, "notes", 1)
             .unwrap_or_else(|| String::from("New release available."));
         (ver, url, sha256, sanitize_ascii_line(&notes_raw, 56))
     } else {

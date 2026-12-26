@@ -581,6 +581,26 @@ impl Compositor {
     }
 }
 
+fn utf8_floor(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn utf8_ceil(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
 struct Window {
     id: usize,
     title: &'static str,
@@ -1729,10 +1749,11 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                         ly += 22;
                                         break;
                                     }
-                                    let split = remaining[..max_cols]
+                                    let safe_max = utf8_floor(remaining, max_cols).max(1);
+                                    let split = remaining[..safe_max]
                                         .rfind(' ')
                                         .filter(|&pos| pos > 0)
-                                        .unwrap_or(max_cols);
+                                        .unwrap_or(safe_max);
                                     comp.draw_text(px + 14, ly, &remaining[..split], TEXT_MUTED, px + pw - 14);
                                     remaining = remaining[split..].trim_start();
                                     ly += 22;
@@ -1770,8 +1791,9 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                             }
                             let mut s = raw;
                             while s.len() > max_cols {
-                                lines.push(&s[..max_cols]);
-                                s = &s[max_cols..];
+                                let split = utf8_floor(s, max_cols).max(1);
+                                lines.push(&s[..split]);
+                                s = &s[split..];
                             }
                             lines.push(s);
                         }
@@ -1952,7 +1974,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         comp.draw_text(bx, uy, &format!("OTA Update Server (current: {})", version::VERSION_TAG), TEXT_PRIMARY, max_x);
                         comp.draw_recessed_well(bx, uy + 24, card_w, 32, 10);
                         let max_url_chars = ((card_w - 28).max(10) as usize) / GLYPH_WIDTH;
-                        let url_start = update_url.len().saturating_sub(max_url_chars);
+                        let url_start = utf8_ceil(&update_url, update_url.len().saturating_sub(max_url_chars));
                         let visible_url = &update_url[url_start..];
                         comp.draw_text(bx + 12, uy + 30, visible_url, TEXT_MUTED, bx + card_w - 12);
                         if active && (now / (TIMER_HZ / 2)) % 2 == 0 {

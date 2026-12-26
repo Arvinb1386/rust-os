@@ -326,12 +326,17 @@ impl E1000State {
         let idx = self.tx_cur;
         let desc = unsafe { &mut *self.tx_descs.add(idx) };
 
-        // Wait until descriptor is done
+        // Wait until descriptor is done; never overwrite an in-flight descriptor.
+        let mut ready = false;
         for _ in 0..100_000 {
             if (unsafe { ptr::read_volatile(&desc.status) } & TX_STATUS_DD) != 0 {
+                ready = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !ready {
+            return false;
         }
 
         unsafe {
@@ -417,17 +422,7 @@ impl NicLock {
 
 static NIC: NicLock = NicLock::new();
 
-#[derive(Clone, Copy, Debug)]
-pub struct NicInfo {
-    pub present: bool,
-    pub link_up: bool,
-    pub pci_bus: u8,
-    pub pci_slot: u8,
-    pub device_id: u16,
-    pub mac: [u8; 6],
-    pub tx_packets: u64,
-    pub rx_packets: u64,
-}
+pub use crate::nic::NicInfo;
 
 pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<NicInfo> {
     let ok = NIC.with(|nic| nic.init_with(dev, hhdm_offset));

@@ -4,12 +4,13 @@
 //! All interactive operations (`DhcpJob`, `PingJob`, `HttpJob`) advance via `.step()`
 //! so the GUI remains 100% responsive with animated spinners and progress bars.
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::{nic, serial, tls, version};
@@ -22,6 +23,10 @@ const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
 
 const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
+const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
+const MAX_RX_QUEUE: usize = 128;
+
+static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetConfig {
@@ -58,6 +63,10 @@ struct NetState {
     arp_next: usize,
     ephemeral_port: u16,
     ping_seq: u16,
+    dhcp_rx: VecDeque<Vec<u8>>,
+    icmp_rx: VecDeque<Vec<u8>>,
+    dns_rx: VecDeque<Vec<u8>>,
+    tcp_rx: VecDeque<Vec<u8>>,
 }
 
 impl NetState {
@@ -68,6 +77,10 @@ impl NetState {
             arp_next: 0,
             ephemeral_port: 49152,
             ping_seq: 1,
+            dhcp_rx: VecDeque::new(),
+            icmp_rx: VecDeque::new(),
+            dns_rx: VecDeque::new(),
+            tcp_rx: VecDeque::new(),
         }
     }
 
@@ -161,14 +174,26 @@ fn internet_checksum(data: &[u8]) -> u16 {
 }
 
 fn tcp_udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, segment: &[u8]) -> u16 {
-    let mut pseudo = Vec::with_capacity(12 + segment.len());
-    pseudo.extend_from_slice(&src_ip);
-    pseudo.extend_from_slice(&dst_ip);
-    pseudo.push(0);
-    pseudo.push(proto);
-    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
-    pseudo.extend_from_slice(segment);
-    internet_checksum(&pseudo)
+    let mut sum: u32 = 0;
+    sum += u16::from_be_bytes([src_ip[0], src_ip[1]]) as u32;
+    sum += u16::from_be_bytes([src_ip[2], src_ip[3]]) as u32;
+    sum += u16::from_be_bytes([dst_ip[0], dst_ip[1]]) as u32;
+    sum += u16::from_be_bytes([dst_ip[2], dst_ip[3]]) as u32;
+    sum += proto as u32;
+    sum += segment.len() as u32;
+
+    let mut i = 0;
+    while i + 1 < segment.len() {
+        sum += u16::from_be_bytes([segment[i], segment[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < segment.len() {
+        sum += (segment[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 fn send_eth(dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) -> bool {
@@ -220,7 +245,8 @@ fn build_ipv4_packet(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, payload: &[u8]
     pkt.push(0x45);
     pkt.push(0x00);
     pkt.extend_from_slice(&total_len.to_be_bytes());
-    pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+    let ip_id = NEXT_IP_ID.fetch_add(1, Ordering::Relaxed);
+    pkt.extend_from_slice(&ip_id.to_be_bytes());
     pkt.extend_from_slice(&0x4000u16.to_be_bytes());
     pkt.push(64);
     pkt.push(proto);
@@ -254,7 +280,14 @@ fn send_udp_raw(
     send_eth(dst_mac, ETHERTYPE_IPV4, &ip_pkt)
 }
 
-fn handle_background_frame(frame: &[u8]) {
+fn push_bounded(q: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
+    if q.len() >= MAX_RX_QUEUE {
+        q.pop_front();
+    }
+    q.push_back(frame);
+}
+
+fn dispatch_frame(frame: Vec<u8>) {
     if frame.len() < 14 {
         return;
     }
@@ -294,29 +327,66 @@ fn handle_background_frame(frame: &[u8]) {
             s.config.ip
         });
 
-        if proto == IP_PROTO_ICMP && dst_ip == my_ip && my_ip != [0; 4] {
-            let icmp = &payload[ihl..];
-            if icmp.len() >= 8 && icmp[0] == 8 {
-                let mut reply = Vec::from(icmp);
-                reply[0] = 0;
-                reply[2] = 0;
-                reply[3] = 0;
-                let csum = internet_checksum(&reply);
-                reply[2..4].copy_from_slice(&csum.to_be_bytes());
-                let ip_pkt = build_ipv4_packet(my_ip, src_ip, IP_PROTO_ICMP, &reply);
-                send_eth(src_mac, ETHERTYPE_IPV4, &ip_pkt);
+        match proto {
+            IP_PROTO_ICMP => {
+                let icmp = &payload[ihl..];
+                if icmp.len() >= 8 && icmp[0] == 8 && dst_ip == my_ip && my_ip != [0; 4] {
+                    let mut reply = Vec::from(icmp);
+                    reply[0] = 0;
+                    reply[2] = 0;
+                    reply[3] = 0;
+                    let csum = internet_checksum(&reply);
+                    reply[2..4].copy_from_slice(&csum.to_be_bytes());
+                    let ip_pkt = build_ipv4_packet(my_ip, src_ip, IP_PROTO_ICMP, &reply);
+                    send_eth(src_mac, ETHERTYPE_IPV4, &ip_pkt);
+                } else if icmp.len() >= 8 && icmp[0] == 0 {
+                    NET.with(|s| push_bounded(&mut s.icmp_rx, frame));
+                }
             }
+            IP_PROTO_UDP if payload.len() >= ihl + 8 => {
+                let udp = &payload[ihl..];
+                let dport = u16::from_be_bytes([udp[2], udp[3]]);
+                if dport == 68 {
+                    NET.with(|s| push_bounded(&mut s.dhcp_rx, frame));
+                } else {
+                    NET.with(|s| push_bounded(&mut s.dns_rx, frame));
+                }
+            }
+            IP_PROTO_TCP if payload.len() >= ihl + 20 => {
+                NET.with(|s| push_bounded(&mut s.tcp_rx, frame));
+            }
+            _ => {}
         }
     }
 }
 
-pub fn poll() {
-    for _ in 0..8 {
-        match nic::recv_frame() {
-            Some(frame) => handle_background_frame(&frame),
-            None => break,
-        }
+fn pump_rx(max_frames: usize) {
+    for _ in 0..max_frames {
+        let Some(frame) = nic::recv_frame() else {
+            break;
+        };
+        dispatch_frame(frame);
     }
+}
+
+fn pop_dhcp_frame() -> Option<Vec<u8>> {
+    NET.with(|s| s.dhcp_rx.pop_front())
+}
+
+fn pop_icmp_frame() -> Option<Vec<u8>> {
+    NET.with(|s| s.icmp_rx.pop_front())
+}
+
+fn pop_dns_frame() -> Option<Vec<u8>> {
+    NET.with(|s| s.dns_rx.pop_front())
+}
+
+fn pop_tcp_frame() -> Option<Vec<u8>> {
+    NET.with(|s| s.tcp_rx.pop_front())
+}
+
+pub fn poll() {
+    pump_rx(16);
 }
 
 fn next_hop(dst_ip: [u8; 4], cfg: NetConfig) -> [u8; 4] {
@@ -483,8 +553,9 @@ impl DhcpJob {
 
     pub fn step(&mut self) -> JobPoll<NetConfig> {
         let now = ticks();
+        pump_rx(16);
         for _ in 0..16 {
-            let Some(frame) = nic::recv_frame() else {
+            let Some(frame) = pop_dhcp_frame() else {
                 break;
             };
             if let Some(rep) = parse_dhcp_reply(&frame, self.xid) {
@@ -538,7 +609,6 @@ impl DhcpJob {
                     _ => {}
                 }
             }
-            handle_background_frame(&frame);
         }
 
         if now.saturating_sub(self.started_at) >= self.timeout {
@@ -621,8 +691,9 @@ impl PingJob {
                 JobPoll::Pending(format!("Resolving {}...", format_ip(self.hop_ip)))
             }
             PingPhase::WaitReply { seq, sent_at } => {
+                pump_rx(16);
                 for _ in 0..16 {
-                    let Some(frame) = nic::recv_frame() else {
+                    let Some(frame) = pop_icmp_frame() else {
                         break;
                     };
                     if frame.len() >= 14 + 20 + 8
@@ -640,7 +711,6 @@ impl PingJob {
                             }
                         }
                     }
-                    handle_background_frame(&frame);
                 }
                 if now.saturating_sub(sent_at) >= self.timeout {
                     return JobPoll::Done(Err(String::from("Ping timed out")));
@@ -1196,16 +1266,16 @@ impl HttpJob {
                 }
             }
             HttpPhase::WaitDns { dns_ip, dns_mac, src_port, txid, last_send } => {
+                pump_rx(16);
                 let mut resolved = None;
                 for _ in 0..16 {
-                    let Some(frame) = nic::recv_frame() else {
+                    let Some(frame) = pop_dns_frame() else {
                         break;
                     };
                     if let Some(ip) = parse_dns_a_reply(&frame, *src_port, *txid) {
                         resolved = Some(ip);
                         break;
                     }
-                    handle_background_frame(&frame);
                 }
                 if let Some(ip) = resolved {
                     self.dst_ip = ip;
@@ -1248,10 +1318,12 @@ impl HttpJob {
                 }
             }
             HttpPhase::WaitSynAck { last_syn } => {
+                pump_rx(16);
                 let mut connected = false;
                 let mut refused = false;
+                let mut unmatched = Vec::new();
                 for _ in 0..16 {
-                    let Some(frame) = nic::recv_frame() else {
+                    let Some(frame) = pop_tcp_frame() else {
                         break;
                     };
                     if let Some((rseq, _rack, flags, _)) =
@@ -1278,8 +1350,15 @@ impl HttpJob {
                             break;
                         }
                     } else {
-                        handle_background_frame(&frame);
+                        unmatched.push(frame);
                     }
+                }
+                if !unmatched.is_empty() {
+                    NET.with(|s| {
+                        for f in unmatched {
+                            push_bounded(&mut s.tcp_rx, f);
+                        }
+                    });
                 }
                 if refused {
                     self.phase = phase;
@@ -1330,21 +1409,34 @@ impl HttpJob {
                 }
             }
             HttpPhase::ReceiveBody => {
+                pump_rx(32);
+                let mut unmatched = Vec::new();
                 for _ in 0..32 {
-                    let Some(frame) = nic::recv_frame() else {
+                    let Some(frame) = pop_tcp_frame() else {
                         break;
                     };
                     if let Some(chunk) = self.process_tcp_frame(&frame) {
                         self.last_activity = now;
-                        if !chunk.is_empty() && self.raw.len() + chunk.len() <= 4 * 1024 * 1024 {
+                        if !chunk.is_empty() {
+                            if self.raw.len() + chunk.len() > MAX_HTTP_BODY {
+                                self.phase = phase;
+                                return JobPoll::Done(Err(String::from("HTTP response exceeds 16 MiB")));
+                            }
                             self.raw.extend_from_slice(&chunk);
                         }
                         if self.fin_acked || self.peer_rst {
                             break;
                         }
                     } else {
-                        handle_background_frame(&frame);
+                        unmatched.push(frame);
                     }
+                }
+                if !unmatched.is_empty() {
+                    NET.with(|s| {
+                        for f in unmatched {
+                            push_bounded(&mut s.tcp_rx, f);
+                        }
+                    });
                 }
                 let complete = http_response_complete(&self.raw);
                 if complete || self.fin_acked || self.peer_rst || now.saturating_sub(self.last_activity) >= self.timeout {
@@ -1355,8 +1447,10 @@ impl HttpJob {
                 JobPoll::Pending(format!("Receiving ({} bytes)...", self.raw.len()))
             }
             HttpPhase::TlsExchange(session) => {
+                pump_rx(32);
+                let mut unmatched = Vec::new();
                 for _ in 0..32 {
-                    let Some(frame) = nic::recv_frame() else {
+                    let Some(frame) = pop_tcp_frame() else {
                         break;
                     };
                     if let Some(chunk) = self.process_tcp_frame(&frame) {
@@ -1365,8 +1459,15 @@ impl HttpJob {
                             session.feed_tcp(&chunk);
                         }
                     } else {
-                        handle_background_frame(&frame);
+                        unmatched.push(frame);
                     }
+                }
+                if !unmatched.is_empty() {
+                    NET.with(|s| {
+                        for f in unmatched {
+                            push_bounded(&mut s.tcp_rx, f);
+                        }
+                    });
                 }
 
                 match session.step() {

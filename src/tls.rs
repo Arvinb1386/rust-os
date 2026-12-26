@@ -17,7 +17,7 @@ use rustls::{ClientConfig, RootCertStore};
 
 use crate::rtc;
 
-const MAX_PLAINTEXT: usize = 4 * 1024 * 1024;
+const MAX_PLAINTEXT: usize = 16 * 1024 * 1024;
 const MAX_INCOMING_TLS: usize = 256 * 1024;
 
 #[derive(Debug)]
@@ -229,11 +229,11 @@ impl TlsSession {
                     while let Some(rec) = rt.next_record() {
                         match rec {
                             Ok(app) => {
-                                let take = app
-                                    .payload
-                                    .len()
-                                    .min(MAX_PLAINTEXT.saturating_sub(self.plaintext_out.len()));
-                                self.plaintext_out.extend_from_slice(&app.payload[..take]);
+                                if self.plaintext_out.len() + app.payload.len() > MAX_PLAINTEXT {
+                                    err_msg = Some(String::from("HTTPS response exceeds 16 MiB"));
+                                    break;
+                                }
+                                self.plaintext_out.extend_from_slice(app.payload);
                             }
                             Err(e) => {
                                 err_msg = Some(short_tls_error(&e));

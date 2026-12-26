@@ -23,6 +23,18 @@ static UNKNOWN_VENDOR: AtomicU16 = AtomicU16::new(0);
 static UNKNOWN_DEVICE: AtomicU16 = AtomicU16::new(0);
 
 #[derive(Clone, Copy, Debug)]
+pub struct NicInfo {
+    pub present: bool,
+    pub link_up: bool,
+    pub pci_bus: u8,
+    pub pci_slot: u8,
+    pub device_id: u16,
+    pub mac: [u8; 6],
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct NicStatus {
     pub present: bool,
     pub driver_name: &'static str,

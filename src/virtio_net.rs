@@ -367,13 +367,13 @@ impl VirtioLock {
 
 static VIRTIO: VirtioLock = VirtioLock::new();
 
-pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::e1000::NicInfo> {
+pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::nic::NicInfo> {
     let ok = VIRTIO.with(|n| n.init_with(dev, hhdm_offset));
     if ok { Some(info()) } else { None }
 }
 
-pub fn info() -> crate::e1000::NicInfo {
-    VIRTIO.with(|n| crate::e1000::NicInfo {
+pub fn info() -> crate::nic::NicInfo {
+    VIRTIO.with(|n| crate::nic::NicInfo {
         present: n.initialized,
         link_up: n.initialized,
         pci_bus: n.pci_bus,

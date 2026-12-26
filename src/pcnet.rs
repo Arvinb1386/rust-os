@@ -331,11 +331,16 @@ impl PcnetState {
         let idx = self.tx_cur;
         let desc = unsafe { &mut *self.tx_descs.add(idx) };
 
+        let mut ready = false;
         for _ in 0..100_000 {
             if (unsafe { ptr::read_volatile(&desc.flags) } & DESC_OWN) == 0 {
+                ready = true;
                 break;
             }
             core::hint::spin_loop();
+        }
+        if !ready {
+            return false;
         }
 
         let len = data.len().max(60);
@@ -434,13 +439,13 @@ impl PcnetLock {
 
 static PCNET: PcnetLock = PcnetLock::new();
 
-pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::e1000::NicInfo> {
+pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::nic::NicInfo> {
     let ok = PCNET.with(|n| n.init_with(dev, hhdm_offset));
     if ok { Some(info()) } else { None }
 }
 
-pub fn info() -> crate::e1000::NicInfo {
-    PCNET.with(|n| crate::e1000::NicInfo {
+pub fn info() -> crate::nic::NicInfo {
+    PCNET.with(|n| crate::nic::NicInfo {
         present: n.initialized,
         link_up: n.link_up(),
         pci_bus: n.pci_bus,

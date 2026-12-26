@@ -53,6 +53,15 @@ unsafe fn outl(port: u16, val: u32) {
     }
 }
 
+#[inline]
+unsafe fn inl(port: u16) -> u32 {
+    let ret: u32;
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") ret, options(nomem, nostack, preserves_flags));
+    }
+    ret
+}
+
 struct RtlState {
     initialized: bool,
     io_base: u16,
@@ -64,6 +73,7 @@ struct RtlState {
     rx_offset: usize,
     tx_bufs_virt: [*mut u8; 4],
     tx_bufs_phys: [u32; 4],
+    tx_used: [bool; 4],
     tx_cur: usize,
     tx_packets: u64,
     rx_packets: u64,
@@ -86,6 +96,7 @@ impl RtlState {
             rx_offset: 0,
             tx_bufs_virt: [ptr::null_mut(); 4],
             tx_bufs_phys: [0; 4],
+            tx_used: [false; 4],
             tx_cur: 0,
             tx_packets: 0,
             rx_packets: 0,
@@ -159,6 +170,7 @@ impl RtlState {
         }
 
         self.rx_offset = 0;
+        self.tx_used = [false; 4];
         self.tx_cur = 0;
         self.initialized = true;
         true
@@ -169,6 +181,21 @@ impl RtlState {
             return false;
         }
         let idx = self.tx_cur;
+        let tsd_port = self.io_base + REG_TSD0 + (idx as u16) * 4;
+        if self.tx_used[idx] {
+            // Wait for RTL8139 OWN bit (bit 13) indicating DMA completion.
+            let mut ready = false;
+            for _ in 0..100_000 {
+                if (unsafe { inl(tsd_port) } & (1 << 13)) != 0 {
+                    ready = true;
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            if !ready {
+                return false;
+            }
+        }
         let len = data.len().max(60);
         unsafe {
             ptr::copy_nonoverlapping(data.as_ptr(), self.tx_bufs_virt[idx], data.len());
@@ -177,8 +204,9 @@ impl RtlState {
             }
             core::sync::atomic::fence(Ordering::SeqCst);
             outl(self.io_base + REG_TSAD0 + (idx as u16) * 4, self.tx_bufs_phys[idx]);
-            outl(self.io_base + REG_TSD0 + (idx as u16) * 4, len as u32);
+            outl(tsd_port, len as u32);
         }
+        self.tx_used[idx] = true;
         self.tx_cur = (idx + 1) % 4;
         self.tx_packets += 1;
         true
@@ -253,13 +281,13 @@ impl RtlLock {
 
 static RTL: RtlLock = RtlLock::new();
 
-pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::e1000::NicInfo> {
+pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::nic::NicInfo> {
     let ok = RTL.with(|n| n.init_with(dev, hhdm_offset));
     if ok { Some(info()) } else { None }
 }
 
-pub fn info() -> crate::e1000::NicInfo {
-    RTL.with(|n| crate::e1000::NicInfo {
+pub fn info() -> crate::nic::NicInfo {
+    RTL.with(|n| crate::nic::NicInfo {
         present: n.initialized,
         link_up: n.initialized,
         pci_bus: n.pci_bus,
