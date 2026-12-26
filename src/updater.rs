@@ -202,8 +202,9 @@ fn json_str_field_at_depth(json: &str, key: &str, target_depth: usize) -> Option
 }
 
 fn json_asset_download_url(json: &str) -> Option<String> {
-    // Look for "browser_download_url" inside any object nested under "assets" (depth >= 2).
-    json_str_field_at_depth(json, "browser_download_url", 2)
+    // Look for "browser_download_url" inside "assets": [ { ... } ] (depth 3), or shallower.
+    json_str_field_at_depth(json, "browser_download_url", 3)
+        .or_else(|| json_str_field_at_depth(json, "browser_download_url", 2))
         .or_else(|| json_str_field_at_depth(json, "browser_download_url", 1))
 }
 

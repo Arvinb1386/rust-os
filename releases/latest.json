@@ -2,11 +2,12 @@
   "tag_name": "v0.11.0",
   "name": "Rust OS v0.11.0 (Persistent FAT32 Files & Editor)",
   "body": "Files (New, Del) and Editor (Save, Ctrl+S) now persist directly to the installed FAT32 hard disk across reboots.",
+  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.11.0-kernel.elf",
   "assets": [
     {
       "name": "rust-os-v0.11.0-kernel.elf",
       "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.11.0-kernel.elf",
-      "sha256": "49e1e61878781db81a30a83899a662dbe98f766229ebc4ac983d777d25643c54",
+      "sha256": "be31e33bd05d14cc4135e14af46f244f819a1a0b3376bca084b2eb1f65f43413",
       "size": 2138880
     }
   ]
