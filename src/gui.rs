@@ -18,7 +18,8 @@ use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::keyboard::{self, KeyEvent};
 use crate::ramfs::RamFs;
-use crate::{console, memory, mouse, serial, sysinfo, version};
+use crate::updater::{self, UpdateState};
+use crate::{console, e1000, memory, mouse, net, serial, sysinfo, version};
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
@@ -88,7 +89,8 @@ const WIN_SYS: usize = 0;
 const WIN_FILES: usize = 1;
 const WIN_EDITOR: usize = 2;
 const WIN_CALC: usize = 3;
-const WIN_COUNT: usize = 4;
+const WIN_UPDATER: usize = 4;
+const WIN_COUNT: usize = 5;
 
 const CURSOR_H: usize = 18;
 const CURSOR_SPRITE: [&str; CURSOR_H] = [
@@ -738,7 +740,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     let sw_i = sw as i32;
     let sh_i = sh as i32;
     let dock_y = sh_i - DOCK_H - DOCK_BOTTOM_MARGIN;
-    let dock_w = 516.min(sw_i - 32);
+    let dock_w = 604.min(sw_i - 32);
     let dock_x = (sw_i - dock_w) / 2;
     let work_top = TOPBAR_H + 18;
     let work_bottom = dock_y - 18;
@@ -766,6 +768,11 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     let calc_h = 352;
     let calc_x = (sw_i - calc_w) / 2;
     let calc_y = work_top + (work_h - calc_h) / 2;
+
+    let upd_w = ((usable_w * 58) / 100).clamp(480, 640);
+    let upd_h = 410.min(work_h - 16);
+    let upd_x = (sw_i - upd_w) / 2;
+    let upd_y = work_top + (work_h - upd_h) / 2;
 
     let mut windows = [
         Window {
@@ -808,8 +815,18 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
             saved_rect: None,
             open: false,
         },
+        Window {
+            id: WIN_UPDATER,
+            title: "Network & Update",
+            x: upd_x,
+            y: upd_y,
+            w: upd_w,
+            h: upd_h,
+            saved_rect: None,
+            open: false,
+        },
     ];
-    let mut order: [usize; WIN_COUNT] = [WIN_EDITOR, WIN_CALC, WIN_SYS, WIN_FILES];
+    let mut order: [usize; WIN_COUNT] = [WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES];
 
     let mut selected_file: usize = 0;
     let mut new_file_counter: usize = 1;
@@ -824,6 +841,15 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
         editor.open_file(ramfs, &name);
     }
     let mut calc = CalcState::new();
+    let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
+    let mut update_state = UpdateState::Idle;
+    let mut net_status = if net::config().dhcp_ok {
+        format!("Online ({})", net::format_ip(net::config().ip))
+    } else if e1000::info().present {
+        String::from("NIC ready (click DHCP)")
+    } else {
+        String::from("No Intel e1000 NIC found")
+    };
 
     let mut menu_open = false;
     let mut dragging: Option<(usize, i32, i32)> = None;
@@ -832,11 +858,11 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     let mut last_tick = ticks();
     let mut dirty = true;
 
-    // Dock pill geometry (centered 5 tactile buttons inside floating dock)
-    let pill_w = 88;
+    // Dock pill geometry (centered 6 tactile buttons inside floating dock)
+    let pill_w = 86;
     let pill_h = 34;
-    let pill_gap = 12;
-    let total_pills = 5 * pill_w + 4 * pill_gap;
+    let pill_gap = 10;
+    let total_pills = 6 * pill_w + 5 * pill_gap;
     let pills_x0 = dock_x + (dock_w - total_pills) / 2;
     let pill_y = dock_y + (DOCK_H - pill_h) / 2 - 2;
     let dock_apps = (pills_x0, pill_y, pill_w, pill_h);
@@ -844,19 +870,21 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     let dock_files = (pills_x0 + 2 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
     let dock_edit = (pills_x0 + 3 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
     let dock_calc = (pills_x0 + 4 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_upd = (pills_x0 + 5 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
 
     // Top-right power/control button
     let top_power_btn = (sw_i - 84, 5, 70, 24);
 
     // Floating control/apps popover above the dock
-    let menu_w = 240;
-    let menu_items: [(&str, usize); 6] = [
+    let menu_w = 248;
+    let menu_items: [(&str, usize); 7] = [
         ("System Monitor", 0),
         ("Files", 1),
         ("Text Editor", 2),
         ("Calculator", 3),
-        ("Restart", 4),
-        ("Shut Down", 5),
+        ("Network & Update", 4),
+        ("Restart", 5),
+        ("Shut Down", 6),
     ];
     let menu_item_h = 32;
     let menu_h = 42 + (menu_items.len() as i32) * menu_item_h + 12;
@@ -871,9 +899,10 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
     ];
 
     loop {
+        net::poll();
         let top_open = order.iter().rev().copied().find(|&id| windows[id].open);
 
-        // 1. Keyboard routing (Editor & Calculator)
+        // 1. Keyboard routing (Editor, Calculator, Updater URL)
         while let Some(ev) = keyboard::pop_event() {
             match ev {
                 KeyEvent::Esc => {
@@ -936,6 +965,24 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         }
                         _ => {}
                     },
+                    Some(WIN_UPDATER) => match ev {
+                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+                            if update_url.len() < 64 {
+                                update_url.push(ch);
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Backspace => {
+                            if update_url.pop().is_some() {
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Enter => {
+                            update_state = updater::check_for_updates(&update_url);
+                            dirty = true;
+                        }
+                        _ => {}
+                    },
                     _ => {}
                 },
             }
@@ -977,8 +1024,12 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                     windows[WIN_CALC].open = true;
                                     bring_to_front(&mut order, WIN_CALC);
                                 }
-                                4 => sysinfo::power_reboot(),
-                                5 => sysinfo::power_shutdown(),
+                                4 => {
+                                    windows[WIN_UPDATER].open = true;
+                                    bring_to_front(&mut order, WIN_UPDATER);
+                                }
+                                5 => sysinfo::power_reboot(),
+                                6 => sysinfo::power_shutdown(),
                                 _ => {}
                             }
                         }
@@ -1007,6 +1058,9 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                     } else if hit_rect(m.x, m.y, dock_calc) {
                         windows[WIN_CALC].open = true;
                         bring_to_front(&mut order, WIN_CALC);
+                    } else if hit_rect(m.x, m.y, dock_upd) {
+                        windows[WIN_UPDATER].open = true;
+                        bring_to_front(&mut order, WIN_UPDATER);
                     }
                     dirty = true;
                 } else {
@@ -1112,6 +1166,41 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                                         }
                                     }
                                 }
+                                WIN_UPDATER => {
+                                    let wx = windows[idx].x;
+                                    let wy = windows[idx].y;
+                                    let btn_dhcp = (wx + 20, wy + TITLEBAR_H + 122, 84, 28);
+                                    let btn_ping = (wx + 114, wy + TITLEBAR_H + 122, 98, 28);
+                                    let btn_check = (wx + 20, wy + TITLEBAR_H + 228, 128, 30);
+                                    let btn_dl = (wx + 158, wy + TITLEBAR_H + 228, 120, 30);
+                                    let btn_reset = (wx + 288, wy + TITLEBAR_H + 228, 86, 30);
+
+                                    if hit_rect(m.x, m.y, btn_dhcp) {
+                                        net_status = match net::dhcp_acquire(TIMER_HZ * 2) {
+                                            Ok(cfg) => format!("DHCP OK: {}", net::format_ip(cfg.ip)),
+                                            Err(e) => format!("DHCP: {}", e),
+                                        };
+                                    } else if hit_rect(m.x, m.y, btn_ping) {
+                                        let gw = net::config().gateway;
+                                        if gw == [0; 4] {
+                                            net_status = String::from("No gateway (run DHCP)");
+                                        } else {
+                                            net_status = match net::ping(gw, TIMER_HZ * 2) {
+                                                Ok(ms) => format!("Ping {} OK ({} ms)", net::format_ip(gw), ms),
+                                                Err(e) => format!("Ping: {}", e),
+                                            };
+                                        }
+                                    } else if hit_rect(m.x, m.y, btn_check) {
+                                        update_state = updater::check_for_updates(&update_url);
+                                    } else if hit_rect(m.x, m.y, btn_dl) {
+                                        if let UpdateState::Available(ref manifest) = update_state.clone() {
+                                            update_state = updater::download_update(manifest, ramfs);
+                                        }
+                                    } else if hit_rect(m.x, m.y, btn_reset) {
+                                        update_url = String::from(updater::DEFAULT_MANIFEST_URL);
+                                        update_state = UpdateState::Idle;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1165,10 +1254,26 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
             comp.draw_text((sw_i - clock_w) / 2, 7, &clock_str, TEXT_PRIMARY, sw_i);
 
             let free_mib = (mem.free_frames * memory::PAGE_SIZE) / (1024 * 1024);
+            let net_online = net::config().dhcp_ok;
             let ram_str = format!("{} MiB free", free_mib);
             let ram_w = (ram_str.len() * GLYPH_WIDTH) as i32;
+            let ram_x = top_power_btn.0 - ram_w - 18;
+            comp.fill_circle(
+                ram_x - 52,
+                16,
+                4,
+                if net_online { STATUS_SAGE } else { TEXT_DIM },
+                230,
+            );
             comp.draw_text(
-                top_power_btn.0 - ram_w - 18,
+                ram_x - 42,
+                7,
+                "Net",
+                if net_online { TEXT_PRIMARY } else { TEXT_DIM },
+                ram_x - 6,
+            );
+            comp.draw_text(
+                ram_x,
                 7,
                 &ram_str,
                 TEXT_MUTED,
@@ -1476,18 +1581,157 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                             }
                         }
                     }
+                    WIN_UPDATER => {
+                        let card_w = win.w - 40;
+                        let nic = e1000::info();
+                        let cfg = net::config();
+
+                        // Network card info well
+                        comp.draw_clay_rect(bx, by, card_w, 108, 14, CLAY_TOP, CLAY_BOTTOM, 32, true);
+                        let nic_line = if nic.present {
+                            format!(
+                                "Intel e1000 (PCI {:02x}:{:02x})  |  {}",
+                                nic.pci_bus,
+                                nic.pci_slot,
+                                if nic.link_up { "Link UP" } else { "Link DOWN" }
+                            )
+                        } else {
+                            String::from("No Intel e1000 adapter detected")
+                        };
+                        comp.fill_circle(
+                            bx + 18,
+                            by + 20,
+                            4,
+                            if cfg.dhcp_ok { STATUS_SAGE } else { DOT_CLOSE },
+                            235,
+                        );
+                        comp.draw_text(bx + 30, by + 10, &nic_line, TEXT_PRIMARY, bx + card_w - 12);
+
+                        let mac_ip = format!(
+                            "MAC: {}  |  IP: {}",
+                            net::format_mac(nic.mac),
+                            if cfg.dhcp_ok {
+                                net::format_ip(cfg.ip)
+                            } else {
+                                String::from("0.0.0.0")
+                            }
+                        );
+                        comp.draw_text(bx + 16, by + 36, &mac_ip, TEXT_MUTED, bx + card_w - 12);
+
+                        let gw_dns = format!(
+                            "GW: {}  |  DNS: {}",
+                            net::format_ip(cfg.gateway),
+                            net::format_ip(cfg.dns)
+                        );
+                        comp.draw_text(bx + 16, by + 60, &gw_dns, TEXT_DIM, bx + card_w - 12);
+
+                        let tx_rx = format!(
+                            "TX: {}  RX: {}  |  {}",
+                            nic.tx_packets, nic.rx_packets, net_status
+                        );
+                        comp.draw_text(bx + 16, by + 82, &tx_rx, TEXT_DIM, bx + card_w - 12);
+
+                        // Network buttons
+                        let btn_dhcp = (win.x + 20, win.y + TITLEBAR_H + 122, 84, 28);
+                        let btn_ping = (win.x + 114, win.y + TITLEBAR_H + 122, 98, 28);
+                        comp.draw_clay_rect(btn_dhcp.0, btn_dhcp.1, btn_dhcp.2, btn_dhcp.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
+                        comp.draw_text_centered(btn_dhcp, "DHCP", TEXT_PRIMARY);
+                        comp.draw_clay_rect(btn_ping.0, btn_ping.1, btn_ping.2, btn_ping.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
+                        comp.draw_text_centered(btn_ping, "Ping GW", TEXT_PRIMARY);
+
+                        // Update Server URL input well
+                        let uy = win.y + TITLEBAR_H + 162;
+                        comp.draw_text(bx, uy, &format!("OTA Update Server (current: {})", version::VERSION_TAG), TEXT_PRIMARY, max_x);
+                        comp.draw_recessed_well(bx, uy + 24, card_w, 32, 10);
+                        comp.draw_text(bx + 12, uy + 30, &update_url, TEXT_MUTED, bx + card_w - 12);
+                        if active && (now / (TIMER_HZ / 2)) % 2 == 0 {
+                            let cur_x = bx + 12 + (update_url.len() * GLYPH_WIDTH) as i32;
+                            if cur_x + 2 < bx + card_w - 8 {
+                                comp.fill_rounded_rect(cur_x, uy + 32, 2, 16, 1, PEARL_TOP, 225);
+                            }
+                        }
+
+                        // Updater action buttons
+                        let btn_check = (win.x + 20, win.y + TITLEBAR_H + 228, 128, 30);
+                        let btn_dl = (win.x + 158, win.y + TITLEBAR_H + 228, 120, 30);
+                        let btn_reset = (win.x + 288, win.y + TITLEBAR_H + 228, 86, 30);
+                        comp.draw_clay_rect(btn_check.0, btn_check.1, btn_check.2, btn_check.3, 11, PEARL_TOP, PEARL_BOT, 90, true);
+                        comp.draw_text_centered(btn_check, "Check", TEXT_DARK);
+
+                        let can_dl = matches!(update_state, UpdateState::Available(_));
+                        comp.draw_clay_rect(
+                            btn_dl.0,
+                            btn_dl.1,
+                            btn_dl.2,
+                            btn_dl.3,
+                            11,
+                            if can_dl { CLAY_ACTIVE_TOP } else { CLAY_BOTTOM },
+                            if can_dl { CLAY_ACTIVE_BOT } else { CLAY_WELL },
+                            if can_dl { 46 } else { 14 },
+                            can_dl,
+                        );
+                        comp.draw_text_centered(
+                            btn_dl,
+                            "Download",
+                            if can_dl { TEXT_PRIMARY } else { TEXT_DIM },
+                        );
+
+                        comp.draw_clay_rect(btn_reset.0, btn_reset.1, btn_reset.2, btn_reset.3, 11, CLAY_TOP, CLAY_BOTTOM, 30, true);
+                        comp.draw_text_centered(btn_reset, "Reset", TEXT_MUTED);
+
+                        // Status card
+                        let sy = win.y + TITLEBAR_H + 272;
+                        let sh_card = (win.y + win.h - 16 - sy).max(66);
+                        comp.draw_recessed_well(bx, sy, card_w, sh_card, 12);
+                        match &update_state {
+                            UpdateState::Idle => {
+                                comp.draw_text(bx + 14, sy + 14, "Ready. Click Check to query manifest.", TEXT_MUTED, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 38, "Run scripts/update_server.py on host.", TEXT_DIM, bx + card_w - 12);
+                            }
+                            UpdateState::UpToDate(v) => {
+                                comp.draw_text(bx + 14, sy + 16, &format!("Up to date (remote: v{})", v.trim_start_matches('v')), STATUS_SAGE, bx + card_w - 12);
+                            }
+                            UpdateState::Available(m) => {
+                                comp.draw_text(bx + 14, sy + 12, &format!("Update available: v{}", m.version.trim_start_matches('v')), PEARL_TOP, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 36, &m.notes, TEXT_MUTED, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 60, "Click Download to fetch & verify SHA-256.", TEXT_DIM, bx + card_w - 12);
+                            }
+                            UpdateState::Downloaded { version, filename, bytes, verified } => {
+                                comp.draw_text(
+                                    bx + 14,
+                                    sy + 12,
+                                    &format!("Downloaded v{} ({} bytes)", version.trim_start_matches('v'), bytes),
+                                    STATUS_SAGE,
+                                    bx + card_w - 12,
+                                );
+                                comp.draw_text(
+                                    bx + 14,
+                                    sy + 36,
+                                    &format!("Saved to RamFS: {}  |  SHA-256: {}", filename, if *verified { "OK" } else { "N/A" }),
+                                    TEXT_MUTED,
+                                    bx + card_w - 12,
+                                );
+                                comp.draw_text(bx + 14, sy + 60, "Open in Files app to inspect package.", TEXT_DIM, bx + card_w - 12);
+                            }
+                            UpdateState::Error(msg) => {
+                                comp.draw_text(bx + 14, sy + 16, &format!("Error: {}", msg), DOT_CLOSE, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 40, "Ensure server is running & NAT enabled.", TEXT_DIM, bx + card_w - 12);
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
 
             // --- Centered Floating Glass-Clay Dock ---
             comp.draw_glass_panel(dock_x, dock_y, dock_w, DOCK_H, 22, GLASS_BAR_TINT, 196, true);
-            let dock_specs: [((i32, i32, i32, i32), &str, bool); 5] = [
+            let dock_specs: [((i32, i32, i32, i32), &str, bool); 6] = [
                 (dock_apps, "Apps", menu_open),
                 (dock_sys, "System", windows[WIN_SYS].open),
                 (dock_files, "Files", windows[WIN_FILES].open),
                 (dock_edit, "Editor", windows[WIN_EDITOR].open),
                 (dock_calc, "Calc", windows[WIN_CALC].open),
+                (dock_upd, "Update", windows[WIN_UPDATER].open),
             ];
             for (rect, label, is_open) in dock_specs {
                 let (top_c, bot_c, fg) = if is_open && label == "Apps" {
@@ -1520,7 +1764,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                 for (i, &(label, _)) in menu_items.iter().enumerate() {
                     let iy = menu_y + 42 + (i as i32) * menu_item_h;
                     let item_rect = (menu_x + 10, iy, menu_w - 20, menu_item_h - 4);
-                    if i == 4 {
+                    if i == 5 {
                         comp.draw_hline(menu_x + 18, iy - 2, menu_w - 36, DIVIDER, 130);
                     }
                     if hit_rect(m.x, m.y, item_rect) {
@@ -1530,7 +1774,7 @@ pub fn run(ramfs: &mut RamFs, firmware: &str, cpu_vendor: &str, cpu_brand: &str)
                         menu_x + 22,
                         iy + 4,
                         label,
-                        if i == 5 { DOT_CLOSE } else { TEXT_PRIMARY },
+                        if i == 6 { DOT_CLOSE } else { TEXT_PRIMARY },
                         menu_x + menu_w - 14,
                     );
                 }

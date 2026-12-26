@@ -3,6 +3,16 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.6.0] - 2026-12-26
+### Added
+- **PCI Bus Scanner (`src/pci.rs`):** Enumerates PCI devices, reads 32/64-bit MMIO `BAR0`, and enables Bus Mastering / DMA.
+- **Intel `e1000` NIC Driver (`src/e1000.rs`):** Polling-mode driver for `82540EM` / `82545EM` / `82574L` (default adapter in QEMU and VirtualBox) with `HHDM` MMIO and `PMM`-allocated DMA descriptor rings.
+- **Network Stack (`src/net.rs`):** Zero-dependency Ethernet II, ARP (cache + auto-reply), IPv4, ICMP (`ping` + Echo Reply), UDP, real DHCP client (`DISCOVER`/`OFFER`/`REQUEST`/`ACK`), UDP DNS A-record resolver, and TCP HTTP/1.0 GET client.
+- **In-OS HTTP OTA Updater (`src/updater.rs`):** SemVer comparison, JSON manifest parser, pure-Rust SHA-256 checksum verification, and RamFS update package staging.
+- **`Network & Update` GUI App (`WIN_UPDATER`):** Dark Clay + Glassmorphism window with NIC/MAC/IP/GW/DNS status, `DHCP` & `Ping GW` buttons, editable manifest URL, `Check` / `Download` / `Reset` controls, and top-bar live `Net` status indicator.
+- **`scripts/update_server.py`:** Host-side Python HTTP update server for live testing over `http://10.0.2.2:8000/latest.json` in QEMU and VirtualBox.
+- Built versioned ISO: `build/rust-os-v0.6.0.iso` (attached `-netdev user,id=net0 -device e1000,netdev=net0` in `Makefile` run targets).
+
 ## [0.5.0] - 2026-12-26
 ### Changed
 - **Direct-to-GUI Boot:** Removed interactive text-mode terminal/shell on boot; the OS launches straight into the graphical desktop environment.

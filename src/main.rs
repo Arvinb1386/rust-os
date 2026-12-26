@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod console;
+mod e1000;
 mod font;
 mod framebuffer;
 mod gdt;
@@ -14,10 +15,13 @@ mod keyboard;
 mod limine;
 mod memory;
 mod mouse;
+mod net;
+mod pci;
 mod pic;
 mod ramfs;
 mod serial;
 mod sysinfo;
+mod updater;
 mod version;
 
 use core::arch::asm;
@@ -117,13 +121,13 @@ pub extern "C" fn _start() -> ! {
     interrupts::init();
     serial::_print(format_args!("[ OK ] GDT/TSS, PIC, PIT, IDT ready\n"));
 
-    let hhdm_offset = HHDM_REQUEST.response().map(|r| r.data.offset);
+    let hhdm_offset = HHDM_REQUEST.response().map(|r| r.data.offset).unwrap_or(0);
     let memmap = MEMMAP_REQUEST
         .response()
         .map(|r| r.data.entries())
         .unwrap_or(&[]);
 
-    match hhdm_offset.and_then(|off| memory::init(memmap, off)) {
+    match memory::init(memmap, hhdm_offset) {
         Some((frames, heap_bytes)) => {
             serial::_print(format_args!(
                 "[ OK ] PMM & Heap ready ({} frames @ 4 KiB, {} MiB heap)\n",
@@ -145,6 +149,26 @@ pub extern "C" fn _start() -> ! {
     mouse::init(fb_width, fb_height);
     interrupts::enable();
     serial::_print(format_args!("[ OK ] PS/2 keyboard & mouse enabled\n"));
+
+    // Probe PCI for Intel e1000 NIC and attempt DHCP automatically.
+    match e1000::init(hhdm_offset) {
+        Some(nic) => {
+            serial::_print(format_args!(
+                "[ OK ] Intel e1000 NIC at PCI {:02x}:{:02x} (dev={:#06x}, mac={}, link={})\n",
+                nic.pci_bus,
+                nic.pci_slot,
+                nic.device_id,
+                net::format_mac(nic.mac),
+                if nic.link_up { "UP" } else { "DOWN" }
+            ));
+            if let Err(e) = net::dhcp_acquire(interrupts::TIMER_HZ * 2) {
+                serial::_print(format_args!("[WARN] DHCP skipped/failed: {}\n", e));
+            }
+        }
+        None => {
+            serial::_print(format_args!("[WARN] No Intel e1000 NIC detected on PCI bus.\n"));
+        }
+    }
 
     let cpu_vendor = sysinfo::cpu_vendor_string();
     let cpu_brand = sysinfo::cpu_brand_string();

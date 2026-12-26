@@ -1,0 +1,237 @@
+//! In-OS HTTP OTA Updater with semantic version check, JSON manifest parser, and SHA-256 verification.
+
+use alloc::format;
+use alloc::string::String;
+
+use crate::interrupts::TIMER_HZ;
+use crate::net;
+use crate::ramfs::RamFs;
+use crate::version;
+
+pub const DEFAULT_MANIFEST_URL: &str = "http://10.0.2.2:8000/latest.json";
+
+#[derive(Clone, Debug)]
+pub struct UpdateManifest {
+    pub version: String,
+    pub url: String,
+    pub sha256: String,
+    pub notes: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum UpdateState {
+    Idle,
+    UpToDate(String),
+    Available(UpdateManifest),
+    Downloaded {
+        version: String,
+        filename: String,
+        bytes: usize,
+        verified: bool,
+    },
+    Error(String),
+}
+
+fn parse_semver(s: &str) -> (u32, u32, u32) {
+    let clean = s.trim().trim_start_matches('v');
+    let mut it = clean.split('.');
+    let major = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+    let minor = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+    let patch = it.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+pub fn is_newer(remote: &str, local: &str) -> bool {
+    parse_semver(remote) > parse_semver(local)
+}
+
+/// Minimal flat JSON string field extractor (e.g. `"version": "0.6.1"`).
+fn json_str_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let start = json.find(&needle)?;
+    let rest = &json[start + needle.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    let after_quote = val.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in after_quote.chars() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                other => out.push(other),
+            }
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+pub fn check_for_updates(manifest_url: &str) -> UpdateState {
+    let resp = match net::http_get(manifest_url, TIMER_HZ * 4) {
+        Ok(r) => r,
+        Err(e) => return UpdateState::Error(String::from(e)),
+    };
+    if resp.status_code != 200 {
+        return UpdateState::Error(format!("HTTP {}", resp.status_code));
+    }
+    let text = match core::str::from_utf8(&resp.body) {
+        Ok(s) => s,
+        Err(_) => return UpdateState::Error(String::from("Invalid UTF-8 manifest")),
+    };
+    let remote_ver = match json_str_field(text, "version") {
+        Some(v) => v,
+        None => return UpdateState::Error(String::from("Missing 'version' in JSON")),
+    };
+    let url = json_str_field(text, "url").unwrap_or_default();
+    let sha256 = json_str_field(text, "sha256").unwrap_or_default();
+    let notes = json_str_field(text, "notes").unwrap_or_else(|| String::from("New release available."));
+
+    if is_newer(&remote_ver, version::VERSION) {
+        UpdateState::Available(UpdateManifest {
+            version: remote_ver,
+            url,
+            sha256,
+            notes,
+        })
+    } else {
+        UpdateState::UpToDate(remote_ver)
+    }
+}
+
+pub fn download_update(manifest: &UpdateManifest, ramfs: &mut RamFs) -> UpdateState {
+    if manifest.url.is_empty() {
+        return UpdateState::Error(String::from("Manifest missing 'url'"));
+    }
+    let resp = match net::http_get(&manifest.url, TIMER_HZ * 8) {
+        Ok(r) => r,
+        Err(e) => return UpdateState::Error(String::from(e)),
+    };
+    if resp.status_code != 200 {
+        return UpdateState::Error(format!("Download HTTP {}", resp.status_code));
+    }
+
+    let digest = sha256_hex(&resp.body);
+    let verified = if !manifest.sha256.is_empty() {
+        if !digest.eq_ignore_ascii_case(manifest.sha256.trim()) {
+            return UpdateState::Error(String::from("SHA-256 mismatch!"));
+        }
+        true
+    } else {
+        false
+    };
+
+    let filename = format!("update-v{}.txt", manifest.version.trim_start_matches('v'));
+    let report = format!(
+        "Rust OS Update Package v{}\n\
+         Source   : {}\n\
+         Size     : {} bytes\n\
+         SHA-256  : {}\n\
+         Verified : {}\n\n\
+         Notes:\n{}\n\n\
+         Note: Booted from read-only ISO.\n\
+         Disk flashing requires a writable HDD image.\n",
+        manifest.version.trim_start_matches('v'),
+        manifest.url,
+        resp.body.len(),
+        digest,
+        if verified { "YES" } else { "SKIPPED (no hash)" },
+        manifest.notes
+    );
+    ramfs.write(&filename, &report);
+
+    UpdateState::Downloaded {
+        version: manifest.version.clone(),
+        filename,
+        bytes: resp.body.len(),
+        verified,
+    }
+}
+
+// --- Compact Pure-Rust SHA-256 ---
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = alloc::vec::Vec::from(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for (i, word) in w.iter_mut().take(16).enumerate() {
+            *word = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{:08x}", word));
+    }
+    out
+}

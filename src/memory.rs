@@ -463,6 +463,73 @@ pub fn free_frame(phys: u64) {
     PMM.with(|pmm| pmm.free_frame(phys));
 }
 
+/// Maps a physical MMIO region into the HHDM virtual address space (uncacheable 4 KiB pages).
+pub fn map_mmio(phys_base: u64, size: usize, hhdm_offset: u64) -> Option<usize> {
+    const PRESENT: u64 = 1 << 0;
+    const WRITABLE: u64 = 1 << 1;
+    const WRITE_THROUGH: u64 = 1 << 3;
+    const CACHE_DISABLE: u64 = 1 << 4;
+    const HUGE_PAGE: u64 = 1 << 7;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+    let cr3: u64;
+    unsafe {
+        asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+    }
+    let pml4_phys = cr3 & ADDR_MASK;
+
+    let start = phys_base & !(PAGE_SIZE as u64 - 1);
+    let end = (phys_base + size as u64).next_multiple_of(PAGE_SIZE as u64);
+
+    let mut phys = start;
+    while phys < end {
+        let virt = hhdm_offset + phys;
+        let i4 = ((virt >> 39) & 0x1FF) as usize;
+        let i3 = ((virt >> 30) & 0x1FF) as usize;
+        let i2 = ((virt >> 21) & 0x1FF) as usize;
+        let i1 = ((virt >> 12) & 0x1FF) as usize;
+
+        unsafe {
+            let pml4 = (hhdm_offset + pml4_phys) as *mut u64;
+            let pdpt_phys = ensure_table(pml4.add(i4), hhdm_offset, PRESENT | WRITABLE)?;
+            let pdpt = (hhdm_offset + pdpt_phys) as *mut u64;
+            if (*pdpt.add(i3) & (PRESENT | HUGE_PAGE)) == (PRESENT | HUGE_PAGE) {
+                phys += PAGE_SIZE as u64;
+                continue;
+            }
+            let pd_phys = ensure_table(pdpt.add(i3), hhdm_offset, PRESENT | WRITABLE)?;
+            let pd = (hhdm_offset + pd_phys) as *mut u64;
+            if (*pd.add(i2) & (PRESENT | HUGE_PAGE)) == (PRESENT | HUGE_PAGE) {
+                phys += PAGE_SIZE as u64;
+                continue;
+            }
+            let pt_phys = ensure_table(pd.add(i2), hhdm_offset, PRESENT | WRITABLE)?;
+            let pt = (hhdm_offset + pt_phys) as *mut u64;
+            let entry = pt.add(i1);
+            *entry = (phys & ADDR_MASK) | PRESENT | WRITABLE | WRITE_THROUGH | CACHE_DISABLE;
+            asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+        }
+        phys += PAGE_SIZE as u64;
+    }
+
+    Some((hhdm_offset + phys_base) as usize)
+}
+
+unsafe fn ensure_table(entry: *mut u64, hhdm_offset: u64, flags: u64) -> Option<u64> {
+    const PRESENT: u64 = 1 << 0;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    let val = unsafe { *entry };
+    if (val & PRESENT) != 0 {
+        return Some(val & ADDR_MASK);
+    }
+    let frame_phys = alloc_frame()?;
+    unsafe {
+        ptr::write_bytes((hhdm_offset + frame_phys) as *mut u8, 0, PAGE_SIZE);
+        *entry = (frame_phys & ADDR_MASK) | flags;
+    }
+    Some(frame_phys)
+}
+
 pub fn stats() -> MemStats {
     let (total_frames, used_frames, usable_bytes) =
         PMM.with(|pmm| (pmm.usable_frames, pmm.used_usable_frames, pmm.usable_bytes));

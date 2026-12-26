@@ -47,12 +47,14 @@ run-uefi: iso $(OVMF_VARS)
 	qemu-system-x86_64 -M q35 -m 512M \
 		-drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,unit=1,format=raw,file=$(OVMF_VARS) \
+		-netdev user,id=net0 -device e1000,netdev=net0 \
 		-cdrom $(ISO_NAME) \
 		-serial stdio \
 		-no-reboot
 
 run-bios: iso
 	qemu-system-x86_64 -M q35 -m 512M \
+		-netdev user,id=net0 -device e1000,netdev=net0 \
 		-cdrom $(ISO_NAME) \
 		-serial stdio \
 		-no-reboot
@@ -61,6 +63,7 @@ run-headless: iso $(OVMF_VARS)
 	qemu-system-x86_64 -M q35 -m 512M \
 		-drive if=pflash,unit=0,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,unit=1,format=raw,file=$(OVMF_VARS) \
+		-netdev user,id=net0 -device e1000,netdev=net0 \
 		-cdrom $(ISO_NAME) \
 		-display none \
 		-serial stdio \
