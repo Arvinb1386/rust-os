@@ -768,13 +768,23 @@ impl EditorState {
         self.status = String::from("Saved");
     }
 
-    fn save(&mut self, ramfs: &mut RamFs) {
+    fn save(&mut self, ramfs: &mut RamFs, mounted_vol: Option<&Fat32Volume>) {
         if self.filename.is_empty() {
             self.filename = String::from("untitled.txt");
         }
         ramfs.write(&self.filename, &self.buffer);
         self.modified = false;
-        self.status = format!("Saved {}B", self.buffer.len());
+        if let Some(vol) = mounted_vol {
+            let path = format!("/{}", self.filename);
+            if vol.write_file(&path, self.buffer.as_bytes()).is_ok() {
+                let _ = disk::flush(vol.disk_id);
+                self.status = format!("Saved {}B (Disk)", self.buffer.len());
+            } else {
+                self.status = String::from("Disk Write Err");
+            }
+        } else {
+            self.status = format!("Saved {}B (RAM)", self.buffer.len());
+        }
     }
 }
 
@@ -935,6 +945,7 @@ pub fn run(
 
     if let Some(ref vol) = mounted_vol {
         if let Ok(entries) = vol.list_dir("/") {
+            ramfs.clear();
             for ent in entries {
                 if !ent.is_dir && ent.size <= 64 * 1024 {
                     if let Ok(data) = vol.read_file(&format!("/{}", ent.name)) {
@@ -1053,7 +1064,7 @@ pub fn run(
                     }
                 }
                 KeyEvent::CtrlS if top_open == Some(WIN_EDITOR) => {
-                    editor.save(ramfs);
+                    editor.save(ramfs, mounted_vol.as_ref());
                     dirty = true;
                 }
                 _ => match top_open {
@@ -1271,9 +1282,18 @@ pub fn run(
                                     let btn_ed = (wx + 88, tb_y, 64, 26);
                                     let btn_del = (wx + 160, tb_y, 64, 26);
                                     if hit_rect(m.x, m.y, btn_new) {
-                                        let name = format!("note{}.txt", new_file_counter);
+                                        let mut name = format!("note{}.txt", new_file_counter);
+                                        while ramfs.read(&name).is_some() {
+                                            new_file_counter += 1;
+                                            name = format!("note{}.txt", new_file_counter);
+                                        }
                                         new_file_counter += 1;
-                                        ramfs.write(&name, "New note.\n");
+                                        let init_text = "New note.\n";
+                                        ramfs.write(&name, init_text);
+                                        if let Some(ref vol) = mounted_vol {
+                                            let _ = vol.write_file(&format!("/{}", name), init_text.as_bytes());
+                                            let _ = disk::flush(vol.disk_id);
+                                        }
                                         selected_file = ramfs.files().len().saturating_sub(1);
                                         editor.open_file(ramfs, &name);
                                         windows[WIN_EDITOR].open = true;
@@ -1289,6 +1309,10 @@ pub fn run(
                                         if let Some(f) = ramfs.files().get(selected_file) {
                                             let name = f.name.clone();
                                             ramfs.remove(&name);
+                                            if let Some(ref vol) = mounted_vol {
+                                                let _ = vol.delete_file(&format!("/{}", name));
+                                                let _ = disk::flush(vol.disk_id);
+                                            }
                                             if selected_file >= ramfs.files().len()
                                                 && selected_file > 0
                                             {
@@ -1314,11 +1338,19 @@ pub fn run(
                                     let btn_save = (wx + 16, tb_y, 72, 26);
                                     let btn_new_ed = (wx + 96, tb_y, 64, 26);
                                     if hit_rect(m.x, m.y, btn_save) {
-                                        editor.save(ramfs);
+                                        editor.save(ramfs, mounted_vol.as_ref());
                                     } else if hit_rect(m.x, m.y, btn_new_ed) {
-                                        let name = format!("note{}.txt", new_file_counter);
+                                        let mut name = format!("note{}.txt", new_file_counter);
+                                        while ramfs.read(&name).is_some() {
+                                            new_file_counter += 1;
+                                            name = format!("note{}.txt", new_file_counter);
+                                        }
                                         new_file_counter += 1;
                                         ramfs.touch(&name);
+                                        if let Some(ref vol) = mounted_vol {
+                                            let _ = vol.write_file(&format!("/{}", name), b"");
+                                            let _ = disk::flush(vol.disk_id);
+                                        }
                                         editor.open_file(ramfs, &name);
                                     }
                                 }
@@ -1796,6 +1828,16 @@ pub fn run(
                         comp.draw_text_centered(btn_ed, "Edit", TEXT_PRIMARY);
                         comp.draw_clay_rect(btn_del.0, btn_del.1, btn_del.2, btn_del.3, 10, CLAY_TOP, CLAY_BOTTOM, 28, true);
                         comp.draw_text_centered(btn_del, "Del", TEXT_MUTED);
+                        let storage_lbl = if mounted_vol.is_some() { "FAT32 Disk" } else { "RamFS (Live)" };
+                        let storage_dot = if mounted_vol.is_some() { STATUS_SAGE } else { TEXT_DIM };
+                        comp.fill_circle(win.x + win.w - 134, tb_y + 13, 4, storage_dot, 230);
+                        comp.draw_text(
+                            win.x + win.w - 124,
+                            tb_y + 3,
+                            storage_lbl,
+                            if mounted_vol.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
+                            win.x + win.w - 16,
+                        );
 
                         let list_top = win.y + TITLEBAR_H + 48;
                         let content_h = (win.y + win.h - 16 - list_top).max(60);

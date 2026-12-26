@@ -2,15 +2,15 @@
 
 A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-> **Current Version:** `v0.10.0`  
-> **Setup ISO Output:** `build/rust-os-v0.10.0.iso`  
+> **Current Version:** `v0.11.0`  
+> **Setup ISO Output:** `build/rust-os-v0.11.0.iso`  
 > **Repository:** https://github.com/Arvinb1386/rust-os  
 > **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
 
 ---
 
 ## Table of Contents
-1. [Highlights (v0.10.0)](#highlights-v0100)
+1. [Highlights (v0.11.0)](#highlights-v0110)
 2. [Project Structure](#project-structure)
 3. [Prerequisites](#prerequisites)
 4. [Build & Run (QEMU)](#build--run-qemu)
@@ -23,10 +23,13 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 
 ---
 
-## Highlights (v0.10.0)
+## Highlights (v0.11.0)
 
+- **Persistent FAT32 Storage in Files & Editor (`src/gui.rs`, `src/fat32.rs`):**
+  - When booted from an installed hard disk, **Files** (`New`, `Del`) and **Editor** (`Save` / `Ctrl+S`) persist directly to the FAT32 disk and survive reboots.
+  - Added a **`FAT32 Disk`** / **`RamFS (Live)`** indicator in **Files** and `(Disk)` / `(RAM)` save confirmation in **Editor**.
 - **Setup-Only ISO & Persistent Hard-Disk Installation (`src/disk.rs`, `src/fat32.rs`, `src/installer.rs`):**
-  - `build/rust-os-v0.10.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
+  - `build/rust-os-v0.11.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
   - Includes AHCI SATA + ATA/IDE PIO disk drivers and a pure-Rust MBR + FAT32 (with VFAT LFN) formatter & filesystem.
   - Installs **Limine UEFI + BIOS** bootloaders, `/boot/kernel`, and `/boot/limine/limine.conf` onto a virtual hard disk (`>= 64 MiB`).
   - Once installed, eject the ISO and boot directly from the hard disk; **Network & Update** flashes new ELF kernels directly to `/boot/kernel` on disk and provides a **`Reboot`** button to apply updates across restarts.
@@ -164,7 +167,7 @@ To test a specific network card in QEMU, pass `-device`:
 3. Allocate at least **512 MiB RAM** (1024 MiB recommended).
 4. Set **Video Memory** to **32–64 MiB** (default works for `1024x768`).
 5. Under **Network → Adapter 1**, keep **NAT** enabled. All default VirtualBox adapters (**PCnet-FAST III**, **PCnet-PCI II**, and **Intel PRO/1000**) are auto-detected.
-6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.10.0.iso` to the Optical Drive, and start the VM.
+6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.11.0.iso` to the Optical Drive, and start the VM.
 7. In the **Rust OS Setup** window, select the hard disk and click **Install OS**. Once complete, eject the ISO from the Optical Drive and click **Reboot Now** to boot directly from the hard disk.
 8. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
 
@@ -172,7 +175,7 @@ To test a specific network card in QEMU, pass `-device`:
 
 ## Using the Desktop & Built-in Apps
 
-- **Top Status Bar:** Shows `Rust OS v0.10.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
+- **Top Status Bar:** Shows `Rust OS v0.11.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
 - **Centered Dock:** Quick toggles for `Apps`, `System`, `Files`, `Editor`, `Calc`, and `Update`.
 - **Window Controls:** Drag titlebar to move, click `●` (grey) to maximize/restore, click `●` (muted rose) to close.
 - **Keyboard Shortcuts:**

@@ -3,6 +3,14 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.11.0] - 2026-12-26
+### Added
+- **Persistent FAT32 Storage in Files & Editor (`src/gui.rs`, `src/ramfs.rs`, `src/installer.rs`):**
+  - When booted from an installed FAT32 hard disk, **Files** and **Editor** now read from and write directly to the disk's root directory (`/`).
+  - Creating (`New`), editing/saving (`Save` / `Ctrl+S`), and deleting (`Del`) files immediately persist to FAT32 and flush to disk, surviving across reboots.
+  - Added a live **`FAT32 Disk`** / **`RamFS (Live)`** storage indicator in the **Files** toolbar and `(Disk)` / `(RAM)` save status in **Editor**.
+  - `Install OS` now seeds both `/readme.txt` and `/notes.txt` onto newly formatted hard disks.
+
 ## [0.10.0] - 2026-12-26
 ### Added
 - **Setup-Only ISO & On-Disk OS Installer (`src/installer.rs`, `src/gui.rs`, `Makefile`):**

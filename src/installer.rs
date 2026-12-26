@@ -143,6 +143,12 @@ impl InstallJob {
                     version::VERSION_TAG
                 );
                 let _ = vol.write_file("/readme.txt", readme.as_bytes());
+                let _ = vol.write_file(
+                    "/notes.txt",
+                    b"Persistent Storage Active\n\
+                      - Files created or edited here are saved to FAT32.\n\
+                      - Changes persist across reboots.\n",
+                );
                 let _ = disk::flush(self.disk.id);
                 self.stage = 5;
                 InstallState::Done {

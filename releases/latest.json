@@ -1,13 +1,13 @@
 {
-  "tag_name": "v0.10.0",
-  "name": "Rust OS v0.10.0 (Setup ISO + Disk OTA)",
-  "body": "Setup-only ISO installer, AHCI/IDE + FAT32 disk support, and persistent /boot/kernel OTA updates.",
+  "tag_name": "v0.11.0",
+  "name": "Rust OS v0.11.0 (Persistent FAT32 Files & Editor)",
+  "body": "Files (New, Del) and Editor (Save, Ctrl+S) now persist directly to the installed FAT32 hard disk across reboots.",
   "assets": [
     {
-      "name": "rust-os-v0.10.0-kernel.elf",
-      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.10.0-kernel.elf",
-      "sha256": "70e4f161c6e2dea5cb8863bc30427124de9a882c3802bee677c69bc1ac0e7215",
-      "size": 2134456
+      "name": "rust-os-v0.11.0-kernel.elf",
+      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.11.0-kernel.elf",
+      "sha256": "49e1e61878781db81a30a83899a662dbe98f766229ebc4ac983d777d25643c54",
+      "size": 2138880
     }
   ]
 }

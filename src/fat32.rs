@@ -621,7 +621,6 @@ impl Fat32Volume {
         Ok(out)
     }
 
-    #[allow(dead_code)]
     pub fn delete_file(&self, path: &str) -> Result<(), &'static str> {
         let (dir_clus, filename) = self.resolve_parent(path, false)?;
         self.delete_in_dir(dir_clus, &filename)

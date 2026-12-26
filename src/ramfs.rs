@@ -56,6 +56,10 @@ impl RamFs {
         &self.files
     }
 
+    pub fn clear(&mut self) {
+        self.files.clear();
+    }
+
     pub fn touch(&mut self, name: &str) -> bool {
         let name = Self::normalize(name);
         if name.is_empty() {
