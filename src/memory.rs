@@ -320,8 +320,11 @@ impl HeapState {
         }
         let align = layout.align().max(BLOCK_ALIGN);
         let req_size = layout.size().max(1);
-        let min_alloc = HEADER_SIZE.max(req_size);
-        let need_size = (min_alloc + BLOCK_ALIGN - 1) & !(BLOCK_ALIGN - 1);
+        // Every allocation is preceded by a HEADER_SIZE-byte header that records the
+        // real total size of the block (including any folded tail), so dealloc never
+        // has to guess and never leaks the folded remainder.
+        let payload_need = (req_size + BLOCK_ALIGN - 1) & !(BLOCK_ALIGN - 1);
+        let need_size = HEADER_SIZE + payload_need;
 
         let mut prev: *mut FreeBlock = null_mut();
         let mut curr = self.head;
@@ -331,25 +334,19 @@ impl HeapState {
             let block_size = unsafe { (*curr).size };
             let next_block = unsafe { (*curr).next };
 
-            // Align payload address inside this free block
-            let payload_start = (block_addr + align - 1) & !(align - 1);
-            let front_pad = payload_start - block_addr;
+            // Place the payload on an `align` boundary with the header directly below it.
+            let payload_addr = (block_addr + HEADER_SIZE + align - 1) & !(align - 1);
+            let front = payload_addr - HEADER_SIZE - block_addr;
+            let hdr_addr = payload_addr - HEADER_SIZE;
 
-            // Ensure front_pad is either 0 or large enough to hold a split FreeBlock header
-            let (payload_addr, actual_front) = if front_pad == 0 || front_pad >= HEADER_SIZE {
-                (payload_start, front_pad)
-            } else {
-                let bumped = (block_addr + HEADER_SIZE + align - 1) & !(align - 1);
-                (bumped, bumped - block_addr)
-            };
+            if block_size >= front + need_size {
+                let remaining = block_size - (front + need_size);
+                let mut total = need_size;
 
-            if block_size >= actual_front + need_size {
-                let remaining = block_size - (actual_front + need_size);
-                let mut alloc_size = need_size;
-
-                // Keep trailing free block if big enough; otherwise fold into allocation
+                // Keep the trailing free block if it can hold a header; otherwise fold
+                // the tiny remainder into this allocation (recorded in the header).
                 let tail_block = if remaining >= HEADER_SIZE {
-                    let tail_ptr = (payload_addr + need_size) as *mut FreeBlock;
+                    let tail_ptr = (hdr_addr + need_size) as *mut FreeBlock;
                     unsafe {
                         tail_ptr.write(FreeBlock {
                             size: remaining,
@@ -358,13 +355,20 @@ impl HeapState {
                     }
                     tail_ptr
                 } else {
-                    alloc_size += remaining;
+                    total += remaining;
                     next_block
                 };
 
-                if actual_front >= HEADER_SIZE {
+                // Allocation header: real total size of this block.
+                unsafe {
+                    *(hdr_addr as *mut usize) = total;
+                }
+
+                // `front` is always 0 or a multiple of 16 (>= HEADER_SIZE) because the
+                // heap is 16-byte aligned and align is a power of two >= 16.
+                if front >= HEADER_SIZE {
                     unsafe {
-                        (*curr).size = actual_front;
+                        (*curr).size = front;
                         (*curr).next = tail_block;
                     }
                 } else if prev.is_null() {
@@ -375,7 +379,7 @@ impl HeapState {
                     }
                 }
 
-                self.used += alloc_size;
+                self.used += total;
                 return payload_addr as *mut u8;
             }
 
@@ -386,24 +390,28 @@ impl HeapState {
         null_mut()
     }
 
-    fn dealloc(&mut self, ptr: *mut u8, layout: Layout) {
+    fn dealloc(&mut self, ptr: *mut u8, _layout: Layout) {
         if !self.initialized || ptr.is_null() {
             return;
         }
-        let min_alloc = HEADER_SIZE.max(layout.size().max(1));
-        let size = (min_alloc + BLOCK_ALIGN - 1) & !(BLOCK_ALIGN - 1);
         let addr = ptr as usize;
+        // The header directly below the payload stores the block's real total size.
+        let hdr_addr = addr - HEADER_SIZE;
+        let size = unsafe { *(hdr_addr as *const usize) };
+        if size < HEADER_SIZE || size % BLOCK_ALIGN != 0 {
+            return;
+        }
 
-        let new_block = addr as *mut FreeBlock;
+        let new_block = hdr_addr as *mut FreeBlock;
         unsafe {
             new_block.write(FreeBlock { size, next: null_mut() });
         }
         self.used = self.used.saturating_sub(size);
 
-        // Insert into address-sorted free list
+        // Insert into address-sorted free list (keyed by the block header address)
         let mut prev: *mut FreeBlock = null_mut();
         let mut curr = self.head;
-        while !curr.is_null() && (curr as usize) < addr {
+        while !curr.is_null() && (curr as usize) < hdr_addr {
             prev = curr;
             curr = unsafe { (*curr).next };
         }
@@ -417,13 +425,13 @@ impl HeapState {
             }
 
             // Coalesce with next block if adjacent
-            if !curr.is_null() && addr + (*new_block).size == curr as usize {
+            if !curr.is_null() && hdr_addr + (*new_block).size == curr as usize {
                 (*new_block).size += (*curr).size;
                 (*new_block).next = (*curr).next;
             }
 
             // Coalesce with previous block if adjacent
-            if !prev.is_null() && (prev as usize) + (*prev).size == addr {
+            if !prev.is_null() && (prev as usize) + (*prev).size == hdr_addr {
                 (*prev).size += (*new_block).size;
                 (*prev).next = (*new_block).next;
             }
@@ -498,33 +506,45 @@ pub fn map_mmio(phys_base: u64, size: usize, hhdm_offset: u64) -> Option<usize> 
         let i2 = ((virt >> 21) & 0x1FF) as usize;
         let i1 = ((virt >> 12) & 0x1FF) as usize;
 
-        unsafe {
+        let mapped = unsafe {
             let pml4 = (hhdm_offset + pml4_phys) as *mut u64;
-            let pdpt_phys = ensure_table(pml4.add(i4), hhdm_offset, PRESENT | WRITABLE)?;
+            let Some(pdpt_phys) = ensure_table(pml4.add(i4), hhdm_offset, PRESENT | WRITABLE) else {
+                return None;
+            };
             let pdpt = (hhdm_offset + pdpt_phys) as *mut u64;
+
+            // Limine may map the HHDM with 1 GiB / 2 MiB huge pages. A huge page cannot
+            // carry per-4K cache attributes, so split it first; otherwise the MMIO mapping
+            // would silently stay cacheable (write-back) and reads could be stale.
             if (*pdpt.add(i3) & (PRESENT | HUGE_PAGE)) == (PRESENT | HUGE_PAGE) {
-                phys += PAGE_SIZE as u64;
-                continue;
-            }
-            let pd_phys = ensure_table(pdpt.add(i3), hhdm_offset, PRESENT | WRITABLE)?;
-            let pd = (hhdm_offset + pd_phys) as *mut u64;
-            let pd_entry = pd.add(i2);
-            if (*pd_entry & (PRESENT | HUGE_PAGE)) == (PRESENT | HUGE_PAGE) {
-                // Split 2 MiB huge page into 512 x 4 KiB pages preserving existing flags.
-                let pt_phys = alloc_frame()?;
-                let pt = (hhdm_offset + pt_phys) as *mut u64;
-                let base_2m = *pd_entry & 0x000F_FFFF_FFE0_0000;
-                let base_flags = *pd_entry & !(ADDR_MASK | HUGE_PAGE);
-                for k in 0..512usize {
-                    *pt.add(k) = (base_2m + (k * PAGE_SIZE) as u64) | base_flags;
+                if !split_1g_page(pdpt.add(i3), hhdm_offset) {
+                    return None;
                 }
-                *pd_entry = (pt_phys & ADDR_MASK) | PRESENT | WRITABLE;
+                asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
             }
-            let pt_phys = ensure_table(pd_entry, hhdm_offset, PRESENT | WRITABLE)?;
+
+            let Some(pd_phys) = ensure_table(pdpt.add(i3), hhdm_offset, PRESENT | WRITABLE) else {
+                return None;
+            };
+            let pd = (hhdm_offset + pd_phys) as *mut u64;
+            if (*pd.add(i2) & (PRESENT | HUGE_PAGE)) == (PRESENT | HUGE_PAGE) {
+                if !split_2m_page(pd.add(i2), hhdm_offset) {
+                    return None;
+                }
+                asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+            }
+
+            let Some(pt_phys) = ensure_table(pd.add(i2), hhdm_offset, PRESENT | WRITABLE) else {
+                return None;
+            };
             let pt = (hhdm_offset + pt_phys) as *mut u64;
             let entry = pt.add(i1);
             *entry = (phys & ADDR_MASK) | PRESENT | WRITABLE | WRITE_THROUGH | CACHE_DISABLE;
             asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+            true
+        };
+        if !mapped {
+            return None;
         }
         phys += PAGE_SIZE as u64;
     }
@@ -545,6 +565,54 @@ unsafe fn ensure_table(entry: *mut u64, hhdm_offset: u64, flags: u64) -> Option<
         *entry = (frame_phys & ADDR_MASK) | flags;
     }
     Some(frame_phys)
+}
+
+/// Replaces a 1 GiB PDPT huge-page entry with a fresh page directory of 512 2 MiB
+/// entries that keep the original page flags. Returns false if no frame is available.
+unsafe fn split_1g_page(entry: *mut u64, hhdm_offset: u64) -> bool {
+    const PRESENT: u64 = 1 << 0;
+    const WRITABLE: u64 = 1 << 1;
+    const HUGE_PAGE: u64 = 1 << 7;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    let val = unsafe { *entry };
+    let base = val & ADDR_MASK;
+    let leaf_flags = (val & !ADDR_MASK) & !HUGE_PAGE;
+    let Some(pd_phys) = alloc_frame() else {
+        return false;
+    };
+    let pd = (hhdm_offset + pd_phys) as *mut u64;
+    unsafe {
+        for j in 0..512u64 {
+            let child = base + j * (2 << 20);
+            *pd.add(j as usize) = (child & ADDR_MASK) | leaf_flags | HUGE_PAGE;
+        }
+        *entry = (pd_phys & ADDR_MASK) | PRESENT | WRITABLE;
+    }
+    true
+}
+
+/// Replaces a 2 MiB PD huge-page entry with a fresh page table of 512 4 KiB entries
+/// that keep the original page flags. Returns false if no frame is available.
+unsafe fn split_2m_page(entry: *mut u64, hhdm_offset: u64) -> bool {
+    const PRESENT: u64 = 1 << 0;
+    const WRITABLE: u64 = 1 << 1;
+    const HUGE_PAGE: u64 = 1 << 7;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+    let val = unsafe { *entry };
+    let base = val & ADDR_MASK;
+    let leaf_flags = (val & !ADDR_MASK) & !HUGE_PAGE;
+    let Some(pt_phys) = alloc_frame() else {
+        return false;
+    };
+    let pt = (hhdm_offset + pt_phys) as *mut u64;
+    unsafe {
+        for j in 0..512u64 {
+            let child = base + j * (1 << 12);
+            *pt.add(j as usize) = (child & ADDR_MASK) | leaf_flags;
+        }
+        *entry = (pt_phys & ADDR_MASK) | PRESENT | WRITABLE;
+    }
+    true
 }
 
 pub fn stats() -> MemStats {

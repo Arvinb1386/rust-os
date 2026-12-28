@@ -245,6 +245,15 @@ pub fn handle_irq() {
                 KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
                 push_event(KeyEvent::Right);
             }
+            // Extended-keypad Enter (E0 1C) and slash (E0 35, printed as '/' even with NumLock off).
+            0x1C if !released => {
+                KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+                push_event(KeyEvent::Enter);
+            }
+            0x35 if !released => {
+                KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+                push_event(KeyEvent::Char('/'));
+            }
             _ => {}
         }
         return;

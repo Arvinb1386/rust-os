@@ -565,7 +565,7 @@ impl Compositor {
 
     fn draw_text_centered(&mut self, rect: (i32, i32, i32, i32), text: &str, color: u32) {
         let (x, y, w, h) = rect;
-        let tw = (text.len() * GLYPH_WIDTH) as i32;
+        let tw = (text.chars().count() * GLYPH_WIDTH) as i32;
         let tx = x + ((w - tw).max(0)) / 2;
         let ty = y + ((h - GLYPH_HEIGHT as i32).max(0)) / 2;
         self.draw_text(tx, ty, text, color, x + w - 2);
@@ -582,26 +582,6 @@ impl Compositor {
             }
         }
     }
-}
-
-fn utf8_floor(s: &str, mut idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn utf8_ceil(s: &str, mut idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
-    }
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }
 
 struct Window {
@@ -1010,10 +990,11 @@ pub fn run(
     let mut last_tick = ticks();
     let mut dirty = true;
 
-    // Dock pill geometry (centered 6 tactile buttons inside floating dock)
-    let pill_w = 86;
-    let pill_h = 34;
+    // Dock pill geometry (centered 6 tactile buttons inside floating dock).
+    // Pills shrink on narrow screens so the row never overflows the dock background.
     let pill_gap = 10;
+    let pill_h = 34;
+    let pill_w = ((dock_w - 16 - 5 * pill_gap) / 6).clamp(24, 86);
     let total_pills = 6 * pill_w + 5 * pill_gap;
     let pills_x0 = dock_x + (dock_w - total_pills) / 2;
     let pill_y = dock_y + (DOCK_H - pill_h) / 2 - 2;
@@ -1130,11 +1111,15 @@ pub fn run(
                             }
                         }
                         KeyEvent::Enter => {
-                            if !matches!(update_state, UpdateState::Checking(_) | UpdateState::Downloading(_)) {
+                            if !matches!(update_state, UpdateState::Checking(_) | UpdateState::Downloading(_))
+                                && update_job.is_none()
+                            {
                                 if !net::config().dhcp_ok && nic::info().present {
                                     let dhcp_ready = if dhcp_job.is_some() {
                                         true
                                     } else {
+                                        // Only one network job at a time: stop a running ping first.
+                                        ping_job = None;
                                         match DhcpJob::start(TIMER_HZ * 3) {
                                             Ok(job) => {
                                                 dhcp_job = Some(job);
@@ -1151,7 +1136,10 @@ pub fn run(
                                         pending_check_after_dhcp = true;
                                         update_state = UpdateState::Checking(String::from("Acquiring DHCP lease..."));
                                     }
+                                } else if dhcp_job.is_some() {
+                                    update_state = UpdateState::Error(String::from("DHCP is running; try again when it finishes"));
                                 } else {
+                                    ping_job = None;
                                     match UpdateJob::start_check(&update_url) {
                                         Ok(job) => {
                                             update_job = Some(job);
@@ -1385,12 +1373,19 @@ pub fn run(
                                     if hit_rect(m.x, m.y, btn_dhcp) {
                                         if dhcp_job.is_some() {
                                             dhcp_job = None;
+                                            // An explicit cancel must stick: disable the automatic
+                                            // boot-time DHCP retries so the job does not restart itself.
+                                            auto_dhcp_retries = 3;
                                             net_status = String::from("DHCP cancelled");
                                             if pending_check_after_dhcp {
                                                 pending_check_after_dhcp = false;
                                                 update_state = UpdateState::Idle;
                                             }
+                                        } else if update_job.is_some() {
+                                            net_status = String::from("Busy: update transfer in progress");
                                         } else {
+                                            // Only one network job at a time.
+                                            ping_job = None;
                                             last_dhcp_try = ticks();
                                             match DhcpJob::start(TIMER_HZ * 3) {
                                                 Ok(job) => {
@@ -1404,6 +1399,8 @@ pub fn run(
                                         if ping_job.is_some() {
                                             ping_job = None;
                                             net_status = String::from("Ping cancelled");
+                                        } else if dhcp_job.is_some() || update_job.is_some() {
+                                            net_status = String::from("Busy: another network job is running");
                                         } else {
                                             let gw = net::config().gateway;
                                             if gw == [0; 4] {
@@ -1423,11 +1420,13 @@ pub fn run(
                                             update_job = None;
                                             pending_check_after_dhcp = false;
                                             update_state = UpdateState::Idle;
-                                        } else if !matches!(update_state, UpdateState::Downloading(_)) {
+                                        } else if !matches!(update_state, UpdateState::Downloading(_)) && update_job.is_none() {
                                             if !net::config().dhcp_ok && nic::info().present {
                                                 let dhcp_ready = if dhcp_job.is_some() {
                                                     true
                                                 } else {
+                                                    // Only one network job at a time: stop a running ping first.
+                                                    ping_job = None;
                                                     match DhcpJob::start(TIMER_HZ * 3) {
                                                         Ok(job) => {
                                                             dhcp_job = Some(job);
@@ -1444,7 +1443,10 @@ pub fn run(
                                                     pending_check_after_dhcp = true;
                                                     update_state = UpdateState::Checking(String::from("Acquiring DHCP lease..."));
                                                 }
+                                            } else if dhcp_job.is_some() {
+                                                update_state = UpdateState::Error(String::from("DHCP is running; try again when it finishes"));
                                             } else {
+                                                ping_job = None;
                                                 match UpdateJob::start_check(&update_url) {
                                                     Ok(job) => {
                                                         update_job = Some(job);
@@ -1460,12 +1462,17 @@ pub fn run(
                                         } else if let UpdateState::Available(manifest) = update_state.clone()
                                             && !manifest.url.is_empty()
                                         {
-                                            match UpdateJob::start_download(manifest) {
-                                                Ok(job) => {
-                                                    update_job = Some(job);
-                                                    update_state = UpdateState::Downloading(String::from("Connecting to package..."));
+                                            if dhcp_job.is_some() || update_job.is_some() {
+                                                update_state = UpdateState::Error(String::from("Network busy; try again"));
+                                            } else {
+                                                ping_job = None;
+                                                match UpdateJob::start_download(manifest) {
+                                                    Ok(job) => {
+                                                        update_job = Some(job);
+                                                        update_state = UpdateState::Downloading(String::from("Connecting to package..."));
+                                                    }
+                                                    Err(e) => update_state = UpdateState::Error(String::from(e)),
                                                 }
-                                                Err(e) => update_state = UpdateState::Error(String::from(e)),
                                             }
                                         }
                                     } else if hit_rect(m.x, m.y, btn_reset) {
@@ -1580,6 +1587,8 @@ pub fn run(
         } else if !net::config().dhcp_ok
             && nic::info().present
             && auto_dhcp_retries < 3
+            && ping_job.is_none()
+            && update_job.is_none()
             && now.saturating_sub(last_dhcp_try) >= TIMER_HZ * 5
         {
             last_dhcp_try = now;
@@ -1892,18 +1901,19 @@ pub fn run(
                                     if ly + (GLYPH_HEIGHT as i32) > list_top + content_h - 10 {
                                         break;
                                     }
-                                    if remaining.len() <= max_cols {
+                                    // Split on a character boundary: byte indexing would panic
+                                    // on multi-byte UTF-8 lines.
+                                    let Some((split, _)) = remaining.char_indices().nth(max_cols) else {
                                         comp.draw_text(px + 14, ly, remaining, TEXT_MUTED, px + pw - 14);
                                         ly += 22;
                                         break;
-                                    }
-                                    let safe_max = utf8_floor(remaining, max_cols).max(1);
-                                    let split = remaining[..safe_max]
+                                    };
+                                    let cut = remaining[..split]
                                         .rfind(' ')
                                         .filter(|&pos| pos > 0)
-                                        .unwrap_or(safe_max);
-                                    comp.draw_text(px + 14, ly, &remaining[..split], TEXT_MUTED, px + pw - 14);
-                                    remaining = remaining[split..].trim_start();
+                                        .unwrap_or(split);
+                                    comp.draw_text(px + 14, ly, &remaining[..cut], TEXT_MUTED, px + pw - 14);
+                                    remaining = remaining[cut..].trim_start();
                                     ly += 22;
                                 }
                             }
@@ -1938,8 +1948,8 @@ pub fn run(
                                 continue;
                             }
                             let mut s = raw;
-                            while s.len() > max_cols {
-                                let split = utf8_floor(s, max_cols).max(1);
+                            // Wrap by character count on UTF-8 boundaries (never slice bytes).
+                            while let Some((split, _)) = s.char_indices().nth(max_cols) {
                                 lines.push(&s[..split]);
                                 s = &s[split..];
                             }
@@ -1956,7 +1966,7 @@ pub fn run(
                         }
                         if active && (now / (TIMER_HZ / 2)) % 2 == 0 {
                             let last_i = visible.len().saturating_sub(1);
-                            let last_len = visible.last().map(|l| l.len()).unwrap_or(0);
+                            let last_len = visible.last().map(|l| l.chars().count()).unwrap_or(0);
                             let cx_cur = win.x + 28 + (last_len * GLYPH_WIDTH) as i32;
                             let cy_cur = area_y + 10 + (last_i as i32) * 22;
                             if cx_cur + 2 < win.x + 16 + area_w - 6 {
@@ -2122,11 +2132,17 @@ pub fn run(
                         comp.draw_text(bx, uy, &format!("OTA Update Server (current: {})", version::VERSION_TAG), TEXT_PRIMARY, max_x);
                         comp.draw_recessed_well(bx, uy + 24, card_w, 32, 10);
                         let max_url_chars = ((card_w - 28).max(10) as usize) / GLYPH_WIDTH;
-                        let url_start = utf8_ceil(&update_url, update_url.len().saturating_sub(max_url_chars));
+                        let url_chars = update_url.chars().count();
+                        let skip_chars = url_chars.saturating_sub(max_url_chars);
+                        let url_start = update_url
+                            .char_indices()
+                            .nth(skip_chars)
+                            .map(|(i, _)| i)
+                            .unwrap_or(update_url.len());
                         let visible_url = &update_url[url_start..];
                         comp.draw_text(bx + 12, uy + 30, visible_url, TEXT_MUTED, bx + card_w - 12);
                         if active && (now / (TIMER_HZ / 2)) % 2 == 0 {
-                            let cur_x = bx + 12 + (visible_url.len() * GLYPH_WIDTH) as i32;
+                            let cur_x = bx + 12 + (visible_url.chars().count() * GLYPH_WIDTH) as i32;
                             if cur_x + 2 < bx + card_w - 8 {
                                 comp.fill_rounded_rect(cur_x, uy + 32, 2, 16, 1, PEARL_TOP, 225);
                             }

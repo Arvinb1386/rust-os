@@ -2,15 +2,15 @@
 
 A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-> **Current Version:** `v0.11.0`  
-> **Setup ISO Output:** `build/rust-os-v0.11.0.iso`  
+> **Current Version:** `v0.12.0`  
+> **Setup ISO Output:** `build/rust-os-v0.12.0.iso`  
 > **Repository:** https://github.com/Arvinb1386/rust-os  
 > **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
 
 ---
 
 ## Table of Contents
-1. [Highlights (v0.11.0)](#highlights-v0110)
+1. [Highlights (v0.12.0)](#highlights-v0120)
 2. [Project Structure](#project-structure)
 3. [Prerequisites](#prerequisites)
 4. [Build & Run (QEMU)](#build--run-qemu)
@@ -23,13 +23,19 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 
 ---
 
-## Highlights (v0.11.0)
+## Highlights (v0.12.0)
 
+- **Stability, Network & OTA Fixes (v0.12.0):**
+  - **Desktop & UI:** centered labels, dock pills, file/editor wrapping and the URL well measure characters instead of bytes (no panics or overflow on non-ASCII text). Only one network job runs at a time (DHCP / Ping / Check / Download), and an explicit DHCP cancel is no longer undone by the boot-time auto-retry.
+  - **Memory & Interrupts:** heap blocks keep their real payload size in a 16-byte header, MMIO mapping splits 1 GiB / 2 MiB huge pages, every CPU exception vector is present, ISR calls are 16-byte aligned, and crash output uses a non-blocking emergency console path.
+  - **Networking:** IPv4 fragments and malformed lengths are rejected for ICMP/ping/DNS/TCP, DHCP keeps and falls back to the offered lease details, and TCP now uses MSS `1360` with a Go-Back-N retransmit window (up to 8 segments); HTTP accepts empty `204`/`304` bodies.
+  - **Drivers:** e1000 checks the MAC valid bit before reading it, PCI bus-master enable preserves the upper command bits, PCnet detects link state via BCR4 and frees low-memory allocations on error, RTL8139 drains TX, recovers from RX overflow and soft-resets on bad headers, VirtIO-Net waits for a free TX slot.
+  - **TLS & OTA:** TLS receive-buffer overflow is reported cleanly and long errors truncate on UTF-8 boundaries. The updater now parses `assets[]` (GitHub Releases API and the repo's `releases/latest.json`), prefers the kernel `.elf`, and reads its SHA-256 from `assets[].sha256`, `digest` or top-level `sha256`.
 - **Persistent FAT32 Storage in Files & Editor (`src/gui.rs`, `src/fat32.rs`):**
   - When booted from an installed hard disk, **Files** (`New`, `Del`) and **Editor** (`Save` / `Ctrl+S`) persist directly to the FAT32 disk and survive reboots.
   - Added a **`FAT32 Disk`** / **`RamFS (Live)`** indicator in **Files** and `(Disk)` / `(RAM)` save confirmation in **Editor**.
 - **Setup-Only ISO & Persistent Hard-Disk Installation (`src/disk.rs`, `src/fat32.rs`, `src/installer.rs`):**
-  - `build/rust-os-v0.11.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
+  - `build/rust-os-v0.12.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
   - Includes AHCI SATA + ATA/IDE PIO disk drivers and a pure-Rust MBR + FAT32 (with VFAT LFN) formatter & filesystem.
   - Installs **Limine UEFI + BIOS** bootloaders, `/boot/kernel`, and `/boot/limine/limine.conf` onto a virtual hard disk (`>= 64 MiB`).
   - Once installed, eject the ISO and boot directly from the hard disk; **Network & Update** flashes new ELF kernels directly to `/boot/kernel` on disk and provides a **`Reboot`** button to apply updates across restarts.
@@ -49,16 +55,16 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
     - **Realtek `RTL8139`** (`src/rtl8139.rs` — QEMU, Bochs, classic Realtek hardware)
     - **VirtIO-Net Legacy PCI** (`src/virtio_net.rs` — KVM, Proxmox, QEMU)
   - Non-blocking state machines (`DhcpJob`, `PingJob`, `HttpJob`, `UpdateJob`) so moving the mouse, dragging windows, switching apps, and clicking `Cancel` never freeze during network timeouts or downloads.
-  - TCP with MSS advertisement (`1400` B), segmented writes, out-of-order reassembly, SYN/DNS retransmissions, HTTP/1.1 `Content-Length` & `chunked` decoding, and automatic `301`/`302`/`303`/`307`/`308` redirects.
+  - TCP with MSS advertisement (`1360` B), segmented writes, out-of-order reassembly, Go-Back-N retransmission of unacknowledged segments, SYN/DNS retransmissions, HTTP/1.1 `Content-Length` & `chunked` decoding, and automatic `301`/`302`/`303`/`307`/`308` redirects.
   - Animated 8-dot rotating spinners, gliding indeterminate progress bar, pulsing top-bar `Net` indicator, and `20 FPS` animation cadence while busy.
 - **Core Kernel:**
-  - Higher-half `x86_64` kernel, custom zero-dependency Limine 11 protocol bindings (`src/limine.rs`), `GDT/TSS` (`IST0` double-fault stack), `IDT`, `8259 PIC`, `PIT` (`100 Hz`), bitmap `PMM`, `32 MiB` coalescing heap (`GlobalAlloc`), heap-backed `RamFS`, `PS/2` keyboard (`IRQ1`) & mouse (`IRQ12`).
+  - Higher-half `x86_64` kernel, custom zero-dependency Limine 11 protocol bindings (`src/limine.rs`), `GDT/TSS` (`IST0` double-fault stack), `IDT`, `8259 PIC`, `PIT` (`100 Hz`), bitmap `PMM`, dynamic coalescing heap (`16/32/64 MiB` depending on installed RAM, `GlobalAlloc`), heap-backed `RamFS`, `PS/2` keyboard (`IRQ1`) & mouse (`IRQ12`).
 - **Built-in Apps:**
   - **System** — firmware type, CPU vendor/brand, live physical memory & kernel heap meters, keyboard/mouse/allocation counters.
-  - **Files** — `RamFS` explorer with preview pane and `New`, `Edit`, `Del` actions.
-  - **Editor** — multiline text editor with cursor and `Ctrl+S` / Save button writing straight back to `RamFS`.
+  - **Files** — file explorer (installed FAT32 disk when booted from disk, `RamFS` live otherwise) with preview pane and `New`, `Edit`, `Del` actions.
+  - **Editor** — multiline text editor with cursor and `Ctrl+S` / Save button writing straight back to the active storage (FAT32 disk or `RamFS`).
   - **Calc** — claymorphic calculator with clickable keypad and keyboard input.
-  - **Network & Update** — NIC diagnostics (`MAC`, `IP`, `GW`, `DNS`, `TX`/`RX`), `DHCP` & `Ping GW` controls, direct GitHub Releases HTTPS checker, SHA-256 verification, and `RamFS` staging.
+  - **Network & Update** — NIC diagnostics (`MAC`, `IP`, `GW`, `DNS`, `TX`/`RX`), `DHCP` & `Ping GW` controls, direct GitHub HTTPS OTA checker (repo `latest.json` by default), SHA-256 verification, and flashing of the kernel ELF to `/boot/kernel` on installed disks.
 
 ---
 
@@ -75,9 +81,11 @@ rust-os/
 ├── limine/               # Limine v11.x-binary bootloader & host tool
 ├── scripts/
 │   └── update_server.py  # Optional local HTTP OTA test server
+├── releases/
+│   └── latest.json       # OTA manifest + versioned kernel ELFs used by the default updater URL
 ├── build/
-│   └── rust-os-v0.9.1.iso
-├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.9.1)
+│   └── rust-os-v0.12.0.iso
+├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.12.0)
 ├── README.md             # English documentation (this file)
 ├── README.fa.md          # Complete Persian guide
 └── src/
@@ -89,7 +97,7 @@ rust-os/
     ├── interrupts.rs     # IDT & stable global_asm! ISR trampolines
     ├── io.rs             # Port I/O helpers (inb/outb/inw/outw/inl/outl)
     ├── serial.rs         # COM1 serial logger (115200 8N1)
-    ├── memory.rs         # Bitmap PMM, 32 MiB coalescing heap, MMIO mapper
+    ├── memory.rs         # Bitmap PMM, dynamic 16/32/64 MiB coalescing heap, MMIO mapper
     ├── ramfs.rs          # Heap-backed in-memory filesystem
     ├── rtc.rs            # CMOS Real-Time Clock (UTC Unix timestamp)
     ├── rng.rs            # RDRAND/RDTSC/PIT/RTC entropy + getrandom backend
@@ -107,7 +115,7 @@ rust-os/
     ├── virtio_net.rs     # VirtIO-Net legacy PCI driver
     ├── net.rs            # Non-blocking ETH/ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP
     ├── tls.rs            # Non-blocking rustls TLS 1.3 / 1.2 sans-I/O client
-    ├── updater.rs        # GitHub Releases & custom JSON OTA updater + SHA-256
+    ├── updater.rs        # GitHub Releases / latest.json OTA updater + SHA-256
     └── gui.rs            # Dark Clay + Glassmorphism desktop & all 5 apps
 ```
 
@@ -167,7 +175,7 @@ To test a specific network card in QEMU, pass `-device`:
 3. Allocate at least **512 MiB RAM** (1024 MiB recommended).
 4. Set **Video Memory** to **32–64 MiB** (default works for `1024x768`).
 5. Under **Network → Adapter 1**, keep **NAT** enabled. All default VirtualBox adapters (**PCnet-FAST III**, **PCnet-PCI II**, and **Intel PRO/1000**) are auto-detected.
-6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.11.0.iso` to the Optical Drive, and start the VM.
+6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.12.0.iso` to the Optical Drive, and start the VM.
 7. In the **Rust OS Setup** window, select the hard disk and click **Install OS**. Once complete, eject the ISO from the Optical Drive and click **Reboot Now** to boot directly from the hard disk.
 8. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
 
@@ -175,37 +183,38 @@ To test a specific network card in QEMU, pass `-device`:
 
 ## Using the Desktop & Built-in Apps
 
-- **Top Status Bar:** Shows `Rust OS v0.11.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
+- **Top Status Bar:** Shows `Rust OS v0.12.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
 - **Centered Dock:** Quick toggles for `Apps`, `System`, `Files`, `Editor`, `Calc`, and `Update`.
 - **Window Controls:** Drag titlebar to move, click `●` (grey) to maximize/restore, click `●` (muted rose) to close.
 - **Keyboard Shortcuts:**
   - `Esc` closes the menu popup (or top window if menu is closed).
-  - `Ctrl+S` inside **Editor** saves immediately to `RamFS`.
+  - `Ctrl+S` inside **Editor** saves immediately to the active storage (FAT32 disk when installed, `RamFS` otherwise).
   - `Enter` inside the **Update** URL field triggers a non-blocking update check.
+  - Only one network job runs at a time: starting DHCP, Ping, Check or Download stops a conflicting job or is rejected while another transfer is running.
 - **Menu Actions:** Launch any app, **Reboot**, or **Shutdown** (QEMU/VirtualBox ACPI power-off).
 
 ---
 
 ## Direct GitHub HTTPS OTA Updates & Local Test Server
 
-### 1. Direct GitHub Releases (Default)
-Open **Update** from the dock. Once `Net` is online, the default URL is:
+### 1. Direct GitHub HTTPS OTA (Default)
+Open **Update** from the dock. Once `Net` is online, the default URL is the repository's OTA manifest on `main`:
 
 ```text
-https://api.github.com/repos/Arvinb1386/rust-os/releases/latest
+https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/latest.json
 ```
 
-Click **Check**. Rust OS performs a real **TLS 1.3 / 1.2** handshake verified against `webpki-roots` and the CMOS RTC clock, fetches the JSON release metadata, and compares the remote `tag_name` against the running version in `Cargo.toml`.
+Click **Check**. Rust OS performs a real **TLS 1.3 / 1.2** handshake verified against `webpki-roots` and the CMOS RTC clock, fetches the JSON manifest, and compares its `tag_name` against the running version in `Cargo.toml`.
 
 - Clicking **Check** while loading turns it into **Cancel**.
-- The **Download** button activates automatically when a newer release includes a downloadable binary asset (`browser_download_url` or custom `url`).
-- Downloaded files are checked with pure-Rust **SHA-256** (when provided by the manifest) and staged into `RamFS` (`update-vX.Y.Z.txt`), visible in the **Files** app.
+- The **Download** button activates automatically when a newer release includes a downloadable binary asset. The manifest may be the repo's `releases/latest.json` or the GitHub Releases API response: both `assets[]` entry formats are understood, the kernel `.elf` is preferred, and its checksum is read from `assets[].sha256`, `digest` (`sha256:...`), or a top-level `sha256`.
+- Downloaded files are checked with pure-Rust **SHA-256** when the manifest provides one; a mismatch aborts the update. Kernel ELF downloads are written to `/boot/kernel` on an installed FAT32 disk (with a **Reboot** button), and non-ELF files are staged into `RamFS` as `update-vX.Y.Z.txt`.
 
 ### 2. Testing with the Included Local HTTP Server
 If you want to test full manifest → download → SHA-256 verification locally (even offline):
 
 ```bash
-python3 scripts/update_server.py 8000 0.10.1 target/x86_64-unknown-none/release/kernel
+python3 scripts/update_server.py 8000 0.12.0 target/x86_64-unknown-none/release/kernel
 ```
 
 Then type `http://10.0.2.2:8000/latest.json` into the **Update** window URL well, click **Check**, and click **Download**. When booted from an installed hard disk, `/boot/kernel` is flashed on disk and a **Reboot** button appears.
@@ -228,7 +237,7 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 |---|---|---|
 | `PANIC: limine: This CPU does not support 64-bit mode` | VirtualBox VM configured as 32-bit | Switch VM **Version** to `Other/Unknown (64-bit)` and enable VT-x/AMD-V. |
 | `Error: TLS: invalid peer certificate: UnknownIssuer` | Corporate/VPN/sandbox MITM proxy CA is intercepting TLS | Disable TLS interception or test on a direct NAT connection; production builds trust standard `webpki-roots`. |
-| `Error: TCP connect timeout` on `10.0.2.2:8000` | No server is listening on host port `8000` | Run `python3 scripts/update_server.py 8000 0.10.1`, or click **Reset** to restore the GitHub raw manifest URL. |
+| `Error: TCP connect timeout` on `10.0.2.2:8000` | No server is listening on host port `8000` | Run `python3 scripts/update_server.py 8000 0.12.0`, or click **Reset** to restore the GitHub raw manifest URL. |
 | VirtualBox BIOS resolution looks smaller (`1024x768`) | Standard BIOS mode default | Enable **System → Enable EFI** in VirtualBox for `1280x800`. |
 | `rust-os` shows `Unsupported PCI NIC (xxxx:yyyy)` | Virtual adapter is not one of the 4 implemented drivers | Switch VirtualBox Network Adapter Type to `PCnet-FAST III` or `Intel PRO/1000 MT Desktop`. |
 
@@ -237,9 +246,10 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 ## Known Limitations & Roadmap
 
 - **ASCII-only font:** `src/font.rs` (`DejaVu Sans Mono 10x20`) currently renders ASCII `0x20..=0x7E`; non-ASCII release notes are filtered to ASCII cleanly.
-- **Persistent user files:** Installing to disk creates a writable MBR + FAT32 volume (`/readme.txt`, `/boot/kernel`), while **Files** / **Editor** currently sync `/` text files at boot and stage edits in `RamFS`.
+- **ISO is setup-only:** `build/rust-os-v0.12.0.iso` boots straight into the **Rust OS Setup** installer; to use the desktop you must install to a hard disk (or boot an already-installed disk). Without an installed disk, **Files** / **Editor** fall back to in-memory `RamFS`.
+- **No hardware-validated test suite:** behaviour is verified by building the release kernel; QEMU/VirtualBox runs are still needed to exercise networking, TLS and OTA end to end.
 - **Future ideas:**
-  - `AHCI/SATA` or `IDE` disk driver + `FAT32`/`ext2` filesystem for persistent files and real on-disk self-updates.
+  - `ext2`/exFAT or multi-volume support beyond the single FAT32 system volume.
   - Preemptive multitasking and user-space (Ring 3) processes.
   - Audio driver (`AC97` / `Intel HDA`).
   - Hardware-accelerated or partial-dirty-region GUI compositing.

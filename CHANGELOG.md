@@ -3,6 +3,30 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.12.0] - 2026-12-28
+### Fixed
+- **Desktop, Input & Crash Path (`src/gui.rs`, `src/keyboard.rs`, `src/interrupts.rs`, `src/pic.rs`, `src/console.rs`, `src/rng.rs`, `src/main.rs`):**
+  - Centered labels, dock pills, file/editor line wrapping, editor cursor and the Update URL well now measure characters instead of bytes, so non-ASCII text can no longer panic or overflow; dock buttons shrink on narrow screens.
+  - Only one network job runs at a time: starting DHCP, Ping, Check, or Download cancels a conflicting job or is rejected while another transfer is active, and an explicit DHCP cancel disables the boot-time auto-retry.
+  - Every CPU exception vector (15, 22–29, …) now has a stub, ISR trampolines call Rust with a 16-byte-aligned stack, and the panic/exception path prints through a non-blocking emergency console path instead of deadlocking on the console lock.
+  - Keyboard, PIC and RNG entropy code hardened (IRQ/key handling edge cases, PIC spurious IRQ handling, entropy mixing).
+- **Memory (`src/memory.rs`):**
+  - Heap blocks store their real payload size in a 16-byte header, fixing size drift between `alloc`/`dealloc`/`realloc` and making coalescing use the true block address.
+  - `map_mmio` splits 1 GiB / 2 MiB huge pages before mapping device registers.
+- **Networking (`src/net.rs`):**
+  - ICMP, ping replies, DNS replies, and TCP segments validate IPv4 `total_len` and reject fragments; DNS responses must match source IP, source port, and transaction ID, and ping replies must match the expected source/destination addresses.
+  - DHCP no longer defaults the subnet mask to `/24`; it keeps the offered subnet, gateway, DNS, and server and falls back to them if the ACK omits them.
+  - TCP uses MSS `1360` with `snd_una` tracking and a Go-Back-N retransmission window (up to 8 segments) driven by RTO ticks; HTTP accepts `204`/`304` responses with empty bodies.
+- **NIC & PCI Drivers (`src/pci.rs`, `src/e1000.rs`, `src/pcnet.rs`, `src/rtl8139.rs`, `src/virtio_net.rs`):**
+  - PCI bus-master enable preserves the upper 16 bits of the command register.
+  - e1000 reads the MAC only when the receive-address valid bit is set.
+  - PCnet frees low-memory allocations on every error path and detects link state through BCR4.
+  - RTL8139 waits for TX completion, drains RX descriptors, recovers from RX overflow, skips corrupt frames, and soft-resets on invalid headers.
+  - VirtIO-Net waits for a free TX slot before reusing a descriptor.
+- **TLS & OTA Updater (`src/tls.rs`, `src/updater.rs`):**
+  - TLS reports receive-buffer overflow explicitly and truncates long error messages on UTF-8 boundaries.
+  - The updater parses `assets[]` (GitHub Releases API and the repo's `releases/latest.json`), prefers the kernel `.elf` asset, and reads its SHA-256 from `assets[].sha256`, `digest` (`sha256:...`), or top-level `sha256`; a provided checksum is always verified before flashing `/boot/kernel`.
+
 ## [0.11.0] - 2026-12-26
 ### Added
 - **Persistent FAT32 Storage in Files & Editor (`src/gui.rs`, `src/ramfs.rs`, `src/installer.rs`):**

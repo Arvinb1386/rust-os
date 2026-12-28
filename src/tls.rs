@@ -100,6 +100,7 @@ pub struct TlsSession {
     peer_closed: bool,
     closed: bool,
     close_queued: bool,
+    overflowed: bool,
     stage: &'static str,
 }
 
@@ -120,14 +121,22 @@ impl TlsSession {
             peer_closed: false,
             closed: false,
             close_queued: false,
+            overflowed: false,
             stage: "TLS handshake...",
         })
     }
 
     pub fn feed_tcp(&mut self, data: &[u8]) {
-        if !data.is_empty() && self.incoming.len() + data.len() <= MAX_INCOMING_TLS {
-            self.incoming.extend_from_slice(data);
+        if data.is_empty() {
+            return;
         }
+        // Never silently drop TLS bytes: exceeding the buffer makes the session
+        // unrecoverable, so record an error that `step` reports to the caller.
+        if self.incoming.len() + data.len() > MAX_INCOMING_TLS {
+            self.overflowed = true;
+            return;
+        }
+        self.incoming.extend_from_slice(data);
     }
 
     pub fn take_outgoing(&mut self) -> Vec<u8> {
@@ -149,6 +158,9 @@ impl TlsSession {
     pub fn step(&mut self) -> Result<TlsStep, String> {
         if self.is_done() {
             return Ok(TlsStep::Done);
+        }
+        if self.overflowed {
+            return Err(String::from("TLS: receive buffer overflow (network data too fast)"));
         }
 
         // Bounded state advances per GUI frame so rendering stays silky smooth.
@@ -284,8 +296,10 @@ impl TlsSession {
 
 fn short_tls_error(err: &rustls::Error) -> String {
     let s = format!("{}", err);
-    if s.len() > 48 {
-        format!("TLS: {}", &s[..45])
+    // Truncate on a character boundary so multi-byte UTF-8 text can never panic.
+    if s.chars().count() > 48 {
+        let cut: String = s.chars().take(45).collect();
+        format!("TLS: {}...", cut)
     } else {
         format!("TLS: {}", s)
     }

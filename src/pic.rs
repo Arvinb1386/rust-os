@@ -61,6 +61,42 @@ pub fn init() {
     }
 }
 
+/// Reads the 8259 In-Service Register (master in the low byte, slave in the high byte).
+pub fn read_isr() -> u16 {
+    unsafe {
+        outb(PIC1_CMD, 0x0B); // OCW3: read ISR
+        let lo = inb(PIC1_CMD) as u16;
+        outb(PIC2_CMD, 0x0B);
+        let hi = inb(PIC2_CMD) as u16;
+        (hi << 8) | lo
+    }
+}
+
+/// Sends EOI to the master PIC only.
+fn send_eoi_master() {
+    unsafe {
+        outb(PIC1_CMD, PIC_EOI);
+    }
+}
+
+/// Detects the 8259 spurious IRQ7 / IRQ15. For a spurious IRQ15 the master PIC still
+/// receives an EOI here (for the cascade line). Returns true if `irq` was spurious, in
+/// which case the caller must not send any further EOI.
+pub fn handle_spurious_irq(irq: u8) -> bool {
+    if irq != 7 && irq != 15 {
+        return false;
+    }
+    let isr = read_isr();
+    if irq == 7 {
+        (isr & 0x0080) == 0
+    } else if (isr & 0x8000) == 0 {
+        send_eoi_master();
+        true
+    } else {
+        false
+    }
+}
+
 #[inline]
 pub fn send_eoi(vector: u8) {
     unsafe {

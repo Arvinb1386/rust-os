@@ -271,7 +271,25 @@ impl VirtioState {
         if !self.initialized || data.is_empty() || data.len() + VIRTIO_NET_HDR_LEN > BUF_SIZE {
             return false;
         }
-        let idx = self.tx_cur % USED_RING_SIZE.min(self.tx.qsize);
+        let count = USED_RING_SIZE.min(self.tx.qsize);
+        // Wait until a TX slot is free: fewer than `count` packets in flight.
+        let mut free_slot = false;
+        for _ in 0..200_000 {
+            let used = unsafe { ptr::read_volatile(self.tx.used_idx) };
+            if (used.wrapping_sub(self.tx.last_used_idx) as usize) < count {
+                free_slot = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        if !free_slot {
+            return false;
+        }
+        // Reclaim all completed TX entries.
+        let used = unsafe { ptr::read_volatile(self.tx.used_idx) };
+        self.tx.last_used_idx = used;
+
+        let idx = self.tx_cur % count;
         self.tx_cur = self.tx_cur.wrapping_add(1);
 
         let buf = self.tx.bufs_virt[idx];

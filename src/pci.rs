@@ -151,5 +151,6 @@ pub fn find_io_bar(dev: PciDevice) -> Option<u16> {
 /// Enables PCI I/O Space (bit 0), Memory Space (bit 1), and Bus Mastering / DMA (bit 2).
 pub fn enable_bus_master(dev: PciDevice) {
     let cmd = read_u32(dev.bus, dev.slot, dev.func, 0x04);
-    write_u32(dev.bus, dev.slot, dev.func, 0x04, cmd | 0x07);
+    // Keep only the command register (low 16 bits); the status half contains W1C bits.
+    write_u32(dev.bus, dev.slot, dev.func, 0x04, (cmd & 0xFFFF) | 0x07);
 }

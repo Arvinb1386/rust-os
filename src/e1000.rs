@@ -157,7 +157,8 @@ impl E1000State {
     fn read_mac(&mut self) {
         let ral = self.read_reg(REG_RAL0);
         let rah = self.read_reg(REG_RAH0);
-        if ral != 0 || (rah & 0xFFFF) != 0 {
+        // Address Valid (bit 31 of RAH0) must be set for RAL0/RAH0 to hold a valid MAC.
+        if (rah & (1 << 31)) != 0 {
             self.mac[0] = (ral & 0xFF) as u8;
             self.mac[1] = ((ral >> 8) & 0xFF) as u8;
             self.mac[2] = ((ral >> 16) & 0xFF) as u8;

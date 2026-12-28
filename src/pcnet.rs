@@ -205,19 +205,35 @@ impl PcnetState {
         let csr4 = self.read_csr(4);
         self.write_csr(4, csr4 | (1 << 11) | (1 << 14));
 
-        // Allocate descriptor rings and init block from low PMM frames (< 4 GiB)
-        let rx_ring_phys = match memory::alloc_frame() {
-            Some(p) if p < (1u64 << 32) => p,
-            _ => return false,
-        };
-        let tx_ring_phys = match memory::alloc_frame() {
-            Some(p) if p < (1u64 << 32) => p,
-            _ => return false,
-        };
-        let init_phys = match memory::alloc_frame() {
-            Some(p) if p < (1u64 << 32) => p,
-            _ => return false,
-        };
+        // Allocate descriptor rings and init block from low PMM frames (< 4 GiB).
+        // Track every frame so partial failures do not leak PMM frames.
+        let mut allocated: Vec<u64> = Vec::new();
+        macro_rules! alloc_low {
+            () => {
+                match memory::alloc_frame() {
+                    Some(p) if p < (1u64 << 32) => {
+                        allocated.push(p);
+                        p
+                    }
+                    Some(p) => {
+                        memory::free_frame(p);
+                        for f in allocated.iter() {
+                            memory::free_frame(*f);
+                        }
+                        return false;
+                    }
+                    None => {
+                        for f in allocated.iter() {
+                            memory::free_frame(*f);
+                        }
+                        return false;
+                    }
+                }
+            };
+        }
+        let rx_ring_phys = alloc_low!();
+        let tx_ring_phys = alloc_low!();
+        let init_phys = alloc_low!();
 
         let rx_ring_virt = (hhdm_offset + rx_ring_phys) as *mut RxDesc32;
         let tx_ring_virt = (hhdm_offset + tx_ring_phys) as *mut TxDesc32;
@@ -231,10 +247,7 @@ impl PcnetState {
 
         // Allocate 2048-byte RX buffers (2 per 4 KiB PMM frame)
         for i in 0..(DESC_COUNT / 2) {
-            let page_phys = match memory::alloc_frame() {
-                Some(p) if p < (1u64 << 32) => p,
-                _ => return false,
-            };
+            let page_phys = alloc_low!();
             let page_virt = (hhdm_offset + page_phys) as *mut u8;
             unsafe {
                 ptr::write_bytes(page_virt, 0, memory::PAGE_SIZE);
@@ -258,10 +271,7 @@ impl PcnetState {
 
         // Allocate 2048-byte TX buffers
         for i in 0..(DESC_COUNT / 2) {
-            let page_phys = match memory::alloc_frame() {
-                Some(p) if p < (1u64 << 32) => p,
-                _ => return false,
-            };
+            let page_phys = alloc_low!();
             let page_virt = (hhdm_offset + page_phys) as *mut u8;
             unsafe {
                 ptr::write_bytes(page_virt, 0, memory::PAGE_SIZE);
@@ -315,6 +325,9 @@ impl PcnetState {
             core::hint::spin_loop();
         }
         if !init_ok {
+            for f in allocated.iter() {
+                memory::free_frame(*f);
+            }
             return false;
         }
 
@@ -403,8 +416,14 @@ impl PcnetState {
         if !self.initialized {
             return false;
         }
-        // BCR4 bit 15/5 or default true in PCnet virtual adapters
-        true
+        // BCR4 (LNKST) bit 15 = LEDOUT: mirrors current link status when LNKSTE (bit 6)
+        // is enabled, which is the default (BCR4 = 0x00C0). QEMU/VirtualBox clear it on link down.
+        let bcr4 = self.read_bcr(4);
+        if (bcr4 & (1 << 6)) != 0 || (bcr4 & 0x8000) != 0 {
+            (bcr4 & 0x8000) != 0
+        } else {
+            true
+        }
     }
 }
 

@@ -208,6 +208,129 @@ fn json_asset_download_url(json: &str) -> Option<String> {
         .or_else(|| json_str_field_at_depth(json, "browser_download_url", 1))
 }
 
+#[derive(Default)]
+struct JsonAsset {
+    name: String,
+    url: String,
+    sha256: String,
+}
+
+/// Collects the objects of the top-level "assets": [ { ... }, ... ] array.
+/// Handles both GitHub Releases API assets (browser_download_url + digest
+/// "sha256:<hex>") and the repo's releases/latest.json (name, browser_download_url,
+/// sha256, size). Other keys/objects are skipped safely, including escaped strings.
+fn parse_json_assets(json: &str) -> alloc::vec::Vec<JsonAsset> {
+    let b = json.as_bytes();
+    let mut out: alloc::vec::Vec<JsonAsset> = alloc::vec::Vec::new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut cur: Option<JsonAsset> = None;
+    while i < b.len() {
+        match b[i] {
+            b'{' => {
+                depth += 1;
+                if depth == 3 {
+                    cur = Some(JsonAsset::default());
+                }
+                i += 1;
+            }
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                if depth == 3 {
+                    if let Some(a) = cur.take() {
+                        if !a.url.is_empty() {
+                            out.push(a);
+                        }
+                    }
+                }
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let Some((key, next_i)) = parse_json_string_at(b, i) else {
+                    break;
+                };
+                i = next_i;
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b':' {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if depth == 3 {
+                        if let Some(asset) = cur.as_mut() {
+                            if b.get(j) == Some(&b'"') {
+                                if let Some((v, nj)) = parse_json_string_at(b, j) {
+                                    match key.as_str() {
+                                        "name" => asset.name = v,
+                                        "browser_download_url" => asset.url = v,
+                                        "url" => {
+                                            if asset.url.is_empty() {
+                                                asset.url = v;
+                                            }
+                                        }
+                                        "sha256" => asset.sha256 = v,
+                                        "digest" => {
+                                            let v = v.trim();
+                                            if let Some(hex) = v.strip_prefix("sha256:") {
+                                                asset.sha256 = String::from(hex);
+                                            } else if v.len() == 64 {
+                                                asset.sha256 = String::from(v);
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    i = nj;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if b.get(j) == Some(&b'"') {
+                        if let Some((_, nj)) = parse_json_string_at(b, j) {
+                            i = nj;
+                            continue;
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Picks the best downloadable asset: a kernel ELF first (needed for on-disk OTA),
+/// then any other asset. Returns (url, sha256).
+fn select_release_asset(json: &str) -> (String, String) {
+    let assets = parse_json_assets(json);
+    let is_kernel = |a: &JsonAsset| {
+        let n = a.name.to_ascii_lowercase();
+        n.ends_with(".elf") || n.contains("kernel")
+    };
+    let chosen = assets
+        .iter()
+        .find(|a| is_kernel(a))
+        .or_else(|| assets.first());
+    match chosen {
+        Some(a) => (a.url.clone(), a.sha256.clone()),
+        None => (json_asset_download_url(json).unwrap_or_default(), String::new()),
+    }
+}
+
 fn sanitize_ascii_line(s: &str, max_len: usize) -> String {
     let mut out = String::new();
     for line in s.lines() {
@@ -245,7 +368,12 @@ fn finish_check(res: Result<HttpResponse, String>) -> UpdateState {
 
     // Support both GitHub Releases API JSON (`tag_name`) and custom `latest.json` (`version`).
     let (remote_ver, url, sha256, notes) = if let Some(tag) = json_str_field_at_depth(text, "tag_name", 1) {
-        let asset_url = json_asset_download_url(text).unwrap_or_default();
+        let (asset_url, asset_sha256) = select_release_asset(text);
+        let asset_sha256 = if asset_sha256.is_empty() {
+            json_str_field_at_depth(text, "sha256", 1).unwrap_or_default()
+        } else {
+            asset_sha256
+        };
         let name = json_str_field_at_depth(text, "name", 1).unwrap_or_default();
         let body = json_str_field_at_depth(text, "body", 1).unwrap_or_default();
         let note_src = if !name.is_empty() {
@@ -256,7 +384,7 @@ fn finish_check(res: Result<HttpResponse, String>) -> UpdateState {
             String::from("GitHub release available.")
         };
         let notes = sanitize_ascii_line(&note_src, 56);
-        (tag, asset_url, String::new(), notes)
+        (tag, asset_url, asset_sha256, notes)
     } else if let Some(ver) = json_str_field_at_depth(text, "version", 1) {
         let url = json_str_field_at_depth(text, "url", 1).unwrap_or_default();
         let sha256 = json_str_field_at_depth(text, "sha256", 1).unwrap_or_default();

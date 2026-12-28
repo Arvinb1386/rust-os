@@ -241,8 +241,10 @@ pub extern "C" fn _start() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    console::blank_line();
-    log_err!("KERNEL PANIC");
-    console::_print_colored(console::ROSE, format_args!("{}\n", info));
+    // Emergency (non-blocking) console path: a panic often happens while the normal
+    // console lock is already held, and blocking there would deadlock instead of reporting.
+    console::emergency_blank_line();
+    log_err_emergency!("KERNEL PANIC");
+    console::emergency_print_colored(console::ROSE, format_args!("{}\n", info));
     hlt_loop();
 }

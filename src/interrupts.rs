@@ -5,8 +5,8 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CODE_SELECTOR};
-use crate::pic::{IRQ_KEYBOARD, IRQ_MOUSE, IRQ_TIMER, send_eoi};
-use crate::{console, keyboard, log_err, mouse};
+use crate::pic::{self, IRQ_KEYBOARD, IRQ_MOUSE, IRQ_TIMER, send_eoi};
+use crate::{console, keyboard, log_err_emergency, mouse};
 
 pub const TIMER_HZ: u64 = 100;
 
@@ -130,7 +130,10 @@ global_asm!(
     "    push r14",
     "    push r15",
     "    mov rdi, rsp",
+    "    mov rbp, rsp",          // remember the frame pointer; rbp was saved above
+    "    and rsp, -16",           // SysV ABI: 16-byte alignment before calling Rust
     "    call interrupt_dispatch",
+    "    mov rsp, rbp",
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -148,7 +151,7 @@ global_asm!(
     "    pop rax",
     "    add rsp, 16",
     "    iretq",
-    isr_no_err!(isr_stub_0, 0),
+isr_no_err!(isr_stub_0, 0),
     isr_no_err!(isr_stub_1, 1),
     isr_no_err!(isr_stub_2, 2),
     isr_no_err!(isr_stub_3, 3),
@@ -163,15 +166,39 @@ global_asm!(
     isr_err!(isr_stub_12, 12),
     isr_err!(isr_stub_13, 13),
     isr_err!(isr_stub_14, 14),
+    isr_no_err!(isr_stub_15, 15),
     isr_no_err!(isr_stub_16, 16),
     isr_err!(isr_stub_17, 17),
     isr_no_err!(isr_stub_18, 18),
     isr_no_err!(isr_stub_19, 19),
     isr_no_err!(isr_stub_20, 20),
     isr_err!(isr_stub_21, 21),
+    isr_no_err!(isr_stub_22, 22),
+    isr_no_err!(isr_stub_23, 23),
+    isr_no_err!(isr_stub_24, 24),
+    isr_no_err!(isr_stub_25, 25),
+    isr_no_err!(isr_stub_26, 26),
+    isr_no_err!(isr_stub_27, 27),
+    isr_no_err!(isr_stub_28, 28),
+    isr_no_err!(isr_stub_29, 29),
+    isr_no_err!(isr_stub_30, 30),
+    isr_no_err!(isr_stub_31, 31),
     isr_no_err!(isr_stub_32, 32),
     isr_no_err!(isr_stub_33, 33),
+    isr_no_err!(isr_stub_34, 34),
+    isr_no_err!(isr_stub_35, 35),
+    isr_no_err!(isr_stub_36, 36),
+    isr_no_err!(isr_stub_37, 37),
+    isr_no_err!(isr_stub_38, 38),
+    isr_no_err!(isr_stub_39, 39),
+    isr_no_err!(isr_stub_40, 40),
+    isr_no_err!(isr_stub_41, 41),
+    isr_no_err!(isr_stub_42, 42),
+    isr_no_err!(isr_stub_43, 43),
     isr_no_err!(isr_stub_44, 44),
+    isr_no_err!(isr_stub_45, 45),
+    isr_no_err!(isr_stub_46, 46),
+    isr_no_err!(isr_stub_47, 47),
 );
 
 unsafe extern "C" {
@@ -190,15 +217,39 @@ unsafe extern "C" {
     fn isr_stub_12();
     fn isr_stub_13();
     fn isr_stub_14();
+    fn isr_stub_15();
     fn isr_stub_16();
     fn isr_stub_17();
     fn isr_stub_18();
     fn isr_stub_19();
     fn isr_stub_20();
     fn isr_stub_21();
+    fn isr_stub_22();
+    fn isr_stub_23();
+    fn isr_stub_24();
+    fn isr_stub_25();
+    fn isr_stub_26();
+    fn isr_stub_27();
+    fn isr_stub_28();
+    fn isr_stub_29();
+    fn isr_stub_30();
+    fn isr_stub_31();
     fn isr_stub_32();
     fn isr_stub_33();
+    fn isr_stub_34();
+    fn isr_stub_35();
+    fn isr_stub_36();
+    fn isr_stub_37();
+    fn isr_stub_38();
+    fn isr_stub_39();
+    fn isr_stub_40();
+    fn isr_stub_41();
+    fn isr_stub_42();
+    fn isr_stub_43();
     fn isr_stub_44();
+    fn isr_stub_45();
+    fn isr_stub_46();
+    fn isr_stub_47();
 }
 
 fn exception_name(vector: u64) -> &'static str {
@@ -246,17 +297,18 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
             send_eoi(IRQ_MOUSE);
         }
         3 => {
-            // Breakpoint is non-fatal
-            console::blank_line();
-            console::_print_colored(
+            // Breakpoint is non-fatal. Use the emergency console path: a breakpoint can
+            // fire while the normal console lock is held, and that must not deadlock.
+            console::emergency_blank_line();
+            console::emergency_print_colored(
                 console::AMBER,
                 format_args!("[TRAP] Breakpoint (#BP) at RIP={:#018x}\n", frame.rip),
             );
         }
         0..=31 => {
-            console::blank_line();
-            log_err!("CPU EXCEPTION: {}", exception_name(frame.vector));
-            console::_print_colored(
+            console::emergency_blank_line();
+            log_err_emergency!("CPU EXCEPTION: {}", exception_name(frame.vector));
+            console::emergency_print_colored(
                 console::ROSE,
                 format_args!(
                     "  vector={}  error_code={:#x}\n  RIP={:#018x}  CS={:#x}  RFLAGS={:#018x}\n  RSP={:#018x}  SS={:#x}\n",
@@ -268,12 +320,12 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
                 unsafe {
                     asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
                 }
-                console::_print_colored(
+                console::emergency_print_colored(
                     console::ROSE,
                     format_args!("  CR2 (fault address)={:#018x}\n", cr2),
                 );
             }
-            console::_print_colored(
+            console::emergency_print_colored(
                 console::MUTED,
                 format_args!("System halted. Reboot VM to continue.\n"),
             );
@@ -285,7 +337,11 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
         }
         _ => {
             if vector >= 32 && vector < 48 {
-                send_eoi(vector);
+                // IRQ7/IRQ15 may be spurious 8259 interrupts: they must not get a
+                // normal EOI and are silently ignored.
+                if !pic::handle_spurious_irq(vector - 32) {
+                    send_eoi(vector);
+                }
             }
         }
     }
@@ -312,15 +368,39 @@ pub fn init() {
         IDT[12].set_handler(isr_stub_12 as *const () as usize as u64, 0);
         IDT[13].set_handler(isr_stub_13 as *const () as usize as u64, 0);
         IDT[14].set_handler(isr_stub_14 as *const () as usize as u64, 0);
+        IDT[15].set_handler(isr_stub_15 as *const () as usize as u64, 0);
         IDT[16].set_handler(isr_stub_16 as *const () as usize as u64, 0);
         IDT[17].set_handler(isr_stub_17 as *const () as usize as u64, 0);
         IDT[18].set_handler(isr_stub_18 as *const () as usize as u64, 0);
         IDT[19].set_handler(isr_stub_19 as *const () as usize as u64, 0);
         IDT[20].set_handler(isr_stub_20 as *const () as usize as u64, 0);
         IDT[21].set_handler(isr_stub_21 as *const () as usize as u64, 0);
-        IDT[IRQ_TIMER as usize].set_handler(isr_stub_32 as *const () as usize as u64, 0);
-        IDT[IRQ_KEYBOARD as usize].set_handler(isr_stub_33 as *const () as usize as u64, 0);
-        IDT[IRQ_MOUSE as usize].set_handler(isr_stub_44 as *const () as usize as u64, 0);
+        IDT[22].set_handler(isr_stub_22 as *const () as usize as u64, 0);
+        IDT[23].set_handler(isr_stub_23 as *const () as usize as u64, 0);
+        IDT[24].set_handler(isr_stub_24 as *const () as usize as u64, 0);
+        IDT[25].set_handler(isr_stub_25 as *const () as usize as u64, 0);
+        IDT[26].set_handler(isr_stub_26 as *const () as usize as u64, 0);
+        IDT[27].set_handler(isr_stub_27 as *const () as usize as u64, 0);
+        IDT[28].set_handler(isr_stub_28 as *const () as usize as u64, 0);
+        IDT[29].set_handler(isr_stub_29 as *const () as usize as u64, 0);
+        IDT[30].set_handler(isr_stub_30 as *const () as usize as u64, 0);
+        IDT[31].set_handler(isr_stub_31 as *const () as usize as u64, 0);
+        IDT[32].set_handler(isr_stub_32 as *const () as usize as u64, 0);
+        IDT[33].set_handler(isr_stub_33 as *const () as usize as u64, 0);
+        IDT[34].set_handler(isr_stub_34 as *const () as usize as u64, 0);
+        IDT[35].set_handler(isr_stub_35 as *const () as usize as u64, 0);
+        IDT[36].set_handler(isr_stub_36 as *const () as usize as u64, 0);
+        IDT[37].set_handler(isr_stub_37 as *const () as usize as u64, 0);
+        IDT[38].set_handler(isr_stub_38 as *const () as usize as u64, 0);
+        IDT[39].set_handler(isr_stub_39 as *const () as usize as u64, 0);
+        IDT[40].set_handler(isr_stub_40 as *const () as usize as u64, 0);
+        IDT[41].set_handler(isr_stub_41 as *const () as usize as u64, 0);
+        IDT[42].set_handler(isr_stub_42 as *const () as usize as u64, 0);
+        IDT[43].set_handler(isr_stub_43 as *const () as usize as u64, 0);
+        IDT[44].set_handler(isr_stub_44 as *const () as usize as u64, 0);
+        IDT[45].set_handler(isr_stub_45 as *const () as usize as u64, 0);
+        IDT[46].set_handler(isr_stub_46 as *const () as usize as u64, 0);
+        IDT[47].set_handler(isr_stub_47 as *const () as usize as u64, 0);
 
         let idtr = IdtPointer {
             limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,

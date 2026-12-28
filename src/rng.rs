@@ -1,12 +1,14 @@
 //! Entropy source and custom `getrandom` backend for bare-metal TLS cryptography.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use crate::interrupts::ticks;
 use crate::rtc;
 
 static RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+/// Cached result of the CPUID check for RDRAND: 0 = unknown, 1 = unsupported, 2 = supported.
+static HAS_RDRAND: AtomicU8 = AtomicU8::new(0);
 
 #[inline]
 fn rdtsc() -> u64 {
@@ -19,6 +21,11 @@ fn rdtsc() -> u64 {
 }
 
 fn has_rdrand() -> bool {
+    match HAS_RDRAND.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     let ecx: u32;
     unsafe {
         asm!(
@@ -32,7 +39,9 @@ fn has_rdrand() -> bool {
             options(nomem, preserves_flags)
         );
     }
-    (ecx & (1 << 30)) != 0
+    let supported = (ecx & (1 << 30)) != 0;
+    HAS_RDRAND.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+    supported
 }
 
 fn try_rdrand() -> Option<u64> {
@@ -71,9 +80,17 @@ pub fn next_u64() -> u64 {
     let hw = try_rdrand().unwrap_or(0);
     let tsc = rdtsc();
     let t = ticks();
-    let prev = RNG_STATE.load(Ordering::Relaxed);
-    let mixed = splitmix64(prev ^ tsc ^ t.rotate_left(17) ^ hw);
-    RNG_STATE.store(mixed, Ordering::Relaxed);
+    // Advance the shared state atomically so concurrent callers never lose an update
+    // (e.g. a timer IRQ and a syscall/thread drawing entropy at the same time).
+    let mut prev = RNG_STATE.load(Ordering::Relaxed);
+    let mut mixed;
+    loop {
+        mixed = splitmix64(prev ^ tsc ^ t.rotate_left(17) ^ hw);
+        match RNG_STATE.compare_exchange_weak(prev, mixed, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(current) => prev = current,
+        }
+    }
     splitmix64(mixed ^ rdtsc().rotate_right(13) ^ hw.rotate_left(29))
 }
 

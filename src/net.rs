@@ -329,8 +329,14 @@ fn dispatch_frame(frame: Vec<u8>) {
 
         match proto {
             IP_PROTO_ICMP => {
-                let icmp = &payload[ihl..];
-                if icmp.len() >= 8 && icmp[0] == 8 && dst_ip == my_ip && my_ip != [0; 4] {
+                // Respect the IPv4 total length (strips Ethernet padding) and ignore fragments.
+                let total_len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
+                let frag = u16::from_be_bytes([payload[6], payload[7]]);
+                if (frag & 0x3FFF) != 0 || total_len < ihl + 8 || total_len > payload.len() {
+                    return;
+                }
+                let icmp = &payload[ihl..total_len];
+                if icmp[0] == 8 && dst_ip == my_ip && my_ip != [0; 4] {
                     let mut reply = Vec::from(icmp);
                     reply[0] = 0;
                     reply[2] = 0;
@@ -339,7 +345,7 @@ fn dispatch_frame(frame: Vec<u8>) {
                     reply[2..4].copy_from_slice(&csum.to_be_bytes());
                     let ip_pkt = build_ipv4_packet(my_ip, src_ip, IP_PROTO_ICMP, &reply);
                     send_eth(src_mac, ETHERTYPE_IPV4, &ip_pkt);
-                } else if icmp.len() >= 8 && icmp[0] == 0 {
+                } else if icmp[0] == 0 {
                     NET.with(|s| push_bounded(&mut s.icmp_rx, frame));
                 }
             }
@@ -479,7 +485,8 @@ fn parse_dhcp_reply(frame: &[u8], expected_xid: u32) -> Option<DhcpReply> {
     let mut reply = DhcpReply {
         msg_type: 0,
         yiaddr,
-        subnet: [255, 255, 255, 0],
+        // Zero means "option absent"; the caller falls back to OFFER values / classful default.
+        subnet: [0; 4],
         gateway: [0; 4],
         dns: [0; 4],
         server_id: [0; 4],
@@ -524,7 +531,12 @@ pub enum JobPoll<T> {
 
 enum DhcpPhase {
     WaitOffer,
-    WaitAck { offer_gw: [u8; 4], offer_srv: [u8; 4] },
+    WaitAck {
+        offer_net: [u8; 4],
+        offer_gw: [u8; 4],
+        offer_dns: [u8; 4],
+        offer_srv: [u8; 4],
+    },
 }
 
 pub struct DhcpJob {
@@ -578,19 +590,30 @@ impl DhcpJob {
                             &req,
                         );
                         self.phase = DhcpPhase::WaitAck {
+                            offer_net: rep.subnet,
                             offer_gw: rep.gateway,
+                            offer_dns: rep.dns,
                             offer_srv: rep.server_id,
                         };
                         self.started_at = now;
                         return JobPoll::Pending(String::from("DHCP: requesting lease..."));
                     }
-                    DhcpPhase::WaitAck { offer_gw, offer_srv } if rep.msg_type == 5 => {
+                    DhcpPhase::WaitAck { offer_net, offer_gw, offer_dns, offer_srv }
+                        if rep.msg_type == 5 =>
+                    {
+                        let netmask = if rep.subnet != [0; 4] {
+                            rep.subnet
+                        } else if offer_net != [0; 4] {
+                            offer_net
+                        } else {
+                            [255, 255, 255, 0]
+                        };
                         let cfg = NetConfig {
                             dhcp_ok: true,
                             ip: rep.yiaddr,
-                            netmask: rep.subnet,
+                            netmask,
                             gateway: if rep.gateway != [0; 4] { rep.gateway } else { offer_gw },
-                            dns: rep.dns,
+                            dns: if rep.dns != [0; 4] { rep.dns } else { offer_dns },
                             server_ip: if rep.server_id != [0; 4] {
                                 rep.server_id
                             } else {
@@ -700,9 +723,19 @@ impl PingJob {
                         && u16::from_be_bytes([frame[12], frame[13]]) == ETHERTYPE_IPV4
                     {
                         let ip = &frame[14..];
+                        let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
                         let ihl = ((ip[0] & 0x0F) as usize) * 4;
-                        if ihl >= 20 && ip[9] == IP_PROTO_ICMP && ip.len() >= ihl + 8 {
-                            let rep = &ip[ihl..];
+                        let frag = u16::from_be_bytes([ip[6], ip[7]]);
+                        // Only accept an unfragmented ICMP echo reply from the exact host we pinged.
+                        if ihl >= 20
+                            && ip[9] == IP_PROTO_ICMP
+                            && (frag & 0x3FFF) == 0
+                            && total_len >= ihl + 8
+                            && total_len <= ip.len()
+                            && ip[12..16] == self.target_ip
+                            && ip[16..20] == self.my_ip
+                        {
+                            let rep = &ip[ihl..total_len];
                             let rep_id = u16::from_be_bytes([rep[4], rep[5]]);
                             let rep_seq = u16::from_be_bytes([rep[6], rep[7]]);
                             if rep[0] == 0 && rep_id == 0x1337 && rep_seq == seq {
@@ -727,6 +760,11 @@ const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
+
+/// Maximum TCP segment payload we send (safely below the MSS advertised in SYN).
+const TCP_MSS: usize = 1360;
+/// Retransmission timeout for unacknowledged data, in timer ticks (35 ticks = 350 ms @ 100 Hz).
+const TCP_RTO_TICKS: u64 = 35;
 
 fn send_tcp_with_opts(
     src_ip: [u8; 4],
@@ -900,6 +938,17 @@ fn http_response_complete(raw: &[u8]) -> bool {
         return false;
     };
     let header_str = core::str::from_utf8(&raw[..sep]).unwrap_or("");
+    // Status line e.g. "HTTP/1.1 204 No Content": statuses without a body are complete
+    // as soon as the header block has arrived.
+    let status_code = header_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code == 204 || status_code == 304 {
+        return true;
+    }
     let body = &raw[sep + 4..];
     if let Some(te) = find_header_value(header_str, "transfer-encoding")
         && te.to_ascii_lowercase().contains("chunked")
@@ -1024,6 +1073,12 @@ pub struct HttpJob {
     peer_fin_seq: Option<u32>,
     peer_rst: bool,
     fin_acked: bool,
+    /// Sequence number of the oldest unacknowledged byte we sent.
+    snd_una: u32,
+    /// Bytes sent but not yet acknowledged by the peer (starts at snd_una).
+    unacked: Vec<u8>,
+    /// Last time data was (re)transmitted, for the retransmission timer.
+    last_tx: u64,
     phase: HttpPhase,
     started_at: u64,
     last_activity: u64,
@@ -1080,6 +1135,9 @@ impl HttpJob {
             peer_fin_seq: None,
             peer_rst: false,
             fin_acked: false,
+            snd_una: seq,
+            unacked: Vec::new(),
+            last_tx: now,
             phase,
             started_at: now,
             last_activity: now,
@@ -1089,10 +1147,16 @@ impl HttpJob {
     }
 
     fn send_segmented(&mut self, data: &[u8]) {
-        const MSS: usize = 1360;
+        if data.is_empty() {
+            return;
+        }
+        let now = ticks();
+        if self.unacked.is_empty() {
+            self.snd_una = self.seq;
+        }
         let mut offset = 0;
         while offset < data.len() {
-            let end = (offset + MSS).min(data.len());
+            let end = (offset + TCP_MSS).min(data.len());
             let chunk = &data[offset..end];
             let flags = if end == data.len() { TCP_PSH | TCP_ACK } else { TCP_ACK };
             send_tcp(
@@ -1109,6 +1173,52 @@ impl HttpJob {
             self.seq = self.seq.wrapping_add(chunk.len() as u32);
             offset = end;
         }
+        // Remember the data until the peer acknowledges it so it can be retransmitted.
+        self.unacked.extend_from_slice(data);
+        self.last_tx = now;
+    }
+
+    /// Advances the send window based on the peer's ACK number.
+    fn handle_ack(&mut self, rack: u32) {
+        if self.unacked.is_empty() {
+            return;
+        }
+        // Only accept an ACK that acknowledges data we actually sent (snd_una < rack <= seq).
+        if seq_after(rack, self.snd_una) && seq_before(rack, self.seq.wrapping_add(1)) {
+            let acked = (rack.wrapping_sub(self.snd_una) as usize).min(self.unacked.len());
+            self.unacked.drain(..acked);
+            self.snd_una = self.snd_una.wrapping_add(acked as u32);
+        }
+    }
+
+    /// Go-Back-N retransmission of unacknowledged data when the RTO expires.
+    fn maybe_retransmit(&mut self, now: u64) {
+        if self.unacked.is_empty() || self.peer_rst {
+            return;
+        }
+        if now.saturating_sub(self.last_tx) < TCP_RTO_TICKS {
+            return;
+        }
+        // Bound the work per call: at most 8 segments in one round.
+        let limit = (TCP_MSS * 8).min(self.unacked.len());
+        let mut offset = 0;
+        while offset < limit {
+            let end = (offset + TCP_MSS).min(limit);
+            let flags = if end == self.unacked.len() { TCP_PSH | TCP_ACK } else { TCP_ACK };
+            send_tcp(
+                self.cfg.ip,
+                self.dst_ip,
+                self.dst_mac,
+                self.src_port,
+                self.port,
+                self.snd_una.wrapping_add(offset as u32),
+                self.ack,
+                flags,
+                &self.unacked[offset..end],
+            );
+            offset = end;
+        }
+        self.last_tx = now;
     }
 
     fn ingest_tcp_stream(&mut self, rseq: u32, flags: u8, data: Vec<u8>) -> Vec<u8> {
@@ -1181,8 +1291,11 @@ impl HttpJob {
     }
 
     fn process_tcp_frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
-        let (rseq, _rack, flags, data) =
+        let (rseq, rack, flags, data) =
             parse_tcp_frame(frame, self.dst_ip, self.port, self.src_port)?;
+        if (flags & TCP_ACK) != 0 {
+            self.handle_ack(rack);
+        }
         let seg_len = data.len() as u32;
         let has_fin = (flags & TCP_FIN) != 0;
         let out = self.ingest_tcp_stream(rseq, flags & !TCP_FIN, data);
@@ -1272,7 +1385,7 @@ impl HttpJob {
                     let Some(frame) = pop_dns_frame() else {
                         break;
                     };
-                    if let Some(ip) = parse_dns_a_reply(&frame, *src_port, *txid) {
+                    if let Some(ip) = parse_dns_a_reply(&frame, *dns_ip, *src_port, *txid) {
                         resolved = Some(ip);
                         break;
                     }
@@ -1438,6 +1551,7 @@ impl HttpJob {
                         }
                     });
                 }
+                self.maybe_retransmit(now);
                 let complete = http_response_complete(&self.raw);
                 if complete || self.fin_acked || self.peer_rst || now.saturating_sub(self.last_activity) >= self.timeout {
                     let buf = core::mem::take(&mut self.raw);
@@ -1476,6 +1590,7 @@ impl HttpJob {
                         if !out.is_empty() {
                             self.send_segmented(&out);
                         }
+                        self.maybe_retransmit(now);
                         let pt_len = session.plaintext().len();
                         let complete = http_response_complete(session.plaintext());
                         if complete || self.fin_acked || self.peer_rst || now.saturating_sub(self.last_activity) >= self.timeout {
@@ -1510,7 +1625,12 @@ impl HttpJob {
     }
 }
 
-fn parse_dns_a_reply(frame: &[u8], expected_port: u16, expected_txid: u16) -> Option<[u8; 4]> {
+fn parse_dns_a_reply(
+    frame: &[u8],
+    expected_src_ip: [u8; 4],
+    expected_port: u16,
+    expected_txid: u16,
+) -> Option<[u8; 4]> {
     if frame.len() < 14 + 20 + 8 + 12 {
         return None;
     }
@@ -1518,25 +1638,42 @@ fn parse_dns_a_reply(frame: &[u8], expected_port: u16, expected_txid: u16) -> Op
         return None;
     }
     let ip = &frame[14..];
+    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
     let ihl = ((ip[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || ip[9] != IP_PROTO_UDP || ip.len() < ihl + 8 + 12 {
+    let frag = u16::from_be_bytes([ip[6], ip[7]]);
+    if ihl < 20
+        || ip[9] != IP_PROTO_UDP
+        || (frag & 0x3FFF) != 0
+        || total_len < ihl + 8 + 12
+        || total_len > ip.len()
+    {
         return None;
     }
-    let udp = &ip[ihl..];
+    // Only accept a reply from the DNS server we actually queried.
+    if ip[12..16] != expected_src_ip {
+        return None;
+    }
+    let udp = &ip[ihl..total_len];
     if u16::from_be_bytes([udp[2], udp[3]]) != expected_port {
         return None;
     }
-    let dns = &udp[8..];
-    let rid = u16::from_be_bytes([dns[0], dns[1]]);
-    let ancount = u16::from_be_bytes([dns[6], dns[7]]);
-    if rid != expected_txid || ancount == 0 {
+    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    if udp_len < 8 + 12 || udp_len > udp.len() {
         return None;
     }
-    let mut p = 12;
-    while p < dns.len() && dns[p] != 0 {
-        p += 1 + dns[p] as usize;
+    let dns = &udp[8..udp_len];
+    let rid = u16::from_be_bytes([dns[0], dns[1]]);
+    let flags = u16::from_be_bytes([dns[2], dns[3]]);
+    let ancount = u16::from_be_bytes([dns[6], dns[7]]);
+    // QR must be set (response) with RCODE 0 (no error), matching our transaction ID.
+    if rid != expected_txid || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 || ancount == 0 {
+        return None;
     }
-    p += 5;
+    let mut p = 12usize;
+    while p < dns.len() && dns[p] != 0 {
+        p = p.saturating_add(1 + dns[p] as usize);
+    }
+    p = p.saturating_add(5);
     for _ in 0..ancount {
         if p + 12 > dns.len() {
             break;

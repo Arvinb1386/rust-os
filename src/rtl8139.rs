@@ -29,6 +29,11 @@ const RX_RING_SIZE: usize = 8192;
 const RX_BUF_ALLOC: usize = RX_RING_SIZE + 16 + 1500;
 const TX_BUF_SIZE: usize = 2048;
 
+const ISR_ROK: u16 = 1 << 0;
+const ISR_RXOVW: u16 = 1 << 4;
+const TSD_OWN: u32 = 1 << 13;
+const TSD_TOK: u32 = 1 << 15;
+
 #[inline]
 unsafe fn outw(port: u16, val: u16) {
     unsafe {
@@ -70,6 +75,7 @@ struct RtlState {
     device_id: u16,
     mac: [u8; 6],
     rx_buf_virt: *mut u8,
+    rx_buf_phys: u32,
     rx_offset: usize,
     tx_bufs_virt: [*mut u8; 4],
     tx_bufs_phys: [u32; 4],
@@ -93,6 +99,7 @@ impl RtlState {
             device_id: 0,
             mac: [0; 6],
             rx_buf_virt: ptr::null_mut(),
+            rx_buf_phys: 0,
             rx_offset: 0,
             tx_bufs_virt: [ptr::null_mut(); 4],
             tx_bufs_phys: [0; 4],
@@ -140,6 +147,7 @@ impl RtlState {
             return false;
         }
         self.rx_buf_virt = rx_virt;
+        self.rx_buf_phys = rx_phys as u32;
         self._rx_keepalive = Some(rx_vec);
 
         // Allocate 4 TX buffers from two 4 KiB PMM frames
@@ -183,10 +191,10 @@ impl RtlState {
         let idx = self.tx_cur;
         let tsd_port = self.io_base + REG_TSD0 + (idx as u16) * 4;
         if self.tx_used[idx] {
-            // Wait for RTL8139 OWN bit (bit 13) indicating DMA completion.
+            // Wait for RTL8139 OWN/TOK bits indicating DMA completion before reusing the buffer.
             let mut ready = false;
             for _ in 0..100_000 {
-                if (unsafe { inl(tsd_port) } & (1 << 13)) != 0 {
+                if (unsafe { inl(tsd_port) } & (TSD_OWN | TSD_TOK)) != 0 {
                     ready = true;
                     break;
                 }
@@ -212,9 +220,49 @@ impl RtlState {
         true
     }
 
+    /// Advances the RX read pointer past one packet and updates CAPR.
+    fn advance_rx(&mut self, total_len: usize) {
+        let off = self.rx_offset;
+        self.rx_offset = (off + total_len + 4 + 3) & !3;
+        if self.rx_offset >= RX_RING_SIZE {
+            self.rx_offset %= RX_RING_SIZE;
+        }
+        unsafe {
+            outw(self.io_base + REG_CAPR, self.rx_offset.wrapping_sub(16) as u16);
+        }
+    }
+
+    /// Software-resets the controller and re-enables RX/TX when the RX stream is corrupt.
+    fn soft_reset(&mut self) {
+        unsafe {
+            outb(self.io_base + REG_CMD, 0x10);
+        }
+        for _ in 0..100_000 {
+            if (unsafe { inb(self.io_base + REG_CMD) } & 0x10) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        unsafe {
+            outw(self.io_base + REG_IMR, 0x0000);
+            outw(self.io_base + REG_ISR, 0xFFFF);
+            outl(self.io_base + REG_RBSTART, self.rx_buf_phys);
+            outl(self.io_base + REG_RCR, 0x0F | (1 << 7));
+            outb(self.io_base + REG_CMD, 0x0C);
+        }
+        self.rx_offset = 0;
+        self.tx_cur = 0;
+        self.tx_used = [false; 4];
+    }
+
     fn recv(&mut self) -> Option<Vec<u8>> {
         if !self.initialized {
             return None;
+        }
+        // Acknowledge RX overflow so the receiver keeps running; queued packets stay valid.
+        let isr = unsafe { inw(self.io_base + REG_ISR) };
+        if (isr & ISR_RXOVW) != 0 {
+            unsafe { outw(self.io_base + REG_ISR, ISR_RXOVW) };
         }
         // Check RX Buffer Empty (BUFE = bit 0 in CMD)
         if (unsafe { inb(self.io_base + REG_CMD) } & 0x01) != 0 {
@@ -226,27 +274,28 @@ impl RtlState {
         let status = unsafe { ptr::read_volatile(hdr_ptr as *const u16) };
         let total_len = unsafe { ptr::read_volatile(hdr_ptr.add(2) as *const u16) } as usize;
 
-        if (status & 0x01) == 0 || total_len < 18 || total_len > 1522 {
-            // Clear ROK and reset offset gently if stream desyncs
-            unsafe { outw(self.io_base + REG_ISR, 0x0001) };
+        // Header is implausible (corruption / desync): reset the receiver and resync.
+        if total_len < 18 || total_len > 1522 {
+            self.soft_reset();
             return None;
         }
 
-        let frame_len = total_len - 4; // strip 4-byte CRC
-        let data_ptr = unsafe { hdr_ptr.add(4) };
-        let pkt = unsafe { Vec::from(core::slice::from_raw_parts(data_ptr, frame_len)) };
+        let ok = (status & 0x01) != 0;
+        let pkt = if ok {
+            let frame_len = total_len - 4; // strip 4-byte CRC
+            let data_ptr = unsafe { hdr_ptr.add(4) };
+            Some(unsafe { Vec::from(core::slice::from_raw_parts(data_ptr, frame_len)) })
+        } else {
+            // Corrupt frame: drop it, but still advance past it so RX cannot stall.
+            None
+        };
 
-        // Advance offset (4-byte aligned, wrap within RX_RING_SIZE)
-        self.rx_offset = (off + total_len + 4 + 3) & !3;
-        if self.rx_offset >= RX_RING_SIZE {
-            self.rx_offset %= RX_RING_SIZE;
+        self.advance_rx(total_len);
+        unsafe { outw(self.io_base + REG_ISR, ISR_ROK) };
+        if pkt.is_some() {
+            self.rx_packets += 1;
         }
-        unsafe {
-            outw(self.io_base + REG_CAPR, self.rx_offset.wrapping_sub(16) as u16);
-            outw(self.io_base + REG_ISR, 0x0001);
-        }
-        self.rx_packets += 1;
-        Some(pkt)
+        pkt
     }
 }
 
