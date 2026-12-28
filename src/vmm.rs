@@ -233,9 +233,10 @@ impl Mapper {
 
     /// Maps one 4 KiB page `virt -> phys` with `flags` (PRESENT is added).
     ///
-    /// Missing intermediate tables are allocated; 1 GiB / 2 MiB huge pages covering
-    /// `virt` are split automatically so the new 4 KiB mapping lands in a page table.
-    /// Fails with `AlreadyMapped` if a 4 KiB leaf already exists at `virt`.
+    /// Missing intermediate tables are allocated. If a 1 GiB / 2 MiB huge page covers
+    /// `virt`, it is split automatically and the new 4 KiB mapping replaces the mapping
+    /// inherited from the huge page for that single sub-page. Fails with
+    /// `AlreadyMapped` if an explicit 4 KiB leaf already exists at `virt`.
     ///
     /// # Safety
     /// The caller must ensure the mapping does not alias memory that is live under a
@@ -258,7 +259,11 @@ impl Mapper {
             }
             let pd_phys = ensure_table(e3, self.hhdm, flags).ok_or(VmmError::OutOfMemory)?;
             let e2 = self.table(pd_phys).add(i2);
-            if leaf(*e2) {
+            // A 2 MiB leaf here (including one just produced by splitting a 1 GiB page)
+            // means the 4 KiB entry we are about to write is inherited from a huge page,
+            // so replacing it is the intended override rather than a conflict.
+            let from_huge = leaf(*e2);
+            if from_huge {
                 if !split_2m_page(e2, self.hhdm) {
                     return Err(VmmError::OutOfMemory);
                 }
@@ -266,7 +271,7 @@ impl Mapper {
             }
             let pt_phys = ensure_table(e2, self.hhdm, flags).ok_or(VmmError::OutOfMemory)?;
             let e1 = self.table(pt_phys).add(i1);
-            if *e1 & PRESENT != 0 {
+            if *e1 & PRESENT != 0 && !from_huge {
                 return Err(VmmError::AlreadyMapped);
             }
             *e1 = (phys & ADDR_MASK) | (flags & FLAG_MASK) | PRESENT;

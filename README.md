@@ -187,7 +187,7 @@ make test-smoke-tls    # advisory: real GitHub HTTPS manifest (DNS + TLS)
 - **Flags and CPU helpers:** `PRESENT`, `WRITABLE`, `USER`, `NO_EXECUTE`, `HUGE_PAGE`, ... plus `read_cr3()`, `write_cr3(pml4)` and `invlpg(virt)`.
 - **`Mapper`** - operates on a single 4-level page-table tree:
   - `translate(virt)` walks the tables (4 KiB, 2 MiB or 1 GiB leaves) and returns the physical address, leaf flags and page size.
-  - `map_page(virt, phys, flags)` maps one 4 KiB page, allocating missing tables and splitting 1 GiB / 2 MiB huge pages automatically.
+  - `map_page(virt, phys, flags)` maps one 4 KiB page, allocating missing tables and splitting 1 GiB / 2 MiB huge pages automatically (the new mapping replaces the inherited sub-page mapping).
   - `map_huge_2m(virt, phys, flags)`, `protect_page(virt, flags)` and `unmap_page(virt)` (which returns the mapped frame and frees tables that became empty).
 - **`AddressSpace`** - one per process: owns a private PML4 whose lower (user) half starts empty, while the upper half is shared by copying the kernel PML4 entries (kernel text, HHDM, heap and MMIO stay mapped after `switch_to()`). `map`, `map_huge_2m`, `unmap`, `protect` and `translate` only accept user-half addresses and always set `USER` on leaves. `Drop` returns all user-half page tables to the PMM; leaf frames belong to the caller and are handed back by `unmap`.
 
