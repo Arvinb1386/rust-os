@@ -168,7 +168,7 @@ To test a specific network card in QEMU, pass `-device`:
 
 ### Automated Smoke Test (Headless QEMU + CI)
 
-The kernel cmdline token `smoke=1` runs a headless self-test (`src/selftest.rs`) before the GUI starts: DHCP, ping to the gateway, then an OTA manifest check and — when the manifest offers a newer version — download + SHA-256 verification + ELF staging in `RamFS` (the smoke test never writes to a disk). Results are printed to COM1 as `SMOKE:` markers and the VM powers off.
+The kernel cmdline token `smoke=1` runs a headless self-test (`src/selftest.rs`) before the GUI starts: VMM self-checks (page mapping, address-space switch, huge-page split, leak check), DHCP, ping to the gateway, then an OTA manifest check and - when the manifest offers a newer version - download + SHA-256 verification + ELF staging in `RamFS` (the smoke test never writes to a disk). Results are printed to COM1 as `SMOKE:` markers and the VM powers off.
 
 ```bash
 make test-smoke        # UEFI + local update server (offline, deterministic)
@@ -177,6 +177,21 @@ make test-smoke-tls    # advisory: real GitHub HTTPS manifest (DNS + TLS)
 ```
 
 `scripts/smoke_test.py` repacks `build/iso_root` into a test ISO with `smoke=1 smoke_manifest=<url>` appended to the Limine cmdline, boots it with QEMU user networking (NIC selectable with `--nic e1000|pcnet|rtl8139|virtio`), and fails on any missing/failed marker or timeout. `.github/workflows/ci.yml` runs the UEFI and BIOS smoke tests on every push/PR to `main`, with the live TLS check as an advisory step.
+
+---
+
+## Virtual Memory Manager (VMM)
+
+`src/vmm.rs` provides the paging foundation for user-space processes:
+
+- **Flags and CPU helpers:** `PRESENT`, `WRITABLE`, `USER`, `NO_EXECUTE`, `HUGE_PAGE`, ... plus `read_cr3()`, `write_cr3(pml4)` and `invlpg(virt)`.
+- **`Mapper`** - operates on a single 4-level page-table tree:
+  - `translate(virt)` walks the tables (4 KiB, 2 MiB or 1 GiB leaves) and returns the physical address, leaf flags and page size.
+  - `map_page(virt, phys, flags)` maps one 4 KiB page, allocating missing tables and splitting 1 GiB / 2 MiB huge pages automatically.
+  - `map_huge_2m(virt, phys, flags)`, `protect_page(virt, flags)` and `unmap_page(virt)` (which returns the mapped frame and frees tables that became empty).
+- **`AddressSpace`** - one per process: owns a private PML4 whose lower (user) half starts empty, while the upper half is shared by copying the kernel PML4 entries (kernel text, HHDM, heap and MMIO stay mapped after `switch_to()`). `map`, `map_huge_2m`, `unmap`, `protect` and `translate` only accept user-half addresses and always set `USER` on leaves. `Drop` returns all user-half page tables to the PMM; leaf frames belong to the caller and are handed back by `unmap`.
+
+The headless smoke test exercises all of the above on real page tables (`SMOKE: vmm PASS ...`).
 
 ---
 

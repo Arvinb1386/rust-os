@@ -254,7 +254,7 @@ def analyze(log_text: str, expect_download: bool) -> tuple[list[str], list[str]]
     if not any("SMOKE: START" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: START' (smoke ISO did not reach the self-test)")
 
-    for name in ("dhcp", "ping", "update_check"):
+    for name in ("vmm", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
@@ -273,7 +273,7 @@ def analyze(log_text: str, expect_download: bool) -> tuple[list[str], list[str]]
         passed, failed = int(m.group(1)), int(m.group(2))
         if failed != 0:
             problems.append(f"kernel reported fail={failed}")
-        minimum = 4 if expect_download else 3
+        minimum = 5 if expect_download else 4
         if passed < minimum:
             problems.append(f"kernel reported only pass={passed} (expected >= {minimum})")
 

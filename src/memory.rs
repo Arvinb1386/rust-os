@@ -6,9 +6,10 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ptr::{self, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::limine::{MEMMAP_USABLE, MemmapEntry};
+use crate::vmm::{ensure_table, split_1g_page, split_2m_page};
 
 pub const PAGE_SIZE: usize = 4096;
 const HEAP_LARGE: usize = 64 * 1024 * 1024; // 64 MiB when >= 256 MiB RAM
@@ -442,6 +443,7 @@ impl HeapState {
 static PMM: IrqLock<Pmm> = IrqLock::new(Pmm::empty());
 static HEAP: IrqLock<HeapState> = IrqLock::new(HeapState::empty());
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 
 pub struct KernelAllocator;
 
@@ -464,10 +466,17 @@ static ALLOCATOR: KernelAllocator = KernelAllocator;
 
 /// Initializes both the physical frame allocator (PMM) and the kernel heap.
 pub fn init(memmap: &[&MemmapEntry], hhdm_offset: u64) -> Option<(usize, usize)> {
+    HHDM_OFFSET.store(hhdm_offset, Ordering::Relaxed);
     let (heap_virt, heap_size) = PMM.with(|pmm| pmm.init(memmap, hhdm_offset))?;
     HEAP.with(|heap| heap.init(heap_virt as usize, heap_size));
     let total_frames = PMM.with(|pmm| pmm.usable_frames);
     Some((total_frames, heap_size))
+}
+
+/// Higher-Half Direct Map base recorded by [`init`]: `hhdm_offset() + phys` is the
+/// kernel virtual address of any physical address.
+pub fn hhdm_offset() -> u64 {
+    HHDM_OFFSET.load(Ordering::Relaxed)
 }
 
 #[allow(dead_code)]
@@ -550,69 +559,6 @@ pub fn map_mmio(phys_base: u64, size: usize, hhdm_offset: u64) -> Option<usize> 
     }
 
     Some((hhdm_offset + phys_base) as usize)
-}
-
-unsafe fn ensure_table(entry: *mut u64, hhdm_offset: u64, flags: u64) -> Option<u64> {
-    const PRESENT: u64 = 1 << 0;
-    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let val = unsafe { *entry };
-    if (val & PRESENT) != 0 {
-        return Some(val & ADDR_MASK);
-    }
-    let frame_phys = alloc_frame()?;
-    unsafe {
-        ptr::write_bytes((hhdm_offset + frame_phys) as *mut u8, 0, PAGE_SIZE);
-        *entry = (frame_phys & ADDR_MASK) | flags;
-    }
-    Some(frame_phys)
-}
-
-/// Replaces a 1 GiB PDPT huge-page entry with a fresh page directory of 512 2 MiB
-/// entries that keep the original page flags. Returns false if no frame is available.
-unsafe fn split_1g_page(entry: *mut u64, hhdm_offset: u64) -> bool {
-    const PRESENT: u64 = 1 << 0;
-    const WRITABLE: u64 = 1 << 1;
-    const HUGE_PAGE: u64 = 1 << 7;
-    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let val = unsafe { *entry };
-    let base = val & ADDR_MASK;
-    let leaf_flags = (val & !ADDR_MASK) & !HUGE_PAGE;
-    let Some(pd_phys) = alloc_frame() else {
-        return false;
-    };
-    let pd = (hhdm_offset + pd_phys) as *mut u64;
-    unsafe {
-        for j in 0..512u64 {
-            let child = base + j * (2 << 20);
-            *pd.add(j as usize) = (child & ADDR_MASK) | leaf_flags | HUGE_PAGE;
-        }
-        *entry = (pd_phys & ADDR_MASK) | PRESENT | WRITABLE;
-    }
-    true
-}
-
-/// Replaces a 2 MiB PD huge-page entry with a fresh page table of 512 4 KiB entries
-/// that keep the original page flags. Returns false if no frame is available.
-unsafe fn split_2m_page(entry: *mut u64, hhdm_offset: u64) -> bool {
-    const PRESENT: u64 = 1 << 0;
-    const WRITABLE: u64 = 1 << 1;
-    const HUGE_PAGE: u64 = 1 << 7;
-    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-    let val = unsafe { *entry };
-    let base = val & ADDR_MASK;
-    let leaf_flags = (val & !ADDR_MASK) & !HUGE_PAGE;
-    let Some(pt_phys) = alloc_frame() else {
-        return false;
-    };
-    let pt = (hhdm_offset + pt_phys) as *mut u64;
-    unsafe {
-        for j in 0..512u64 {
-            let child = base + j * (1 << 12);
-            *pt.add(j as usize) = (child & ADDR_MASK) | leaf_flags;
-        }
-        *entry = (pt_phys & ADDR_MASK) | PRESENT | WRITABLE;
-    }
-    true
 }
 
 pub fn stats() -> MemStats {

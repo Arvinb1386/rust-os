@@ -34,6 +34,7 @@ mod tls;
 mod updater;
 mod version;
 mod virtio_net;
+mod vmm;
 
 use core::arch::asm;
 use core::panic::PanicInfo;
