@@ -2,15 +2,15 @@
 
 A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-> **Current Version:** `v0.12.0`  
-> **Setup ISO Output:** `build/rust-os-v0.12.0.iso`  
+> **Current Version:** `v0.13.0`  
+> **Setup ISO Output:** `build/rust-os-v0.13.0.iso`  
 > **Repository:** https://github.com/Arvinb1386/rust-os  
 > **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
 
 ---
 
 ## Table of Contents
-1. [Highlights (v0.12.0)](#highlights-v0120)
+1. [Highlights (v0.13.0)](#highlights-v0130)
 2. [Project Structure](#project-structure)
 3. [Prerequisites](#prerequisites)
 4. [Build & Run (QEMU)](#build--run-qemu)
@@ -23,8 +23,11 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 
 ---
 
-## Highlights (v0.12.0)
+## Highlights (v0.13.0)
 
+- **Virtual Memory Manager, Smoke Tests & CI (v0.13.0):**
+  - **VMM (`src/vmm.rs`):** 4-level paging abstraction — `Mapper` (`translate`, `map_page` with automatic 1 GiB / 2 MiB huge-page splitting, `map_huge_2m`, `unmap_page` with empty-table reclamation, `protect_page`) and a per-process `AddressSpace` (private empty user half, kernel half shared from the kernel PML4, `map`/`unmap`/`protect`/`translate`/`switch_to`; `Drop` returns all user-half page tables to the PMM).
+  - **Headless smoke tests:** the kernel cmdline token `smoke=1` runs VMM checks, DHCP, gateway ping and an OTA manifest check/download before the GUI, prints `SMOKE:` markers to COM1 and powers the VM off. `scripts/smoke_test.py` (`make test-smoke`, `test-smoke-bios`, `test-smoke-tls`) boots the ISO in QEMU under UEFI/BIOS and validates every marker; GitHub Actions runs the UEFI and BIOS tests on every push/PR.
 - **Stability, Network & OTA Fixes (v0.12.0):**
   - **Desktop & UI:** centered labels, dock pills, file/editor wrapping and the URL well measure characters instead of bytes (no panics or overflow on non-ASCII text). Only one network job runs at a time (DHCP / Ping / Check / Download), and an explicit DHCP cancel is no longer undone by the boot-time auto-retry.
   - **Memory & Interrupts:** heap blocks keep their real payload size in a 16-byte header, MMIO mapping splits 1 GiB / 2 MiB huge pages, every CPU exception vector is present, ISR calls are 16-byte aligned, and crash output uses a non-blocking emergency console path.
@@ -35,7 +38,7 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
   - When booted from an installed hard disk, **Files** (`New`, `Del`) and **Editor** (`Save` / `Ctrl+S`) persist directly to the FAT32 disk and survive reboots.
   - Added a **`FAT32 Disk`** / **`RamFS (Live)`** indicator in **Files** and `(Disk)` / `(RAM)` save confirmation in **Editor**.
 - **Setup-Only ISO & Persistent Hard-Disk Installation (`src/disk.rs`, `src/fat32.rs`, `src/installer.rs`):**
-  - `build/rust-os-v0.12.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
+  - `build/rust-os-v0.13.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
   - Includes AHCI SATA + ATA/IDE PIO disk drivers and a pure-Rust MBR + FAT32 (with VFAT LFN) formatter & filesystem.
   - Installs **Limine UEFI + BIOS** bootloaders, `/boot/kernel`, and `/boot/limine/limine.conf` onto a virtual hard disk (`>= 64 MiB`).
   - Once installed, eject the ISO and boot directly from the hard disk; **Network & Update** flashes new ELF kernels directly to `/boot/kernel` on disk and provides a **`Reboot`** button to apply updates across restarts.
@@ -84,8 +87,8 @@ rust-os/
 ├── releases/
 │   └── latest.json       # OTA manifest + versioned kernel ELFs used by the default updater URL
 ├── build/
-│   └── rust-os-v0.12.0.iso
-├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.12.0)
+│   └── rust-os-v0.13.0.iso
+├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.13.0)
 ├── README.md             # English documentation (this file)
 ├── README.fa.md          # Complete Persian guide
 └── src/
@@ -202,7 +205,7 @@ The headless smoke test exercises all of the above on real page tables (`SMOKE: 
 3. Allocate at least **512 MiB RAM** (1024 MiB recommended).
 4. Set **Video Memory** to **32–64 MiB** (default works for `1024x768`).
 5. Under **Network → Adapter 1**, keep **NAT** enabled. All default VirtualBox adapters (**PCnet-FAST III**, **PCnet-PCI II**, and **Intel PRO/1000**) are auto-detected.
-6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.12.0.iso` to the Optical Drive, and start the VM.
+6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.13.0.iso` to the Optical Drive, and start the VM.
 7. In the **Rust OS Setup** window, select the hard disk and click **Install OS**. Once complete, eject the ISO from the Optical Drive and click **Reboot Now** to boot directly from the hard disk.
 8. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
 
@@ -210,7 +213,7 @@ The headless smoke test exercises all of the above on real page tables (`SMOKE: 
 
 ## Using the Desktop & Built-in Apps
 
-- **Top Status Bar:** Shows `Rust OS v0.12.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
+- **Top Status Bar:** Shows `Rust OS v0.13.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
 - **Centered Dock:** Quick toggles for `Apps`, `System`, `Files`, `Editor`, `Calc`, and `Update`.
 - **Window Controls:** Drag titlebar to move, click `●` (grey) to maximize/restore, click `●` (muted rose) to close.
 - **Keyboard Shortcuts:**
@@ -241,7 +244,7 @@ Click **Check**. Rust OS performs a real **TLS 1.3 / 1.2** handshake verified ag
 If you want to test full manifest → download → SHA-256 verification locally (even offline):
 
 ```bash
-python3 scripts/update_server.py 8000 0.12.0 target/x86_64-unknown-none/release/kernel
+python3 scripts/update_server.py 8000 0.13.1 target/x86_64-unknown-none/release/kernel
 ```
 
 Then type `http://10.0.2.2:8000/latest.json` into the **Update** window URL well, click **Check**, and click **Download**. When booted from an installed hard disk, `/boot/kernel` is flashed on disk and a **Reboot** button appears.
@@ -264,7 +267,7 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 |---|---|---|
 | `PANIC: limine: This CPU does not support 64-bit mode` | VirtualBox VM configured as 32-bit | Switch VM **Version** to `Other/Unknown (64-bit)` and enable VT-x/AMD-V. |
 | `Error: TLS: invalid peer certificate: UnknownIssuer` | Corporate/VPN/sandbox MITM proxy CA is intercepting TLS | Disable TLS interception or test on a direct NAT connection; production builds trust standard `webpki-roots`. |
-| `Error: TCP connect timeout` on `10.0.2.2:8000` | No server is listening on host port `8000` | Run `python3 scripts/update_server.py 8000 0.12.0`, or click **Reset** to restore the GitHub raw manifest URL. |
+| `Error: TCP connect timeout` on `10.0.2.2:8000` | No server is listening on host port `8000` | Run `python3 scripts/update_server.py 8000 0.13.1`, or click **Reset** to restore the GitHub raw manifest URL. |
 | VirtualBox BIOS resolution looks smaller (`1024x768`) | Standard BIOS mode default | Enable **System → Enable EFI** in VirtualBox for `1280x800`. |
 | `rust-os` shows `Unsupported PCI NIC (xxxx:yyyy)` | Virtual adapter is not one of the 4 implemented drivers | Switch VirtualBox Network Adapter Type to `PCnet-FAST III` or `Intel PRO/1000 MT Desktop`. |
 
@@ -273,7 +276,7 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 ## Known Limitations & Roadmap
 
 - **ASCII-only font:** `src/font.rs` (`DejaVu Sans Mono 10x20`) currently renders ASCII `0x20..=0x7E`; non-ASCII release notes are filtered to ASCII cleanly.
-- **ISO is setup-only:** `build/rust-os-v0.12.0.iso` boots straight into the **Rust OS Setup** installer; to use the desktop you must install to a hard disk (or boot an already-installed disk). Without an installed disk, **Files** / **Editor** fall back to in-memory `RamFS`.
+- **ISO is setup-only:** `build/rust-os-v0.13.0.iso` boots straight into the **Rust OS Setup** installer; to use the desktop you must install to a hard disk (or boot an already-installed disk). Without an installed disk, **Files** / **Editor** fall back to in-memory `RamFS`.
 - **No hardware-validated test suite:** behaviour is verified by building the release kernel; QEMU/VirtualBox runs are still needed to exercise networking, TLS and OTA end to end.
 - **Future ideas:**
   - `ext2`/exFAT or multi-volume support beyond the single FAT32 system volume.

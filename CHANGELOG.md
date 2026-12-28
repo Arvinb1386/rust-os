@@ -3,7 +3,7 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-28
 ### Added
 - **Headless smoke-test mode and CI (`src/selftest.rs`, `scripts/smoke_test.py`, `Makefile`, `.github/workflows/ci.yml`):**
   - The kernel cmdline token `smoke=1` runs DHCP, ping to the gateway, an OTA manifest check and (when a newer version is offered) ELF download with SHA-256 verification before the GUI starts, printing `SMOKE:` markers to COM1 and powering the VM off. Optional `smoke_manifest=<url>` and `smoke_ping=<ip>` tokens override the manifest URL and ping target.
