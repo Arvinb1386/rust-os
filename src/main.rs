@@ -6,6 +6,7 @@ extern crate alloc;
 mod console;
 mod disk;
 mod e1000;
+mod elf;
 mod fat32;
 mod font;
 mod framebuffer;
@@ -29,7 +30,9 @@ mod rtc;
 mod rtl8139;
 mod selftest;
 mod serial;
+mod syscall;
 mod sysinfo;
+mod task;
 mod tls;
 mod updater;
 mod version;
@@ -139,6 +142,7 @@ pub extern "C" fn _start() -> ! {
     pic::init();
     pic::init_pit(interrupts::TIMER_HZ as u32);
     interrupts::init();
+    interrupts::init_syscall();
     rng::seed();
     let dt = rtc::read_datetime();
     serial::_print(format_args!(
@@ -162,6 +166,7 @@ pub extern "C" fn _start() -> ! {
         }
         None => panic!("Failed to initialize PMM or kernel heap!"),
     }
+    task::init();
 
     let mut ramfs = ramfs::RamFs::new();
     let (file_count, fs_bytes) = ramfs.stats();

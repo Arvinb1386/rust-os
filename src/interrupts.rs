@@ -6,9 +6,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CODE_SELECTOR};
 use crate::pic::{self, IRQ_KEYBOARD, IRQ_MOUSE, IRQ_TIMER, send_eoi};
-use crate::{console, keyboard, log_err_emergency, mouse};
+use crate::{console, keyboard, log_err_emergency, mouse, task};
 
 pub const TIMER_HZ: u64 = 100;
+/// Pseudo-vector used for the `syscall` instruction frame (never delivered by the IDT).
+pub const SYSCALL_VECTOR: u8 = 0x80;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -86,6 +88,18 @@ pub struct InterruptFrame {
     pub ss: u64,
 }
 
+impl InterruptFrame {
+    /// All-zero frame; callers fill in `rip`, `cs`, `rsp`, `ss`, `rflags` (and
+    /// `vector`) before letting `iretq` consume it.
+    pub const fn zeroed() -> Self {
+        Self {
+            r15: 0, r14: 0, r13: 0, r12: 0, r11: 0, r10: 0, r9: 0, r8: 0,
+            rdi: 0, rsi: 0, rbp: 0, rbx: 0, rdx: 0, rcx: 0, rax: 0,
+            vector: 0, error_code: 0, rip: 0, cs: 0, rflags: 0, rsp: 0, ss: 0,
+        }
+    }
+}
+
 static mut IDT: [IdtEntry; 256] = [IdtEntry::missing(); 256];
 
 macro_rules! isr_no_err {
@@ -130,10 +144,9 @@ global_asm!(
     "    push r14",
     "    push r15",
     "    mov rdi, rsp",
-    "    mov rbp, rsp",          // remember the frame pointer; rbp was saved above
     "    and rsp, -16",           // SysV ABI: 16-byte alignment before calling Rust
     "    call interrupt_dispatch",
-    "    mov rsp, rbp",
+    "    mov rsp, rax",           // resume the frame chosen by the dispatcher (may be another task)
     "    pop r15",
     "    pop r14",
     "    pop r13",
@@ -252,7 +265,7 @@ unsafe extern "C" {
     fn isr_stub_47();
 }
 
-fn exception_name(vector: u64) -> &'static str {
+pub(crate) fn exception_name(vector: u64) -> &'static str {
     match vector {
         0 => "Divide Error (#DE)",
         1 => "Debug (#DB)",
@@ -279,14 +292,23 @@ fn exception_name(vector: u64) -> &'static str {
     }
 }
 
+/// Handles one interrupt/exception/syscall frame and returns the frame to resume.
+///
+/// Returning a different pointer is how the scheduler switches tasks: the assembly
+/// stub loads `rsp` from the return value, pops the frame and `iretq`s into it.
 #[unsafe(no_mangle)]
-extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
+extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let vector = frame.vector as u8;
+    let mut resume: *mut InterruptFrame = frame;
 
     match vector {
         IRQ_TIMER => {
             TICKS.fetch_add(1, Ordering::Relaxed);
             send_eoi(IRQ_TIMER);
+            resume = task::on_timer_tick(frame);
+        }
+        SYSCALL_VECTOR => {
+            resume = crate::syscall::handle(frame);
         }
         IRQ_KEYBOARD => {
             keyboard::handle_irq();
@@ -296,6 +318,11 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
             mouse::handle_irq();
             send_eoi(IRQ_MOUSE);
         }
+        3 if frame.cs & 3 == 3 => {
+            // A user-mode breakpoint (#BP is commonly used as a user trap): kill the
+            // task like any other user exception instead of stopping the machine.
+            resume = task::on_user_exception(frame, 3);
+        }
         3 => {
             // Breakpoint is non-fatal. Use the emergency console path: a breakpoint can
             // fire while the normal console lock is held, and that must not deadlock.
@@ -304,6 +331,10 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
                 console::AMBER,
                 format_args!("[TRAP] Breakpoint (#BP) at RIP={:#018x}\n", frame.rip),
             );
+        }
+        0..=31 if frame.cs & 3 == 3 => {
+            // Fault in ring 3: the task is killed, the kernel keeps running.
+            resume = task::on_user_exception(frame, vector as u64);
         }
         0..=31 => {
             console::emergency_blank_line();
@@ -344,6 +375,48 @@ extern "C" fn interrupt_dispatch(frame: &InterruptFrame) {
                 }
             }
         }
+    }
+
+    resume
+}
+
+/// Sets up the `syscall` / `sysret` MSRs so the `syscall` instruction jumps to
+/// `syscall_entry` and enters with interrupts and direction flag cleared.
+///
+/// Must be called after `gdt::init()` (the selectors come from the GDT layout).
+pub fn init_syscall() {
+    // IA32_EFER (0xC0000080): bit 0 = SCE (syscall extensions enable)
+    const MSR_EFER: u32 = 0xC000_0080;
+    const MSR_STAR: u32 = 0xC000_0081;
+    const MSR_LSTAR: u32 = 0xC000_0082;
+    const MSR_SFMASK: u32 = 0xC000_0084;
+
+    unsafe extern "C" {
+        fn syscall_entry();
+    }
+
+    let efer = rdmsr(MSR_EFER);
+    wrmsr(MSR_EFER, efer | 1);
+    // STAR[47:32] = kernel CS (SS = +8); STAR[63:48] = user base (SYSRET: SS = +8, CS = +16).
+    wrmsr(MSR_STAR, (0x0010u64 << 48) | (0x0008u64 << 32));
+    wrmsr(MSR_LSTAR, syscall_entry as *const () as u64);
+    // Clear IF, TF and DF on entry (syscall handlers start with interrupts disabled).
+    wrmsr(MSR_SFMASK, 0x700);
+}
+
+#[inline]
+fn rdmsr(msr: u32) -> u64 {
+    let (lo, hi): (u32, u32);
+    unsafe {
+        asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+#[inline]
+fn wrmsr(msr: u32, value: u64) {
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags));
     }
 }
 

@@ -1,14 +1,22 @@
 //! 64-bit Global Descriptor Table (GDT) and Task State Segment (TSS).
 //!
-//! Sets up flat kernel code/data segments and a dedicated IST stack for double faults
-//! so a kernel stack overflow produces a clean diagnostic instead of a triple fault.
+//! Sets up flat kernel code/data segments, ring-3 user code/data segments and a
+//! dedicated IST stack for double faults so a kernel stack overflow produces a clean
+//! diagnostic instead of a triple fault.
+//!
+//! Selector layout (chosen so `syscall` / `sysret` work with the STAR MSR):
+//!   0x00 null | 0x08 kcode | 0x10 kdata | 0x18 udata | 0x20 ucode | 0x28 TSS (16 bytes)
 
 use core::arch::asm;
 use core::mem::size_of;
 
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08;
 pub const KERNEL_DATA_SELECTOR: u16 = 0x10;
-pub const TSS_SELECTOR: u16 = 0x18;
+/// Ring-3 data selector with RPL 3 (GDT index 3).
+pub const USER_DATA_SELECTOR: u16 = 0x1B;
+/// Ring-3 code selector with RPL 3 (GDT index 4).
+pub const USER_CODE_SELECTOR: u16 = 0x23;
+pub const TSS_SELECTOR: u16 = 0x28;
 pub const DOUBLE_FAULT_IST_INDEX: u8 = 0;
 
 const IST_STACK_SIZE: usize = 16 * 1024;
@@ -54,6 +62,8 @@ struct Gdt {
     null: u64,
     kernel_code: u64,
     kernel_data: u64,
+    user_data: u64,
+    user_code: u64,
     tss_low: u64,
     tss_high: u64,
 }
@@ -65,9 +75,21 @@ static mut GDT: Gdt = Gdt {
     kernel_code: 0x00AF_9A00_0000_FFFF,
     // 64-bit data segment: Present, DPL=0, Code/Data=1, Writable=1
     kernel_data: 0x00CF_9200_0000_FFFF,
+    // Ring-3 data segment: access 0xF2 (Present, DPL=3, Data, Writable), flags 0xC (G=1)
+    user_data: 0x00CF_F200_0000_FFFF,
+    // Ring-3 64-bit code segment: access 0xFA (Present, DPL=3, Executable, Readable), flags 0xA (L=1, G=1)
+    user_code: 0x00AF_FA00_0000_FFFF,
     tss_low: 0,
     tss_high: 0,
 };
+
+/// Sets the ring-0 stack (`rsp0`) the CPU switches to on an interrupt or exception
+/// taken from ring 3. The scheduler calls this whenever the running task changes.
+pub fn set_kernel_stack(top: u64) {
+    unsafe {
+        TSS.rsp[0] = top;
+    }
+}
 
 fn encode_tss_descriptor(base: u64, limit: u32) -> (u64, u64) {
     let mut low: u64 = 0;

@@ -555,6 +555,48 @@ impl AddressSpace {
         self.mapper().translate(virt)
     }
 
+    /// Frees every 4 KiB leaf frame mapped in the private (user) half and clears all
+    /// user-half mappings, returning the number of frames released. The page-table
+    /// frames themselves stay until the `AddressSpace` is dropped. Huge-page leaves
+    /// are left untouched (tasks never create them).
+    pub fn unmap_all(&self) -> usize {
+        let mut freed = 0usize;
+        unsafe {
+            let pml4 = (self.hhdm + self.pml4_phys) as *mut u64;
+            for i4 in 0..KERNEL_PML4_START {
+                let e4 = *pml4.add(i4);
+                if e4 & PRESENT == 0 || e4 & HUGE_PAGE != 0 {
+                    continue;
+                }
+                let pdpt = (self.hhdm + (e4 & ADDR_MASK)) as *mut u64;
+                for i3 in 0..512 {
+                    let e3 = *pdpt.add(i3);
+                    if e3 & PRESENT == 0 || e3 & HUGE_PAGE != 0 {
+                        continue;
+                    }
+                    let pd = (self.hhdm + (e3 & ADDR_MASK)) as *mut u64;
+                    for i2 in 0..512 {
+                        let e2 = *pd.add(i2);
+                        if e2 & PRESENT == 0 || e2 & HUGE_PAGE != 0 {
+                            continue;
+                        }
+                        let pt = (self.hhdm + (e2 & ADDR_MASK)) as *mut u64;
+                        for i1 in 0..512 {
+                            let e1 = *pt.add(i1);
+                            if e1 & PRESENT == 0 {
+                                continue;
+                            }
+                            memory::free_frame(e1 & ADDR_MASK);
+                            *pt.add(i1) = 0;
+                            freed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        freed
+    }
+
     /// Makes this address space current (loads its PML4 into CR3).
     ///
     /// # Safety
