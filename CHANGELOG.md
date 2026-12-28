@@ -3,6 +3,16 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.14.0] - 2026-12-28
+### Added
+- **Preemptive Multitasking, Ring 3, System Calls and ELF64 Loader (Step 3) — `src/task.rs`, `src/syscall.rs`, `src/elf.rs`, `src/gdt.rs`, `src/interrupts.rs`, `src/vmm.rs`, `src/selftest.rs`:**
+  - **GDT/TSS:** user data (`0x18`, selector `0x1B`) and user code (`0x20`, selector `0x23`) descriptors are laid out for the `SYSCALL`/`SYSRET` STAR MSRs; the TSS moved to `0x28` and carries a per-task `rsp0` kernel stack.
+  - **Ring 3:** tasks enter user mode through a hand-built `InterruptFrame` (`iretq`), with 16-page user stacks mapped non-executable and user code/data at DPL 3. Faults taken in ring 3 (#PF, #GP, #UD, #BP, ...) kill only the faulting task; kernel faults still halt as before.
+  - **Syscalls:** `syscall`/`sysret` MSRs (EFER.SCE, STAR, LSTAR, SFMASK) are configured at boot and a `global_asm!` trampoline builds the same frame layout as the ISR stub and dispatches through `interrupt_dispatch`. ABI: `rax` = number, `rdi`/`rsi`/`rdx` = arguments, result in `rax`: `1 write(fd, buf, len)` (fd 1/2 to COM1 and a 512-byte kernel capture buffer, validated against the caller's page tables), `2 exit(code)`, `3 yield()`, `4 getpid()`, `5 getticks()`; unknown numbers return `u64::MAX`.
+  - **Scheduler (`src/task.rs`):** preemptive round-robin over up to 8 tasks with per-task kernel stacks and `AddressSpace`s (private CR3 per task). Context switches return a different frame pointer from `interrupt_dispatch`; the ISR and syscall stubs load `rsp` from it. Every 8 timer ticks the running task hands the CPU back to the parked kernel context so the kernel keeps making progress; when all tasks finish the kernel frame is resumed. `exit`/`yield`/faults switch through the same path, finished tasks are reaped with zero leaked frames (user leaves via `AddressSpace::unmap_all`, page tables via `Drop`, kernel stacks deallocated).
+  - **ELF64 loader (`src/elf.rs`):** static `ET_EXEC` x86_64 images; validates the header, maps each page-aligned `PT_LOAD` page by page in the user half (RX/RW/NX from `p_flags`, zero-filled BSS tail, overlap rejected), refuses kernel-half or wrapping segments, and verifies that the entry point is mapped, user-accessible and executable.
+  - **Smoke test (`SMOKE: task PASS ...`):** loader rejects bad magic and kernel-half segments; runs `task-a` (exit 42) and `task-b` (exit 7) that print via the `write` syscall while spinning so the timer preempts and interleaves them, plus `task-pagefault` (kernel read → vector 14) and `task-privileged` (`cli` → vector 13); verifies captured output, exit codes, fault vectors, that all frames are returned (`leak=0`) and enforces a 20 s timeout. `scripts/smoke_test.py` now requires the `task` marker and raises the minimum pass count to 6 (5 for the live TLS run).
+
 ## [0.13.0] - 2026-12-28
 ### Added
 - **Headless smoke-test mode and CI (`src/selftest.rs`, `scripts/smoke_test.py`, `Makefile`, `.github/workflows/ci.yml`):**

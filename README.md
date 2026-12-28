@@ -2,15 +2,15 @@
 
 A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-> **Current Version:** `v0.13.0`  
-> **Setup ISO Output:** `build/rust-os-v0.13.0.iso`  
+> **Current Version:** `v0.14.0`  
+> **Setup ISO Output:** `build/rust-os-v0.14.0.iso`  
 > **Repository:** https://github.com/Arvinb1386/rust-os  
 > **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
 
 ---
 
 ## Table of Contents
-1. [Highlights (v0.13.0)](#highlights-v0130)
+1. [Highlights (v0.14.0)](#highlights-v0140)
 2. [Project Structure](#project-structure)
 3. [Prerequisites](#prerequisites)
 4. [Build & Run (QEMU)](#build--run-qemu)
@@ -23,8 +23,13 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 
 ---
 
-## Highlights (v0.13.0)
+## Highlights (v0.14.0)
 
+- **Preemptive Multitasking, Ring 3, Syscalls & ELF64 Loader (v0.14.0):**
+  - **Scheduler & tasks (`src/task.rs`):** preemptive round-robin scheduler for up to 8 ring-3 tasks, each with its own `AddressSpace` (private CR3), 16 KiB kernel stack and 16-page user stack. Timer ticks, `exit`, `yield` and user faults all switch tasks by returning another `InterruptFrame` from `interrupt_dispatch`; the ISR/syscall stubs just load `rsp` from it. Every 8 ticks the task gives the CPU back to the parked kernel context, and when no task is runnable the kernel resumes. Finished tasks are reaped with zero leaked frames.
+  - **Ring 3 & syscalls (`src/syscall.rs`, `src/gdt.rs`, `src/interrupts.rs`):** user code/data GDT segments laid out for the `SYSCALL`/`SYSRET` STAR MSRs, a `syscall` trampoline that builds the same frame as an interrupt, and the syscalls `write` (fd 1/2 → COM1 + kernel capture buffer, validated against the caller's page tables), `exit`, `yield`, `getpid` and `getticks`. Faults raised in ring 3 (#PF, #GP, #UD, #BP, ...) kill only the faulting task.
+  - **ELF64 loader (`src/elf.rs`):** loads static `ET_EXEC` x86_64 images into a user address space (page-aligned `PT_LOAD` segments, RX/RW/NX flags, zeroed BSS, kernel-half and overlapping segments rejected, entry must be mapped and executable).
+  - **Smoke test (`SMOKE: task PASS ...`):** two tasks exit with codes 42 and 7 after printing through `write` while spinning, one task is killed by a kernel read (`#PF`, vector 14) and one by `cli` (`#GP`, vector 13); the test verifies output, exit codes, fault vectors, context switches and a zero frame leak.
 - **Virtual Memory Manager, Smoke Tests & CI (v0.13.0):**
   - **VMM (`src/vmm.rs`):** 4-level paging abstraction — `Mapper` (`translate`, `map_page` with automatic 1 GiB / 2 MiB huge-page splitting, `map_huge_2m`, `unmap_page` with empty-table reclamation, `protect_page`) and a per-process `AddressSpace` (private empty user half, kernel half shared from the kernel PML4, `map`/`unmap`/`protect`/`translate`/`switch_to`; `Drop` returns all user-half page tables to the PMM).
   - **Headless smoke tests:** the kernel cmdline token `smoke=1` runs VMM checks, DHCP, gateway ping and an OTA manifest check/download before the GUI, prints `SMOKE:` markers to COM1 and powers the VM off. `scripts/smoke_test.py` (`make test-smoke`, `test-smoke-bios`, `test-smoke-tls`) boots the ISO in QEMU under UEFI/BIOS and validates every marker; GitHub Actions runs the UEFI and BIOS tests on every push/PR.
@@ -38,7 +43,7 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
   - When booted from an installed hard disk, **Files** (`New`, `Del`) and **Editor** (`Save` / `Ctrl+S`) persist directly to the FAT32 disk and survive reboots.
   - Added a **`FAT32 Disk`** / **`RamFS (Live)`** indicator in **Files** and `(Disk)` / `(RAM)` save confirmation in **Editor**.
 - **Setup-Only ISO & Persistent Hard-Disk Installation (`src/disk.rs`, `src/fat32.rs`, `src/installer.rs`):**
-  - `build/rust-os-v0.13.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
+  - `build/rust-os-v0.14.0.iso` acts as the **Rust OS Setup** installer (`cmdline: setup=1`).
   - Includes AHCI SATA + ATA/IDE PIO disk drivers and a pure-Rust MBR + FAT32 (with VFAT LFN) formatter & filesystem.
   - Installs **Limine UEFI + BIOS** bootloaders, `/boot/kernel`, and `/boot/limine/limine.conf` onto a virtual hard disk (`>= 64 MiB`).
   - Once installed, eject the ISO and boot directly from the hard disk; **Network & Update** flashes new ELF kernels directly to `/boot/kernel` on disk and provides a **`Reboot`** button to apply updates across restarts.
@@ -87,17 +92,22 @@ rust-os/
 ├── releases/
 │   └── latest.json       # OTA manifest + versioned kernel ELFs used by the default updater URL
 ├── build/
-│   └── rust-os-v0.13.0.iso
-├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.13.0)
+│   └── rust-os-v0.14.0.iso
+├── CHANGELOG.md          # Detailed release history (v0.1.0 – v0.14.0)
 ├── README.md             # English documentation (this file)
 ├── README.fa.md          # Complete Persian guide
 └── src/
     ├── main.rs           # Kernel entry point (_start) & subsystem boot
     ├── version.rs        # Single-source-of-truth version constants
     ├── limine.rs         # Custom zero-dep Limine 11 protocol structs
-    ├── gdt.rs            # 64-bit GDT & TSS (IST0 double-fault stack)
+    ├── gdt.rs            # 64-bit GDT & TSS (ring-3 segments, IST0 double-fault stack)
     ├── pic.rs            # 8259 PIC remapping & PIT 100 Hz timer
-    ├── interrupts.rs     # IDT & stable global_asm! ISR trampolines
+    ├── interrupts.rs     # IDT, stable global_asm! ISR trampolines, SYSCALL MSRs
+    ├── syscall.rs        # syscall instruction entry trampoline & syscall handlers
+    ├── task.rs           # Preemptive round-robin scheduler & ring-3 tasks
+    ├── elf.rs            # Static ELF64 executable loader
+    ├── vmm.rs            # 4-level paging: Mapper & AddressSpace
+    ├── selftest.rs       # Headless smoke tests (vmm, task, dhcp, ping, ota)
     ├── io.rs             # Port I/O helpers (inb/outb/inw/outw/inl/outl)
     ├── serial.rs         # COM1 serial logger (115200 8N1)
     ├── memory.rs         # Bitmap PMM, dynamic 16/32/64 MiB coalescing heap, MMIO mapper
@@ -171,7 +181,7 @@ To test a specific network card in QEMU, pass `-device`:
 
 ### Automated Smoke Test (Headless QEMU + CI)
 
-The kernel cmdline token `smoke=1` runs a headless self-test (`src/selftest.rs`) before the GUI starts: VMM self-checks (page mapping, address-space switch, huge-page split, leak check), DHCP, ping to the gateway, then an OTA manifest check and - when the manifest offers a newer version - download + SHA-256 verification + ELF staging in `RamFS` (the smoke test never writes to a disk). Results are printed to COM1 as `SMOKE:` markers and the VM powers off.
+The kernel cmdline token `smoke=1` runs a headless self-test (`src/selftest.rs`) before the GUI starts: VMM self-checks (page mapping, address-space switch, huge-page split, leak check), scheduler/ring-3/syscall/ELF-loader checks (`SMOKE: task PASS ...`), DHCP, ping to the gateway, then an OTA manifest check and - when the manifest offers a newer version - download + SHA-256 verification + ELF staging in `RamFS` (the smoke test never writes to a disk). Results are printed to COM1 as `SMOKE:` markers and the VM powers off.
 
 ```bash
 make test-smoke        # UEFI + local update server (offline, deterministic)
@@ -198,6 +208,17 @@ The headless smoke test exercises all of the above on real page tables (`SMOKE: 
 
 ---
 
+## Multitasking, Ring 3, Syscalls & ELF64 Loader
+
+- **`src/task.rs`** - preemptive round-robin scheduler for up to 8 user tasks. Each task owns an `AddressSpace` (loaded into CR3 on switch), a zeroed 16 KiB kernel stack and a 16-page user stack (`0x6FFF0000..0x70000000`, writable + non-executable). Switching is done entirely by returning a different `InterruptFrame` pointer from `interrupt_dispatch`: the ISR and syscall stubs load `rsp` from the return value, pop the frame and `iretq`. The kernel context (boot thread) is parked in `kernel_frame` while tasks run; every 8 timer ticks the running task hands the CPU back for one slice so the kernel can make progress, and when no task is runnable the kernel frame is resumed. `reap_finished()` frees every user leaf frame (`AddressSpace::unmap_all`), lets `Drop` return the page tables and deallocates the kernel stack.
+- **`src/gdt.rs` / `src/interrupts.rs`** - GDT layout `0x08` kernel code, `0x10` kernel data, `0x18` user data (`0x1B`), `0x20` user code (`0x23`), `0x28` TSS; the TSS `rsp0` is updated on every task switch. `init_syscall()` sets EFER.SCE, STAR (`0x10 << 48 | 0x08 << 32`), LSTAR = `syscall_entry` and SFMASK = `0x700` (clears IF/TF/DF). Exceptions taken with `CS & 3 == 3` kill only the faulting task; ring-0 exceptions still halt the machine with diagnostics.
+- **`src/syscall.rs`** - ABI: `rax` = syscall number, `rdi`/`rsi`/`rdx` = arguments, result in `rax` (`rcx`/`r11` clobbered by `syscall`). Syscalls: `1 write(fd, buf, len)` (fd 1/2 → COM1 and a 512-byte kernel capture buffer, up to 128 bytes per call, buffer validated page by page in the caller's address space), `2 exit(code)`, `3 yield()`, `4 getpid()`, `5 getticks()`; unknown numbers return `u64::MAX`.
+- **`src/elf.rs`** - `load(image, space)` accepts static `ET_EXEC` x86_64 ELF64 files: checks the header and program headers, requires page-aligned `PT_LOAD` segments in the user half with `p_filesz <= p_memsz`, allocates and zeroes one frame per page, copies the file-backed part, maps pages with `WRITABLE` / `NO_EXECUTE` from `p_flags`, rejects overlapping segments and verifies the entry point is mapped, user-accessible and executable.
+
+The smoke test runs `SMOKE: task PASS ...` (ELF validation, two tasks with exit codes 42 and 7 printing via `write` while spinning, a task killed by `#PF` and one by `#GP`, zero leaked frames).
+
+---
+
 ## Running in Oracle VirtualBox
 
 1. Click **New** in VirtualBox.
@@ -205,7 +226,7 @@ The headless smoke test exercises all of the above on real page tables (`SMOKE: 
 3. Allocate at least **512 MiB RAM** (1024 MiB recommended).
 4. Set **Video Memory** to **32–64 MiB** (default works for `1024x768`).
 5. Under **Network → Adapter 1**, keep **NAT** enabled. All default VirtualBox adapters (**PCnet-FAST III**, **PCnet-PCI II**, and **Intel PRO/1000**) are auto-detected.
-6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.13.0.iso` to the Optical Drive, and start the VM.
+6. Create/attach a virtual hard disk (**>= 64 MiB**, e.g. 512 MiB–1 GiB), attach `build/rust-os-v0.14.0.iso` to the Optical Drive, and start the VM.
 7. In the **Rust OS Setup** window, select the hard disk and click **Install OS**. Once complete, eject the ISO from the Optical Drive and click **Reboot Now** to boot directly from the hard disk.
 8. Optional: Check **System → Enable EFI** if you want UEFI `1280x800` instead of BIOS `1024x768`.
 
@@ -213,7 +234,7 @@ The headless smoke test exercises all of the above on real page tables (`SMOKE: 
 
 ## Using the Desktop & Built-in Apps
 
-- **Top Status Bar:** Shows `Rust OS v0.13.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
+- **Top Status Bar:** Shows `Rust OS v0.14.0`, uptime clock (`MM:SS`), live `Net` dot (pulses during DHCP, solid sage green when online), free RAM, and the `Menu` button.
 - **Centered Dock:** Quick toggles for `Apps`, `System`, `Files`, `Editor`, `Calc`, and `Update`.
 - **Window Controls:** Drag titlebar to move, click `●` (grey) to maximize/restore, click `●` (muted rose) to close.
 - **Keyboard Shortcuts:**
@@ -276,10 +297,11 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 ## Known Limitations & Roadmap
 
 - **ASCII-only font:** `src/font.rs` (`DejaVu Sans Mono 10x20`) currently renders ASCII `0x20..=0x7E`; non-ASCII release notes are filtered to ASCII cleanly.
-- **ISO is setup-only:** `build/rust-os-v0.13.0.iso` boots straight into the **Rust OS Setup** installer; to use the desktop you must install to a hard disk (or boot an already-installed disk). Without an installed disk, **Files** / **Editor** fall back to in-memory `RamFS`.
+- **ISO is setup-only:** `build/rust-os-v0.14.0.iso` boots straight into the **Rust OS Setup** installer; to use the desktop you must install to a hard disk (or boot an already-installed disk). Without an installed disk, **Files** / **Editor** fall back to in-memory `RamFS`.
 - **No hardware-validated test suite:** behaviour is verified by building the release kernel; QEMU/VirtualBox runs are still needed to exercise networking, TLS and OTA end to end.
+- **User-space is plumbing-only so far:** the scheduler, ring-3 mode, syscalls, ELF64 loader and fault isolation are implemented and covered by the smoke test, but the desktop GUI and apps still run in ring 0; user programs are currently hand-built test images without a shell or file-backed `exec`.
 - **Future ideas:**
   - `ext2`/exFAT or multi-volume support beyond the single FAT32 system volume.
-  - Preemptive multitasking and user-space (Ring 3) processes.
+  - `exec`/`wait` syscalls and loading user programs from the FAT32 volume, plus an interactive ring-3 shell/utility set.
   - Audio driver (`AC97` / `Intel HDA`).
   - Hardware-accelerated or partial-dirty-region GUI compositing.

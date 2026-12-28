@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.13.0",
-  "name": "Rust OS v0.13.0 (Virtual Memory Manager, Smoke Tests & CI)",
-  "body": "Virtual Memory Manager (Mapper, AddressSpace, huge-page splitting, empty-table reclamation), headless QEMU smoke tests (VMM, DHCP, ping, OTA check/download) and a GitHub Actions CI workflow running UEFI + BIOS smoke tests on every push/PR.",
-  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.13.0-kernel.elf",
+  "tag_name": "v0.14.0",
+  "name": "Rust OS v0.14.0 (Preemptive Multitasking, Ring 3, Syscalls & ELF64 Loader)",
+  "body": "Step 3: preemptive round-robin scheduler with per-task address spaces and kernel stacks, ring-3 user tasks, SYSCALL/SYSRET MSRs with write/exit/yield/getpid/getticks, static ELF64 loader, ring-3 fault isolation, and a smoke test (SMOKE: task PASS) covering two tasks, #PF/#GP kills and a zero frame leak.",
+  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.14.0-kernel.elf",
   "assets": [
     {
-      "name": "rust-os-v0.13.0-kernel.elf",
-      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.13.0-kernel.elf",
-      "sha256": "a83edb469b4dce7daecb7c46cf10cbca80776caf6801cebc1125aa3d13731202",
-      "size": 2158640
+      "name": "rust-os-v0.14.0-kernel.elf",
+      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.14.0-kernel.elf",
+      "sha256": "0fbc527de806afd5c8fac1fbedca7c602ffc1ee3d5c2ea6e8f7f8d951a5f1621",
+      "size": 2185960
     }
   ]
 }
