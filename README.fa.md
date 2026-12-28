@@ -91,6 +91,18 @@ make run-uefi    # اجرا در QEMU با UEFI و شبکه NAT
 make run-bios    # اجرا در QEMU با BIOS و شبکه NAT
 ```
 
+### تست دود خودکار (بدون رابط گرافیکی، در QEMU و CI)
+
+با قرار دادن توکن `smoke=1` در cmdline کرنل، ماژول `src/selftest.rs` پیش از باز شدن GUI این مراحل را اجرا می‌کند: DHCP، پینگ به گیت‌وی، بررسی مانیفست آپدیت و در صورتی که نسخه‌ی جدیدتری معرفی شود دانلود + بررسی SHA-256 + آماده‌سازی ELF در RamFS (در این حالت هرگز روی دیسک نوشته نمی‌شود). نتیجه به‌صورت خطوط `SMOKE:` روی COM1 چاپ و سپس VM خاموش می‌شود.
+
+```bash
+make test-smoke        # UEFI + سرور آپدیت محلی (آفلاین و قطعی)
+make test-smoke-bios   # همان سناریو با BIOS
+make test-smoke-tls    # اختیاری: مانیفست واقعی GitHub روی HTTPS (DNS + TLS)
+```
+
+اسکریپت `scripts/smoke_test.py` از `build/iso_root` یک ISO تست با cmdline برابر `smoke=1 smoke_manifest=<url>` می‌سازد، آن را با شبکه‌ی کاربری QEMU اجرا می‌کند (کارت شبکه با `--nic` قابل انتخاب است) و در صورت نبودن هر نشانگر، شکست یا پایان مهلت، خطا برمی‌گرداند. ورک‌فلو `.github/workflows/ci.yml` این تست‌ها را در هر push/PR روی `main` اجرا می‌کند.
+
 ---
 
 ## ۴. کار با سیستم آپدیت (GitHub HTTPS و سرور محلی)

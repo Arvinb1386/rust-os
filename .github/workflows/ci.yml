@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Build & QEMU smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ISO, QEMU and UEFI tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xorriso mtools qemu-system-x86 ovmf python3
+          test -f /usr/share/OVMF/OVMF_CODE_4M.fd
+
+      - name: Install Rust (stable + x86_64-unknown-none)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch Limine v11 (bootloader files + host tool)
+        run: |
+          git clone https://github.com/limine-bootloader/limine.git --branch=v11.x-binary --depth=1 limine
+          make -C limine
+          ls -la limine/limine limine/BOOTX64.EFI limine/limine-bios.sys
+
+      - name: Smoke test - UEFI + local OTA (DHCP, ping, HTTP, SHA-256, ELF staging)
+        run: python3 scripts/smoke_test.py --mode uefi --timeout 240
+
+      - name: Smoke test - BIOS (reuses the ISO built above)
+        run: python3 scripts/smoke_test.py --mode bios --timeout 240 --skip-build
+
+      - name: Smoke test - TLS against the live GitHub OTA manifest (advisory)
+        continue-on-error: true
+        run: >
+          python3 scripts/smoke_test.py --mode uefi --timeout 240 --skip-build
+          --manifest-url https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/latest.json
+
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: |
+            build/smoke-*.log
+          if-no-files-found: ignore

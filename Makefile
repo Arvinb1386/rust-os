@@ -6,8 +6,10 @@ LIMINE_DIR    := limine
 OVMF_CODE     := /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS_SRC := /usr/share/OVMF/OVMF_VARS_4M.fd
 OVMF_VARS     := build/OVMF_VARS.fd
+PYTHON        ?= python3
+OTA_MANIFEST  := https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/latest.json
 
-.PHONY: all version kernel iso run run-uefi run-bios run-headless clean
+.PHONY: all version kernel iso run run-uefi run-bios run-headless test-smoke test-smoke-bios test-smoke-tls clean
 
 all: iso
 
@@ -69,6 +71,21 @@ run-headless: iso $(OVMF_VARS)
 		-display none \
 		-serial stdio \
 		-no-reboot
+
+# Headless QEMU smoke tests (see scripts/smoke_test.py).
+# Requires: qemu-system-x86_64, xorriso, mtools, python3, OVMF (for UEFI) and limine/.
+# The kernel cmdline `smoke=1` (src/selftest.rs) runs DHCP, ping gateway and an OTA
+# check/download against a local update server, prints SMOKE: markers to COM1 and
+# powers the VM off. Non-zero exit if any marker is missing or failed.
+test-smoke: iso
+	$(PYTHON) scripts/smoke_test.py --mode uefi --skip-build
+
+test-smoke-bios: iso
+	$(PYTHON) scripts/smoke_test.py --mode bios --skip-build
+
+# Advisory: exercises DNS + TLS against the real GitHub raw OTA manifest.
+test-smoke-tls: iso
+	$(PYTHON) scripts/smoke_test.py --mode uefi --skip-build --manifest-url $(OTA_MANIFEST)
 
 clean:
 	cargo clean

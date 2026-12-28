@@ -27,6 +27,7 @@ mod ramfs;
 mod rng;
 mod rtc;
 mod rtl8139;
+mod selftest;
 mod serial;
 mod sysinfo;
 mod tls;
@@ -197,6 +198,7 @@ pub extern "C" fn _start() -> ! {
     // Probe writable hard disks (AHCI SATA + ATA IDE) and mount FAT32 if installed.
     let disks = disk::init(hhdm_offset);
     let mut setup_payload = installer::SetupPayload::empty();
+    let mut smoke_cfg: Option<selftest::SmokeConfig> = None;
     if let Some(exec_resp) = EXECUTABLE_FILE_REQUEST.response()
         && let Some(exec_file) = exec_resp.data.file()
     {
@@ -205,6 +207,7 @@ pub extern "C" fn _start() -> ! {
         if cmdline.contains("setup=1") || exec_file.media_type == 1 {
             setup_payload.is_setup_iso = true;
         }
+        smoke_cfg = selftest::parse_cmdline(cmdline);
     }
     if let Some(mod_resp) = MODULE_REQUEST.response() {
         for m in mod_resp.data.modules() {
@@ -234,6 +237,12 @@ pub extern "C" fn _start() -> ! {
 
     let cpu_vendor = sysinfo::cpu_vendor_string();
     let cpu_brand = sysinfo::cpu_brand_string();
+
+    // Headless diagnostic mode (`smoke=1` on the kernel cmdline): runs DHCP, ping and
+    // OTA checks, prints `SMOKE:` markers to COM1 and powers off without opening the GUI.
+    if let Some(smoke) = smoke_cfg {
+        selftest::run(&smoke, &mut ramfs);
+    }
 
     // Launch straight into the Dark Clay + Glassmorphism desktop!
     gui::run(&mut ramfs, fw, cpu_vendor, &cpu_brand, setup_payload, mounted_vol);

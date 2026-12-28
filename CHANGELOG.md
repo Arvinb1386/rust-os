@@ -3,6 +3,13 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [Unreleased]
+### Added
+- **Headless smoke-test mode and CI (`src/selftest.rs`, `scripts/smoke_test.py`, `Makefile`, `.github/workflows/ci.yml`):**
+  - The kernel cmdline token `smoke=1` runs DHCP, ping to the gateway, an OTA manifest check and (when a newer version is offered) ELF download with SHA-256 verification before the GUI starts, printing `SMOKE:` markers to COM1 and powering the VM off. Optional `smoke_manifest=<url>` and `smoke_ping=<ip>` tokens override the manifest URL and ping target.
+  - `scripts/smoke_test.py` (also exposed as `make test-smoke`, `test-smoke-bios`, `test-smoke-tls`) repacks the ISO with the smoke cmdline, starts the local update server with a synthetic newer release (version 99.0.0), boots QEMU in UEFI or BIOS mode with a selectable NIC and validates the serial markers.
+  - GitHub Actions runs the UEFI and BIOS smoke tests on every push/PR to `main`; the live GitHub TLS manifest check runs as an advisory step.
+
 ## [0.12.0] - 2026-12-28
 ### Fixed
 - **Desktop, Input & Crash Path (`src/gui.rs`, `src/keyboard.rs`, `src/interrupts.rs`, `src/pic.rs`, `src/console.rs`, `src/rng.rs`, `src/main.rs`):**
