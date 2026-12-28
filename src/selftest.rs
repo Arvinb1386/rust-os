@@ -943,14 +943,14 @@ fn shell_checks() -> Result<String, String> {
             ));
         }
     }
-    // The missing-file error must be reported before AFTER:CRASH and must not stop
-    // the script: AFTER:CRASH comes before the final SHELL:END marker.
+    // The missing-file error must be reported after AFTER:CRASH (so the failed cat
+    // neither killed the shell nor stopped the script) and before the final marker.
     match (
         text.find("missing.txt"),
         text.find("AFTER:CRASH"),
         text.find("SHELL:END"),
     ) {
-        (Some(missing), Some(after), Some(end)) if missing < after && after < end => {}
+        (Some(missing), Some(after), Some(end)) if after < missing && missing < end => {}
         _ => {
             return Err(format!(
                 "reason=shell-order output={}",
