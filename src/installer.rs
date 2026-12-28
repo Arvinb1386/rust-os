@@ -14,6 +14,12 @@ pub struct SetupPayload {
     pub bootx64_efi: &'static [u8],
     pub limine_bios_sys: &'static [u8],
     pub limine_hdd_boot: &'static [u8],
+    pub user_sh: &'static [u8],
+    pub user_hello: &'static [u8],
+    pub user_echo: &'static [u8],
+    pub user_cat: &'static [u8],
+    pub user_ls: &'static [u8],
+    pub user_crash: &'static [u8],
 }
 
 impl SetupPayload {
@@ -24,7 +30,25 @@ impl SetupPayload {
             bootx64_efi: &[],
             limine_bios_sys: &[],
             limine_hdd_boot: &[],
+            user_sh: &[],
+            user_hello: &[],
+            user_echo: &[],
+            user_cat: &[],
+            user_ls: &[],
+            user_crash: &[],
         }
+    }
+
+    /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 6] {
+        [
+            ("/bin/sh", self.user_sh),
+            ("/bin/hello", self.user_hello),
+            ("/bin/echo", self.user_echo),
+            ("/bin/cat", self.user_cat),
+            ("/bin/ls", self.user_ls),
+            ("/bin/crash", self.user_crash),
+        ]
     }
 
     pub fn ready(&self) -> bool {
@@ -151,6 +175,25 @@ impl InstallJob {
                 );
                 let _ = disk::flush(self.disk.id);
                 self.stage = 5;
+                InstallState::Installing {
+                    pct: 84,
+                    label: String::from("Installing userland programs (/bin/sh, /bin/ls, ...)..."),
+                }
+            }
+            5 => {
+                let Some(vol) = self.vol.as_ref() else {
+                    return InstallState::Error(String::from("Volume not formatted"));
+                };
+                for (path, bytes) in self.payload.user_bins() {
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = vol.write_file(path, bytes) {
+                        return InstallState::Error(String::from(e));
+                    }
+                }
+                let _ = disk::flush(self.disk.id);
+                self.stage = 6;
                 InstallState::Done {
                     disk_id: self.disk.id,
                     size_mib: self.disk.size_mib,

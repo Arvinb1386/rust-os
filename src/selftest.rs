@@ -24,6 +24,7 @@ use crate::interrupts::{TIMER_HZ, ticks};
 use crate::memory;
 use crate::net::{self, DhcpJob, JobPoll, PingJob};
 use crate::nic;
+use crate::program;
 use crate::ramfs::RamFs;
 use crate::serial;
 use crate::sysinfo;
@@ -845,6 +846,143 @@ fn run_task(t: &mut Tally) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Step 4 checks: exec/spawn/wait, file syscalls and the ring-3 shell running
+// from the boot FAT32 volume
+// ---------------------------------------------------------------------------
+
+/// Shell script run by the first shell check: builtin echo, spawned programs,
+/// file reads/listings, a faulting child followed by a normal command, a failed
+/// open followed by a normal command.
+const SHELL_SCRIPT: &str = "echo SHELL:START; hello; cat /hello.txt; ls /; ls /bin; /bin/echo SPAWN:OK; /bin/crash; echo AFTER:CRASH; cat /missing.txt; echo SHELL:END";
+
+/// Waits until no task is alive (or the deadline passes), kills everything on
+/// timeout and returns the reaped summaries.
+fn wait_all_tasks(timeout_ticks: u64) -> Result<Vec<task::TaskSummary>, String> {
+    let deadline = ticks() + timeout_ticks;
+    let mut timed_out = false;
+    while task::alive() > 0 {
+        if ticks() >= deadline {
+            task::kill_all();
+            timed_out = true;
+            break;
+        }
+        wait_tick();
+    }
+    let summaries = task::reap_finished();
+    if timed_out {
+        return Err(format!("reason=shell-timeout reaped={}", summaries.len()));
+    }
+    Ok(summaries)
+}
+
+/// Runs one \`sh -c <script>\` from the boot volume as a root task and returns the
+/// captured output text. Fails with a reason when the shell did not exit cleanly.
+fn run_sh(script: &str, timeout_ticks: u64) -> Result<String, String> {
+    task::clear_output();
+    program::spawn_path("/bin/sh", &["sh", "-c", script], None)
+        .map_err(|e| format!("reason=spawn-sh error={}", e))?;
+    let summaries = wait_all_tasks(timeout_ticks)?;
+    if summaries.len() != 1 {
+        return Err(format!("reason=shell-reap-count count={}", summaries.len()));
+    }
+    let s = &summaries[0];
+    if let Some(c) = &summaries[0].fault {
+        return Err(format!("reason=shell-fault vector={}", c));
+    }
+    if s.exit_code != 0 {
+        return Err(format!("reason=shell-exit code={}", s.exit_code));
+    }
+    let out = task::output_copy();
+    let text = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=shell-output-not-utf8"))?
+        .into();
+    Ok(text)
+}
+
+fn shell_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let used_before = memory::stats().used_frames;
+
+    // --- Run 1: script with builtins, spawned children, fault and error handling ---
+    let text = run_sh(SHELL_SCRIPT, TIMER_HZ * 30)?;
+    // Directory listings may show short names in either case (LFN vs. NT lowercase
+    // flags), so the needle check is case-insensitive (all needles are ASCII).
+    let text_lc = text.to_ascii_lowercase();
+    let needles = [
+        "shell:start\n",
+        "hello from rust userland",
+        "hello:from:fat32",
+        "bin/\n",
+        "hello.txt\n",
+        "\nsh\n",
+        "\ncrash\n",
+        "spawn:ok\n",
+        "fault vector=14",
+        "after:crash\n",
+        "shell:end",
+    ];
+    for needle in needles {
+        if !text_lc.contains(needle) {
+            return Err(format!(
+                "reason=shell-output-missing needle={} output={}",
+                one_line(needle),
+                one_line(&text)
+            ));
+        }
+    }
+    // The missing-file error must be reported but must not stop the script: the
+    // SHELL:END marker comes after it (checked above), and cat prints its own error.
+    if !text.contains("missing.txt") || text.find("AFTER:CRASH") < text.find("SHELL:END") {
+        return Err(String::from("reason=shell-order"));
+    }
+
+    // --- Run 2: exec replaces the shell with another program ---
+    let text2 = run_sh("exec /bin/echo EXEC:OK", TIMER_HZ * 10)?;
+    if !text2.contains("EXEC:OK") {
+        return Err(format!(
+            "reason=shell-exec-missing output={}",
+            one_line(&text2)
+        ));
+    }
+    if text2.contains("SHELL:") {
+        return Err(String::from("reason=shell-exec-not-replaced"));
+    }
+
+    // --- Run 3: exec of a missing program fails and leaves the shell alive ---
+    let text3 = run_sh("exec /bin/nope; echo STILL:ALIVE", TIMER_HZ * 10)?;
+    if !text3.contains("STILL:ALIVE") {
+        return Err(format!(
+            "reason=shell-bad-exec-missing output={}",
+            one_line(&text3)
+        ));
+    }
+
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=shell-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!(
+        "scripts=3 spawn=ok exec=ok fault=14 wait=ok files=ok leak=0 switches={}",
+        task::switches()
+    ))
+}
+
+fn run_shell(t: &mut Tally) {
+    match shell_checks() {
+        Ok(detail) => t.pass("shell", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("shell", "reason=no-boot-volume");
+        }
+        Err(detail) => t.fail("shell", &one_line(&detail)),
+    }
+}
+
 /// Runs the smoke-test sequence and shuts the machine down; never returns.
 pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     let n = nic::info();
@@ -860,6 +998,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     // CPU-side checks first: they need no network and run before DHCP touches the NIC.
     run_vmm(&mut t);
     run_task(&mut t);
+    run_shell(&mut t);
 
     if let Some(lease) = run_dhcp(&mut t) {
         let target = cfg.ping_target.unwrap_or(lease.gateway);

@@ -305,6 +305,8 @@ extern "C" fn interrupt_dispatch(frame: &mut InterruptFrame) -> *mut InterruptFr
         IRQ_TIMER => {
             TICKS.fetch_add(1, Ordering::Relaxed);
             send_eoi(IRQ_TIMER);
+            // Drain COM1 input into the lock-free ring buffer (interactive shell stdin).
+            crate::serial::poll_rx();
             resume = task::on_timer_tick(frame);
         }
         SYSCALL_VECTOR => {

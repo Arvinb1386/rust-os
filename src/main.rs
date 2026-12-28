@@ -24,6 +24,7 @@ mod nic;
 mod pci;
 mod pcnet;
 mod pic;
+mod program;
 mod ramfs;
 mod rng;
 mod rtc;
@@ -217,10 +218,17 @@ pub extern "C" fn _start() -> ! {
     }
     if let Some(mod_resp) = MODULE_REQUEST.response() {
         for m in mod_resp.data.modules() {
+            let bytes: &'static [u8] = m.bytes();
             match m.cmdline() {
-                "bootx64.efi" => setup_payload.bootx64_efi = m.bytes(),
-                "limine-bios.sys" => setup_payload.limine_bios_sys = m.bytes(),
-                "limine-hdd-boot.bin" => setup_payload.limine_hdd_boot = m.bytes(),
+                "bootx64.efi" => setup_payload.bootx64_efi = bytes,
+                "limine-bios.sys" => setup_payload.limine_bios_sys = bytes,
+                "limine-hdd-boot.bin" => setup_payload.limine_hdd_boot = bytes,
+                "user:sh" => setup_payload.user_sh = bytes,
+                "user:hello" => setup_payload.user_hello = bytes,
+                "user:echo" => setup_payload.user_echo = bytes,
+                "user:cat" => setup_payload.user_cat = bytes,
+                "user:ls" => setup_payload.user_ls = bytes,
+                "user:crash" => setup_payload.user_crash = bytes,
                 _ => {}
             }
         }
@@ -236,6 +244,7 @@ pub extern "C" fn _start() -> ! {
                 "[ OK ] FAT32 mounted on Disk {} ({} MiB)\n",
                 d.id, d.size_mib
             ));
+            program::set_boot_volume(vol.clone());
             mounted_vol = Some(vol);
             break;
         }

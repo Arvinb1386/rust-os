@@ -1,4 +1,5 @@
-//! Preemptive round-robin scheduler and ring-3 task support.
+//! Preemptive round-robin scheduler, ring-3 tasks, process lifecycle and per-task
+//! file descriptors.
 //!
 //! A task is a saved `InterruptFrame` on its private kernel stack plus an
 //! `AddressSpace` (private user half, shared kernel half). Context switches happen by
@@ -8,6 +9,11 @@
 //! The kernel's own context (the boot thread) is not a task: when the timer interrupt
 //! finds a runnable task while the kernel is running, its frame is parked in
 //! `kernel_frame` and restored once no user task is runnable any more.
+//!
+//! Tasks form a simple parent/child tree: `spawn` records the caller as parent, a
+//! parent can block in `wait` until a child exits (or faults), and finished children
+//! stay as zombies until their status is collected. Root tasks (and orphans) are
+//! reaped by the kernel through `reap_finished`.
 
 use core::alloc::Layout;
 use core::arch::asm;
@@ -35,10 +41,17 @@ pub const USER_STACK_BOTTOM: u64 = USER_STACK_TOP - (USER_STACK_PAGES as u64) * 
 /// User RFLAGS: IF = 1 plus the always-set reserved bit 1.
 const USER_RFLAGS: u64 = 0x202;
 /// Size of the kernel-side capture buffer for `write` syscalls.
-pub const OUTPUT_CAPTURE_CAP: usize = 512;
+pub const OUTPUT_CAPTURE_CAP: usize = 2048;
+/// Wait status bit marking an abnormal end (fault); the low bits hold the vector.
+pub const WAIT_FAULT_BIT: u64 = 1 << 63;
+/// Open file descriptors per task (fds 3..=6; 0/1/2 are stdin/stdout/stderr).
+pub const MAX_FILES: usize = 4;
+pub const FIRST_FILE_FD: u64 = 3;
+pub const MAX_ARGS: usize = 16;
+pub const MAX_ARG_LEN: usize = 256;
 
 // --- IRQ-safe spinlock (interrupts are restored to their previous state on unlock) ---
-struct IrqLock<T> {
+pub(crate) struct IrqLock<T> {
     locked: AtomicBool,
     data: UnsafeCell<T>,
 }
@@ -46,14 +59,14 @@ struct IrqLock<T> {
 unsafe impl<T: Send> Sync for IrqLock<T> {}
 
 impl<T> IrqLock<T> {
-    const fn new(data: T) -> Self {
+    pub(crate) const fn new(data: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
             data: UnsafeCell::new(data),
         }
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         let rflags: u64;
         unsafe {
             asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
@@ -83,14 +96,22 @@ enum TaskState {
     Ready,
     /// Currently executing.
     Running,
-    /// Finished (exit syscall, fault, or killed); waiting to be reaped.
+    /// Blocked in `wait` for a child; `saved_rsp` points at its saved frame.
+    Blocked,
+    /// Finished (exit syscall, fault, or killed); waiting to be reaped or collected.
     Exited,
+}
+
+struct OpenFile {
+    data: Vec<u8>,
+    pos: usize,
 }
 
 struct Task {
     id: u32,
     name: &'static str,
     state: TaskState,
+    parent: Option<u32>,
     space: AddressSpace,
     /// Heap block backing the kernel stack (freed on reap).
     kstack: *mut u8,
@@ -99,6 +120,9 @@ struct Task {
     saved_rsp: u64,
     exit_code: i64,
     fault: Option<u64>,
+    /// `Some(pid)` while blocked in `wait`; pid 0 means "any child".
+    waiting_for: Option<u64>,
+    files: [Option<OpenFile>; MAX_FILES],
 }
 
 unsafe impl Send for Task {}
@@ -109,6 +133,16 @@ pub struct TaskSummary {
     pub name: &'static str,
     pub exit_code: i64,
     pub fault: Option<u64>,
+}
+
+/// A fully prepared ring-3 image: loaded address space, mapped stack and argument
+/// block. Built by `program::prepare` and installed by `spawn_image` / `exec_current`.
+pub struct UserImage {
+    pub space: AddressSpace,
+    pub entry: u64,
+    pub user_rsp: u64,
+    pub argc: u64,
+    pub argv: u64,
 }
 
 struct Sched {
@@ -177,27 +211,32 @@ impl Sched {
         t.saved_rsp as *mut InterruptFrame
     }
 
-    /// Called when the current task at `from` has finished (exit or fault). Picks the
-    /// next runnable task, or resumes the parked kernel context.
-    fn leave_finished(&mut self, from: usize) -> *mut InterruptFrame {
+    /// Resumes the parked kernel context, or halts if there is none.
+    fn resume_kernel(&mut self) -> *mut InterruptFrame {
         self.current = None;
-        if let Some(next) = self.pick_next(Some(from)) {
-            self.switches += 1;
-            return self.activate(next);
-        }
         if let Some(kf) = self.kernel_frame.take() {
             unsafe {
                 vmm::write_cr3(self.kernel_cr3);
             }
+            self.switches += 1;
             return kf as *mut InterruptFrame;
         }
-        // Nothing runnable and no parked kernel context: there is nowhere to return to.
         unsafe {
             vmm::write_cr3(self.kernel_cr3);
             loop {
                 asm!("cli; hlt", options(nomem, nostack));
             }
         }
+    }
+
+    /// Called when the current task at `from` has finished (exit or fault). Picks the
+    /// next runnable task, or resumes the parked kernel context.
+    fn leave_finished(&mut self, from: usize) -> *mut InterruptFrame {
+        if let Some(next) = self.pick_next(Some(from)) {
+            self.switches += 1;
+            return self.activate(next);
+        }
+        self.resume_kernel()
     }
 }
 
@@ -217,6 +256,12 @@ fn alloc_kstack() -> Option<(*mut u8, u64)> {
         return None;
     }
     Some((ptr, ptr as u64 + KSTACK_SIZE as u64))
+}
+
+/// Frees every user leaf frame and then the page tables of `space`.
+pub fn cleanup_space(space: AddressSpace) {
+    space.unmap_all();
+    drop(space);
 }
 
 /// Maps the user stack (16 pages, writable, non-executable) into `space`.
@@ -241,40 +286,45 @@ pub fn map_user_stack(space: &AddressSpace) -> Result<(), VmmError> {
     Ok(())
 }
 
-/// Initialises the first `InterruptFrame` of a user task at the top of its kernel stack.
-fn init_user_frame(kstack_top: u64, entry: u64) -> u64 {
-    let frame_addr = (kstack_top - size_of::<InterruptFrame>() as u64) & !0xF;
-    let frame = frame_addr as *mut InterruptFrame;
+/// Builds the first `InterruptFrame` of a user task: entry point, user stack pointer,
+/// and the two argument registers (`rdi` = argc, `rsi` = argv).
+fn make_user_frame(entry: u64, user_rsp: u64, argc: u64, argv: u64) -> InterruptFrame {
     let mut f = InterruptFrame::zeroed();
     f.rip = entry;
     f.cs = USER_CODE_SELECTOR as u64;
     f.rflags = USER_RFLAGS;
-    f.rsp = USER_STACK_TOP;
+    f.rsp = user_rsp;
     f.ss = USER_DATA_SELECTOR as u64;
+    f.rdi = argc;
+    f.rsi = argv;
+    f
+}
+
+/// Writes the initial frame at the top of the kernel stack and returns its address.
+fn init_user_frame(kstack_top: u64, entry: u64, user_rsp: u64, argc: u64, argv: u64) -> u64 {
+    let frame_addr = (kstack_top - size_of::<InterruptFrame>() as u64) & !0xF;
+    let f = make_user_frame(entry, user_rsp, argc, argv);
     unsafe {
-        ptr::write(frame, f);
+        ptr::write(frame_addr as *mut InterruptFrame, f);
     }
     frame_addr
 }
 
-/// Creates a ring-3 task that starts executing at `entry` in `space`.
-///
-/// The user stack is mapped automatically. The task starts `Ready` and runs as soon
-/// as the timer interrupt preempts the kernel (or another task yields/exits).
-pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result<u32, &'static str> {
+/// Creates a ring-3 task from a prepared image. The stack must already be mapped and
+/// arguments placed by the caller (`program::prepare`).
+pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) -> Result<u32, &'static str> {
+    let UserImage { space, entry, user_rsp, argc, argv } = image;
     if entry >= vmm::USER_LIMIT || entry == 0 {
+        cleanup_space(space);
         return Err("bad-entry");
     }
-    // Reject early (before mapping anything) when there is no free slot.
+    // Reject early (before allocating anything) when there is no free slot.
     if !SCHED.with(|s| s.tasks.iter().any(|t| t.is_none())) {
+        cleanup_space(space);
         return Err("no-task-slot");
     }
-    if map_user_stack(&space).is_err() {
-        space.unmap_all();
-        return Err("stack-map-failed");
-    }
     let Some((kstack, kstack_top)) = alloc_kstack() else {
-        space.unmap_all();
+        cleanup_space(space);
         return Err("out-of-memory");
     };
 
@@ -287,17 +337,20 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
         };
         let id = s.next_id;
         s.next_id += 1;
-        let saved_rsp = init_user_frame(kstack_top, entry);
+        let saved_rsp = init_user_frame(kstack_top, entry, user_rsp, argc, argv);
         s.tasks[slot] = Some(Task {
             id,
             name,
             state: TaskState::Ready,
+            parent,
             space: space.take().expect("checked above"),
             kstack,
             kstack_top,
             saved_rsp,
             exit_code: 0,
             fault: None,
+            waiting_for: None,
+            files: [const { None }; MAX_FILES],
         });
         s.active = true;
         Ok(id)
@@ -305,7 +358,7 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
     if result.is_err() {
         // No slot was available after all: give the frames back rather than leaking them.
         if let Some(sp) = space {
-            sp.unmap_all();
+            cleanup_space(sp);
         }
         unsafe {
             let layout = Layout::from_size_align(KSTACK_SIZE, 16).expect("kstack layout");
@@ -315,7 +368,69 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
     result
 }
 
-/// Number of tasks that have not finished yet.
+/// Creates a ring-3 task that starts executing at `entry` in `space` (no arguments,
+/// root task). The user stack is mapped automatically.
+pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result<u32, &'static str> {
+    if entry >= vmm::USER_LIMIT || entry == 0 {
+        cleanup_space(space);
+        return Err("bad-entry");
+    }
+    if map_user_stack(&space).is_err() {
+        cleanup_space(space);
+        return Err("stack-map-failed");
+    }
+    spawn_image(
+        name,
+        UserImage {
+            space,
+            entry,
+            user_rsp: USER_STACK_TOP,
+            argc: 0,
+            argv: 0,
+        },
+        None,
+    )
+}
+
+/// Replaces the calling task's image with a freshly prepared one (`exec` syscall).
+/// The kernel stack stays the same; a new user frame is written in place and CR3 is
+/// switched to the new address space before the old one is torn down.
+pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut InterruptFrame {
+    let fp = frame as *mut InterruptFrame;
+    let UserImage { space, entry, user_rsp, argc, argv } = image;
+    let new_cr3 = space.pml4_phys();
+    let new_frame = make_user_frame(entry, user_rsp, argc, argv);
+
+    let has_current = SCHED.with(|s| s.current.is_some());
+    if !has_current {
+        cleanup_space(space);
+        return fp;
+    }
+
+    SCHED.with(|s| {
+        let i = s.current.expect("checked above");
+        let old = {
+            let t = s.tasks[i].as_mut().expect("current task missing");
+            // Close every file descriptor except stdin/stdout/stderr.
+            for f in t.files.iter_mut() {
+                *f = None;
+            }
+            core::mem::replace(&mut t.space, space)
+        };
+        // Switch to the new address space first: its kernel half is shared, and the
+        // old space can then be torn down safely through the HHDM.
+        unsafe {
+            vmm::write_cr3(new_cr3);
+        }
+        cleanup_space(old);
+        unsafe {
+            ptr::write(fp, new_frame);
+        }
+    });
+    fp
+}
+
+/// Number of tasks that have not finished yet (zombies are counted as finished).
 pub fn alive() -> usize {
     SCHED.with(|s| {
         s.tasks
@@ -386,7 +501,7 @@ pub fn on_timer_tick(frame: &mut InterruptFrame) -> *mut InterruptFrame {
 }
 
 /// Terminates every task that has not finished yet (used on a test timeout). Finished
-/// tasks stay in the list until [`reap_finished`].
+/// tasks stay in the list until `reap_finished`.
 pub fn kill_all() {
     SCHED.with(|s| {
         for t in s.tasks.iter_mut().flatten() {
@@ -396,6 +511,37 @@ pub fn kill_all() {
             }
         }
     });
+}
+
+/// Wait status of a finished task: normal exit code, or `WAIT_FAULT_BIT | vector`.
+fn status_of(t: &Task) -> u64 {
+    match t.fault {
+        Some(v) => WAIT_FAULT_BIT | v,
+        None => t.exit_code as u64,
+    }
+}
+
+/// Wakes `parent_pid` if it is blocked waiting for `child_id` (or for any child) and
+/// stores `status` as the return value in the parent's saved syscall frame.
+fn wake_blocked_parent(s: &mut Sched, parent_pid: u32, child_id: u32, status: u64) {
+    if let Some(p) = s.tasks.iter_mut().flatten().find(|t| t.id == parent_pid) {
+        if p.state == TaskState::Blocked {
+            let matches = match p.waiting_for {
+                Some(0) => true,
+                Some(w) => w == child_id as u64,
+                None => false,
+            };
+            if matches {
+                p.waiting_for = None;
+                p.state = TaskState::Ready;
+                if p.saved_rsp != 0 {
+                    unsafe {
+                        (*(p.saved_rsp as *mut InterruptFrame)).rax = status;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Exception in ring 3: kill the faulting task and schedule the next one.
@@ -410,22 +556,28 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
     } else {
         0
     };
-    let out = SCHED.with(|s| {
+    SCHED.with(|s| {
         let Some(i) = s.current else {
             return fp;
         };
+        let mut child_id = 0u32;
+        let mut parent = None;
         if let Some(t) = s.tasks[i].as_mut() {
             t.fault = Some(vector);
             t.exit_code = -1;
             t.state = TaskState::Exited;
+            child_id = t.id;
+            parent = t.parent;
             serial::_print(core::format_args!(
                 "[USER] task {} ({}) killed: {} vector={} rip={:#x} cr2={:#x}\n",
                 t.id, t.name, exception_name(vector), vector, frame.rip, cr2
             ));
         }
+        if let Some(pid) = parent {
+            wake_blocked_parent(s, pid, child_id, WAIT_FAULT_BIT | vector);
+        }
         s.leave_finished(i)
-    });
-    out
+    })
 }
 
 /// `exit` syscall: terminates the calling task and returns the frame to resume.
@@ -435,9 +587,17 @@ pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFram
         let Some(i) = s.current else {
             return fp;
         };
+        let mut child_id = 0u32;
+        let mut parent = None;
         if let Some(t) = s.tasks[i].as_mut() {
             t.exit_code = code;
+            t.fault = None;
             t.state = TaskState::Exited;
+            child_id = t.id;
+            parent = t.parent;
+        }
+        if let Some(pid) = parent {
+            wake_blocked_parent(s, pid, child_id, code as u64);
         }
         s.leave_finished(i)
     })
@@ -466,32 +626,110 @@ pub fn yield_current(frame: &mut InterruptFrame) -> *mut InterruptFrame {
     })
 }
 
-/// Reaps all finished tasks (frees their user frames, page tables and kernel stacks)
-/// and returns their summaries. Must be called from the kernel context.
+/// Frees a finished task's user frames, page tables, kernel stack and open files.
+fn destroy_task(t: Task) -> TaskSummary {
+    let summary = TaskSummary {
+        id: t.id,
+        name: t.name,
+        exit_code: t.exit_code,
+        fault: t.fault,
+    };
+    t.space.unmap_all();
+    let kstack = t.kstack;
+    drop(t);
+    unsafe {
+        let layout = Layout::from_size_align(KSTACK_SIZE, 16).expect("kstack layout");
+        dealloc(kstack, layout);
+    }
+    summary
+}
+
+/// `wait` syscall: collects a finished child (`pid` = 0 waits for any child). If the
+/// child is still running the caller blocks and is woken with the status in `rax`.
+/// Returns `u64::MAX` when there is no matching child.
+pub fn wait_current(pid: u64, frame: &mut InterruptFrame) -> *mut InterruptFrame {
+    let fp = frame as *mut InterruptFrame;
+    SCHED.with(|s| {
+        let Some(i) = s.current else {
+            frame.rax = u64::MAX;
+            frame.rcx = 0;
+            return fp;
+        };
+        let Some(parent_id) = s.tasks[i].as_ref().map(|t| t.id) else {
+            frame.rax = u64::MAX;
+            frame.rcx = 0;
+            return fp;
+        };
+        if pid == u64::MAX {
+            frame.rax = u64::MAX;
+            frame.rcx = 0;
+            return fp;
+        }
+        let found = (0..MAX_TASKS).find(|&j| {
+            s.tasks[j]
+                .as_ref()
+                .map(|t| t.parent == Some(parent_id) && (pid == 0 || t.id as u64 == pid))
+                .unwrap_or(false)
+        });
+        let Some(j) = found else {
+            frame.rax = u64::MAX;
+            frame.rcx = 0;
+            return fp;
+        };
+        if s.tasks[j].as_ref().map(|t| t.state) == Some(TaskState::Exited) {
+            // The child is a zombie: collect its status and release its resources.
+            let child = s.tasks[j].take().expect("checked above");
+            let status = status_of(&child);
+            let _ = destroy_task(child);
+            frame.rax = status;
+            frame.rcx = 0;
+            return fp;
+        }
+        // Still running (or blocked): park the parent until the child finishes.
+        if let Some(t) = s.tasks[i].as_mut() {
+            t.saved_rsp = fp as u64;
+            t.waiting_for = Some(pid);
+            t.state = TaskState::Blocked;
+        }
+        s.current = None;
+        if let Some(next) = s.pick_next(Some(i)) {
+            s.switches += 1;
+            return s.activate(next);
+        }
+        s.resume_kernel()
+    })
+}
+
+/// Reaps finished root tasks and orphans (frees their user frames, page tables and
+/// kernel stacks) and returns their summaries. Zombies that still have a live parent
+/// stay until the parent collects them with `wait`. Must be called from the kernel
+/// context.
 pub fn reap_finished() -> Vec<TaskSummary> {
     SCHED.with(|s| {
+        // Any finished task releases its children to the kernel (they become orphans).
+        for i in 0..MAX_TASKS {
+            let exited = matches!(s.tasks[i].as_ref(), Some(t) if t.state == TaskState::Exited);
+            if !exited {
+                continue;
+            }
+            let pid = s.tasks[i].as_ref().expect("checked above").id;
+            for c in s.tasks.iter_mut().flatten() {
+                if c.parent == Some(pid) {
+                    c.parent = None;
+                }
+            }
+        }
         let mut out = Vec::new();
         for slot in s.tasks.iter_mut() {
-            let done = matches!(slot, Some(t) if t.state == TaskState::Exited);
-            if !done {
+            let reapable = matches!(slot, Some(t) if t.state == TaskState::Exited && t.parent.is_none());
+            if !reapable {
                 continue;
             }
             let t = slot.take().expect("checked above");
-            // Free every user leaf frame, then the page tables (AddressSpace::drop).
-            t.space.unmap_all();
-            let summary = TaskSummary {
-                id: t.id,
-                name: t.name,
-                exit_code: t.exit_code,
-                fault: t.fault,
-            };
-            let kstack = t.kstack;
-            drop(t);
-            unsafe {
-                let layout = Layout::from_size_align(KSTACK_SIZE, 16).expect("kstack layout");
-                dealloc(kstack, layout);
-            }
-            out.push(summary);
+            out.push(destroy_task(t));
+        }
+        if s.tasks.iter().all(|t| t.is_none()) {
+            s.current = None;
         }
         out
     })
@@ -551,7 +789,119 @@ pub fn copy_from_current(src: u64, dst: &mut [u8]) -> bool {
     })
 }
 
-/// Appends syscall `write` output to the kernel capture buffer (first 512 bytes).
+/// Copies `src` into the calling task's user-space `dst`. The target must be mapped,
+/// user-accessible and writable in every page spanned by the range.
+pub fn copy_to_current(dst: u64, src: &[u8]) -> bool {
+    if src.is_empty() {
+        return true;
+    }
+    let Some(end) = dst.checked_add(src.len() as u64) else {
+        return false;
+    };
+    if end > vmm::USER_LIMIT {
+        return false;
+    }
+    let hhdm = memory::hhdm_offset();
+    SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_ref()) else {
+            return false;
+        };
+        let mut done = 0usize;
+        let mut addr = dst;
+        while done < src.len() {
+            let Some(tr) = t.space.translate(addr) else {
+                return false;
+            };
+            if !tr.is_user() || !tr.is_writable() {
+                return false;
+            }
+            let page_off = (addr & (vmm::PAGE - 1)) as usize;
+            let chunk = (vmm::PAGE as usize - page_off).min(src.len() - done);
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr().add(done), (hhdm + tr.phys) as *mut u8, chunk);
+            }
+            done += chunk;
+            addr += chunk as u64;
+        }
+        true
+    })
+}
+
+// --- Per-task file descriptors (fds 3..=6; 0/1/2 are handled by the syscall layer) ---
+
+/// `open` syscall: loads `path` from the boot FAT32 volume into a new file descriptor.
+pub fn open_current(path: &str) -> u64 {
+    let Ok(data) = crate::program::read_file(path) else {
+        return u64::MAX;
+    };
+    SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
+            return u64::MAX;
+        };
+        let Some(slot) = t.files.iter().position(|f| f.is_none()) else {
+            return u64::MAX;
+        };
+        t.files[slot] = Some(OpenFile { data, pos: 0 });
+        FIRST_FILE_FD + slot as u64
+    })
+}
+
+/// `read` syscall for file descriptors: copies up to 1024 bytes from `fd` into the
+/// calling task's buffer. Returns 0 at end of file and `u64::MAX` on a bad descriptor.
+pub fn read_current(fd: u64, buf: u64, len: u64) -> u64 {
+    if fd < FIRST_FILE_FD || len == 0 {
+        return if fd < FIRST_FILE_FD { u64::MAX } else { 0 };
+    }
+    let idx = (fd - FIRST_FILE_FD) as usize;
+    if idx >= MAX_FILES {
+        return u64::MAX;
+    }
+    let want = (len as usize).min(1024);
+    let chunk = SCHED.with(|s| {
+        let t = s.current.and_then(|i| s.tasks[i].as_mut())?;
+        let f = t.files[idx].as_mut()?;
+        if f.pos >= f.data.len() {
+            return Some(Vec::new());
+        }
+        let n = want.min(f.data.len() - f.pos);
+        let v = f.data[f.pos..f.pos + n].to_vec();
+        f.pos += n;
+        Some(v)
+    });
+    match chunk {
+        None => u64::MAX,
+        Some(v) => {
+            if copy_to_current(buf, &v) {
+                v.len() as u64
+            } else {
+                u64::MAX
+            }
+        }
+    }
+}
+
+/// `close` syscall for file descriptors.
+pub fn close_current(fd: u64) -> u64 {
+    if fd < FIRST_FILE_FD {
+        return u64::MAX;
+    }
+    let idx = (fd - FIRST_FILE_FD) as usize;
+    if idx >= MAX_FILES {
+        return u64::MAX;
+    }
+    SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
+            return u64::MAX;
+        };
+        if t.files[idx].take().is_some() {
+            0
+        } else {
+            u64::MAX
+        }
+    })
+}
+
+/// Appends syscall `write` output to the kernel capture buffer.
 pub fn capture_output(bytes: &[u8]) {
     SCHED.with(|s| {
         let room = OUTPUT_CAPTURE_CAP.saturating_sub(s.output_len);

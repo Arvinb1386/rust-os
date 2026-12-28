@@ -2,3 +2,4 @@
 /build
 /limine
 __pycache__/
+userland/target/

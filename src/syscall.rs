@@ -1,20 +1,34 @@
 //! System call layer: the `syscall` instruction entry trampoline and kernel handlers.
 //!
 //! ABI (registers, modelled after Linux x86_64):
-//!   rax = syscall number; rdi, rsi, rdx = arguments; return value in rax.
+//!   rax = syscall number; rdi, rsi, rdx, r10 = arguments; return value in rax.
 //!   rcx and r11 are clobbered by `syscall` (they carry user RIP/RFLAGS).
 //!
 //! Syscalls:
-//!   1  write(fd, buf, len)  -> bytes written (fd 1/2 -> COM1 serial + capture buffer)
-//!   2  exit(code)           -> terminates the calling task (does not return)
-//!   3  yield()              -> gives the rest of the time slice to the next task
-//!   4  getpid()             -> task id
-//!   5  getticks()           -> timer ticks since boot
+//!   1  write(fd, buf, len)                 -> bytes written (fd 1/2 -> COM1 + capture)
+//!   2  exit(code)                          -> terminates the calling task
+//!   3  yield()                             -> gives the rest of the slice to the next task
+//!   4  getpid()                            -> task id
+//!   5  getticks()                          -> timer ticks since boot
+//!   6  exec(path, len, argv, argc)         -> replaces the caller with `path` (no return on success)
+//!   7  spawn(path, len, argv, argc)        -> child pid, or u64::MAX on error
+//!   8  wait(pid)                           -> exit status (pid 0 = any child), u64::MAX if none
+//!   9  open(path, len, flags)              -> fd (>= 3), or u64::MAX
+//!   10 read(fd, buf, len)                  -> bytes read (fd 0 = COM1 input)
+//!   11 close(fd)                           -> 0 or u64::MAX
+//!   12 readdir(path, len, buf, cap)        -> newline-separated listing bytes, u64::MAX on error
+//!
+//! `argv` is an array of `{ ptr: u64, len: u64 }` entries in user memory. Wait status is
+//! the exit code, or `WAIT_FAULT_BIT | vector` when the child was killed by a fault.
 
 use core::arch::global_asm;
 
+use alloc::string::String;
+use alloc::vec::Vec;
+
 use crate::gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::interrupts::ticks;
+use crate::program;
 use crate::serial;
 use crate::task;
 
@@ -23,6 +37,13 @@ pub const SYS_EXIT: u64 = 2;
 pub const SYS_YIELD: u64 = 3;
 pub const SYS_GETPID: u64 = 4;
 pub const SYS_GETTICKS: u64 = 5;
+pub const SYS_EXEC: u64 = 6;
+pub const SYS_SPAWN: u64 = 7;
+pub const SYS_WAIT: u64 = 8;
+pub const SYS_OPEN: u64 = 9;
+pub const SYS_READ: u64 = 10;
+pub const SYS_CLOSE: u64 = 11;
+pub const SYS_READDIR: u64 = 12;
 
 /// User RSP captured at `syscall` entry (single CPU, interrupts are off until it is saved).
 #[unsafe(no_mangle)]
@@ -99,14 +120,15 @@ global_asm!(
 
 /// Dispatches a syscall frame (vector 0x80) and returns the frame to resume.
 ///
-/// Usually the same frame (the syscall returns to its caller); `exit` and `yield`
-/// hand back the frame of another task.
+/// Usually the same frame (the syscall returns to its caller); `exit`, `wait`, `yield`
+/// and `exec` hand back a different frame (or a rewritten one).
 pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::interrupts::InterruptFrame {
     let me = frame as *mut crate::interrupts::InterruptFrame;
     let number = frame.rax;
     let a0 = frame.rdi;
     let a1 = frame.rsi;
     let a2 = frame.rdx;
+    let a3 = frame.r10;
 
     let ret: u64 = match number {
         SYS_WRITE => sys_write(a0, a1, a2),
@@ -119,12 +141,147 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         }
         SYS_GETPID => task::current_id() as u64,
         SYS_GETTICKS => ticks(),
+        SYS_EXEC => {
+            let Ok((path, args)) = read_call_args(a0, a1, a2, a3) else {
+                frame.rax = u64::MAX;
+                frame.rcx = 0;
+                return me;
+            };
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            match program::exec_path(&path, &refs, frame) {
+                Ok(next) => return next,
+                Err(_) => {
+                    frame.rax = u64::MAX;
+                    frame.rcx = 0;
+                    return me;
+                }
+            }
+        }
+        SYS_SPAWN => match read_call_args(a0, a1, a2, a3) {
+            Ok((path, args)) => {
+                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                match program::spawn_path(&path, &refs, Some(task::current_id())) {
+                    Ok(pid) => pid as u64,
+                    Err(_) => u64::MAX,
+                }
+            }
+            Err(_) => u64::MAX,
+        },
+        SYS_WAIT => {
+            return task::wait_current(a0, frame);
+        }
+        SYS_OPEN => match read_user_path(a0, a1) {
+            Ok(path) => task::open_current(&path),
+            Err(_) => u64::MAX,
+        },
+        SYS_READ => sys_read(a0, a1, a2),
+        SYS_CLOSE => task::close_current(a0),
+        SYS_READDIR => sys_readdir(a0, a1, a2, a3),
         _ => u64::MAX, // ENOSYS
     };
 
     frame.rax = ret;
     frame.rcx = 0; // rcx/r11 are clobbered by the syscall instruction anyway
     me
+}
+
+/// Copies a user-space path (pointer + length) into a kernel `String`.
+fn read_user_path(ptr: u64, len: u64) -> Result<String, &'static str> {
+    let len = len as usize;
+    if len == 0 || len > 255 {
+        return Err("bad-path-len");
+    }
+    let mut raw = [0u8; 255];
+    if !task::copy_from_current(ptr, &mut raw[..len]) {
+        return Err("bad-path-ptr");
+    }
+    let s = core::str::from_utf8(&raw[..len]).map_err(|_| "bad-path-utf8")?;
+    if !s.starts_with('/') || s.contains('\0') {
+        return Err("bad-path");
+    }
+    Ok(String::from(s))
+}
+
+/// Copies a user-space argv array (`argc` entries of `{ ptr: u64, len: u64 }`).
+fn read_user_argv(argv_ptr: u64, argc: u64) -> Result<Vec<String>, &'static str> {
+    let argc = argc as usize;
+    if argc == 0 {
+        return Ok(Vec::new());
+    }
+    if argc > task::MAX_ARGS || argv_ptr == 0 {
+        return Err("bad-argc");
+    }
+    let mut out = Vec::with_capacity(argc);
+    for i in 0..argc {
+        let addr = argv_ptr
+            .checked_add((i * 16) as u64)
+            .ok_or("bad-argv-ptr")?;
+        let mut ent = [0u8; 16];
+        if !task::copy_from_current(addr, &mut ent) {
+            return Err("bad-argv-ptr");
+        }
+        let p = u64::from_le_bytes(ent[0..8].try_into().unwrap());
+        let l = u64::from_le_bytes(ent[8..16].try_into().unwrap()) as usize;
+        if l > task::MAX_ARG_LEN {
+            return Err("arg-too-long");
+        }
+        let mut raw = [0u8; task::MAX_ARG_LEN];
+        if !task::copy_from_current(p, &mut raw[..l]) {
+            return Err("bad-arg-ptr");
+        }
+        let s = core::str::from_utf8(&raw[..l]).map_err(|_| "bad-arg-utf8")?;
+        out.push(String::from(s));
+    }
+    Ok(out)
+}
+
+fn read_call_args(path_ptr: u64, path_len: u64, argv_ptr: u64, argc: u64) -> Result<(String, Vec<String>), &'static str> {
+    let path = read_user_path(path_ptr, path_len)?;
+    let args = read_user_argv(argv_ptr, argc)?;
+    Ok((path, args))
+}
+
+/// `read` syscall: fd 0 drains COM1 input, fds >= 3 read from files opened with `open`.
+fn sys_read(fd: u64, buf: u64, len: u64) -> u64 {
+    if fd == 0 {
+        if len == 0 {
+            return 0;
+        }
+        let want = (len as usize).min(256);
+        let mut tmp = [0u8; 256];
+        let n = serial::read_input(&mut tmp[..want]);
+        if n == 0 {
+            return 0;
+        }
+        return if task::copy_to_current(buf, &tmp[..n]) {
+            n as u64
+        } else {
+            u64::MAX
+        };
+    }
+    if fd == 1 || fd == 2 {
+        return u64::MAX;
+    }
+    task::read_current(fd, buf, len)
+}
+
+/// `readdir` syscall: copies a newline-separated directory listing into the user buffer.
+fn sys_readdir(path_ptr: u64, path_len: u64, buf: u64, cap: u64) -> u64 {
+    let Ok(path) = read_user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let Ok(text) = program::list_dir_text(&path) else {
+        return u64::MAX;
+    };
+    let bytes = text.as_bytes();
+    let mut n = bytes.len().min(cap.min(4096) as usize);
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    if !task::copy_to_current(buf, &bytes[..n]) {
+        return u64::MAX;
+    }
+    n as u64
 }
 
 /// `write(fd, buf, len)`: copies up to 128 bytes from the calling task's buffer to COM1

@@ -385,7 +385,7 @@ impl Fat32Volume {
                     lfn_parts.clear();
                     full
                 } else {
-                    decode_short_name(&ent[0..11])
+                    decode_short_name_cased(&ent[0..11], ent[12])
                 };
                 let hi = read_u16(ent, 20) as u32;
                 let lo = read_u16(ent, 26) as u32;
@@ -706,6 +706,28 @@ fn decode_short_name(raw: &[u8]) -> String {
     } else {
         format!("{}.{}", name, ext)
     }
+}
+
+/// Decodes an 8.3 short name honouring the NT lowercase flags in the entry's
+/// reserved byte 12 (bit 3 = lowercase base name, bit 4 = lowercase extension).
+fn decode_short_name_cased(raw: &[u8], flags: u8) -> String {
+    let name = core::str::from_utf8(&raw[0..8]).unwrap_or("").trim_end();
+    let ext = core::str::from_utf8(&raw[8..11]).unwrap_or("").trim_end();
+    let mut out = String::new();
+    if flags & 0x08 != 0 {
+        out.push_str(&name.to_ascii_lowercase());
+    } else {
+        out.push_str(name);
+    }
+    if !ext.is_empty() {
+        out.push('.');
+        if flags & 0x10 != 0 {
+            out.push_str(&ext.to_ascii_lowercase());
+        } else {
+            out.push_str(ext);
+        }
+    }
+    out
 }
 
 fn decode_lfn_entry(ent: &[u8]) -> String {

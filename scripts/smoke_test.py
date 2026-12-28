@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -34,6 +35,13 @@ BUILD = ROOT / "build"
 KERNEL_ELF = ROOT / "target" / "x86_64-unknown-none" / "release" / "kernel"
 UPDATE_SERVER = ROOT / "scripts" / "update_server.py"
 LOCAL_TEST_VERSION = "99.0.0"
+
+# Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
+# the shell checks (src/selftest.rs, `run_shell`).
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash"]
+SMOKE_DISK_MIB = 64
+SMOKE_PART_START = 2048  # LBA, 1 MiB
+SMOKE_HELLO_TEXT = "HELLO:FROM:FAT32\n"
 
 NIC_DEVICES = {
     "e1000": "e1000",
@@ -85,6 +93,52 @@ def build_iso_root(skip_build: bool) -> Path:
     if not (iso_root / "boot" / "kernel").is_file():
         die("build/iso_root is missing; run without --skip-build (needs make iso tooling)")
     return iso_root
+
+
+def make_smoke_disk(iso_root: Path) -> Path:
+    """Builds build/smoke-disk.img: a raw 64 MiB disk with an MBR (one active FAT32 LBA
+    partition at LBA 2048) whose filesystem holds /bin/{sh,hello,echo,cat,ls,crash}
+    copied from build/iso_root/boot/bin plus /hello.txt. The kernel mounts it as the
+    boot volume, so the shell checks load and run real ELFs from FAT32."""
+    bins_dir = iso_root / "boot" / "bin"
+    missing = [b for b in USER_BINS if not (bins_dir / b).is_file()]
+    if missing:
+        die(
+            f"userland binaries missing from build/iso_root/boot/bin: {', '.join(missing)} "
+            "(rebuild with 'make iso')"
+        )
+    mformat = require_tool("mformat", "install mtools (Ubuntu: apt-get install mtools)")
+    mmd = require_tool("mmd", "install mtools")
+    mcopy = require_tool("mcopy", "install mtools")
+
+    disk = BUILD / "smoke-disk.img"
+    if disk.exists():
+        disk.unlink()
+    total_sectors = SMOKE_DISK_MIB * 1024 * 1024 // 512
+    part_sectors = total_sectors - SMOKE_PART_START
+    with open(disk, "wb") as f:
+        f.truncate(SMOKE_DISK_MIB * 1024 * 1024)
+        mbr = bytearray(512)
+        # Partition 1: bootable, type 0x0C (FAT32 LBA), LBA 2048 .. end of disk.
+        mbr[0x1BE:0x1CE] = struct.pack(
+            "<B3sB3sII", 0x80, b"\xfe\xff\xff", 0x0C, b"\xfe\xff\xff",
+            SMOKE_PART_START, part_sectors,
+        )
+        mbr[0x1FE:0x200] = b"\x55\xaa"
+        f.seek(0)
+        f.write(mbr)
+
+    # mtools address: disk image + byte offset of the partition (1 MiB).
+    addr = f"{disk}@@{SMOKE_PART_START * 512}"
+    run_checked([mformat, "-i", addr, "-F", "::"])
+    run_checked([mmd, "-i", addr, "::/bin"])
+    for b in USER_BINS:
+        run_checked([mcopy, "-i", addr, str(bins_dir / b), f"::/bin/{b}"])
+    hello = BUILD / "smoke-hello.txt"
+    hello.write_text(SMOKE_HELLO_TEXT, encoding="ascii", newline="\n")
+    run_checked([mcopy, "-i", addr, str(hello), "::/hello.txt"])
+    print(f"smoke disk: {disk.relative_to(ROOT)} ({SMOKE_DISK_MIB} MiB, FAT32 @ LBA {SMOKE_PART_START})")
+    return disk
 
 
 def make_smoke_iso(iso_root: Path, cmdline_extra: str, version: str) -> Path:
@@ -190,7 +244,7 @@ def find_ovmf(code_override: str | None, vars_override: str | None) -> tuple[str
     )
 
 
-def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str) -> list[str]:
+def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: Path) -> list[str]:
     qemu = args.qemu or shutil.which("qemu-system-x86_64")
     if not qemu:
         die("qemu-system-x86_64 not found on PATH (install qemu-system-x86 or pass --qemu)")
@@ -225,6 +279,11 @@ def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str) -> list
         ]
 
     cmd += ["-cdrom", str(iso.relative_to(ROOT))]
+    # Boot volume for the shell checks: a SATA/IDE hard disk on the q35 AHCI controller.
+    cmd += [
+        "-drive", f"file={disk.relative_to(ROOT)},format=raw,if=none,id=smokedisk",
+        "-device", "ide-hd,drive=smokedisk,bus=ide.0",
+    ]
     return cmd
 
 
@@ -254,7 +313,7 @@ def analyze(log_text: str, expect_download: bool) -> tuple[list[str], list[str]]
     if not any("SMOKE: START" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: START' (smoke ISO did not reach the self-test)")
 
-    for name in ("vmm", "task", "dhcp", "ping", "update_check"):
+    for name in ("vmm", "task", "shell", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
@@ -273,7 +332,7 @@ def analyze(log_text: str, expect_download: bool) -> tuple[list[str], list[str]]
         passed, failed = int(m.group(1)), int(m.group(2))
         if failed != 0:
             problems.append(f"kernel reported fail={failed}")
-        minimum = 6 if expect_download else 5
+        minimum = 7 if expect_download else 6
         if passed < minimum:
             problems.append(f"kernel reported only pass={passed} (expected >= {minimum})")
 
@@ -319,7 +378,8 @@ def main() -> int:
             if stale.exists():
                 stale.unlink()
 
-        cmd = build_qemu_cmd(args, iso, serial_rel)
+        disk = make_smoke_disk(iso_root)
+        cmd = build_qemu_cmd(args, iso, serial_rel, disk)
         timed_out = run_qemu(cmd, qemu_log, args.timeout)
 
         text = serial_log.read_text(encoding="utf-8", errors="replace") if serial_log.exists() else ""

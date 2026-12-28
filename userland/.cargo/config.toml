@@ -1,0 +1,5 @@
+# The parent directory (kernel) has its own .cargo/config.toml whose rustflags would
+# leak into userland, so the userland link flags are passed through RUSTFLAGS by the
+# top-level Makefile (see the `userland` target).
+[build]
+target = "x86_64-unknown-none"
