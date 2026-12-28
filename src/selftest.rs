@@ -943,10 +943,20 @@ fn shell_checks() -> Result<String, String> {
             ));
         }
     }
-    // The missing-file error must be reported but must not stop the script: the
-    // SHELL:END marker comes after it (checked above), and cat prints its own error.
-    if !text.contains("missing.txt") || text.find("AFTER:CRASH") < text.find("SHELL:END") {
-        return Err(String::from("reason=shell-order"));
+    // The missing-file error must be reported before AFTER:CRASH and must not stop
+    // the script: AFTER:CRASH comes before the final SHELL:END marker.
+    match (
+        text.find("missing.txt"),
+        text.find("AFTER:CRASH"),
+        text.find("SHELL:END"),
+    ) {
+        (Some(missing), Some(after), Some(end)) if missing < after && after < end => {}
+        _ => {
+            return Err(format!(
+                "reason=shell-order output={}",
+                one_line(&text)
+            ));
+        }
     }
 
     // --- Run 2: exec replaces the shell with another program ---
