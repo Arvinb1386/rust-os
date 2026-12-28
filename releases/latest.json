@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.14.0",
-  "name": "Rust OS v0.14.0 (Preemptive Multitasking, Ring 3, Syscalls & ELF64 Loader)",
-  "body": "Step 3: preemptive round-robin scheduler with per-task address spaces and kernel stacks, ring-3 user tasks, SYSCALL/SYSRET MSRs with write/exit/yield/getpid/getticks, static ELF64 loader, ring-3 fault isolation, and a smoke test (SMOKE: task PASS) covering two tasks, #PF/#GP kills and a zero frame leak.",
-  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.14.0-kernel.elf",
+  "tag_name": "v0.15.0",
+  "name": "Rust OS v0.15.0 (exec/wait, FAT32 Program Loading & Ring-3 Shell)",
+  "body": "Step 4: parent/child process tracking with wait and collected zombies, exec/spawn/wait + open/read/close/readdir syscalls, ELF loading from the FAT32 boot volume with argc/argv, COM1 input ring, a separate no_std Ring-3 userland crate (sh, hello, echo, cat, ls, crash) bundled in the Setup ISO and installed to /bin/*, and a smoke test (SMOKE: shell PASS) running three shell scripts from a FAT32 smoke disk with zero leaked frames.",
+  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.0-kernel.elf",
   "assets": [
     {
-      "name": "rust-os-v0.14.0-kernel.elf",
-      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.14.0-kernel.elf",
-      "sha256": "0fbc527de806afd5c8fac1fbedca7c602ffc1ee3d5c2ea6e8f7f8d951a5f1621",
-      "size": 2185960
+      "name": "rust-os-v0.15.0-kernel.elf",
+      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.0-kernel.elf",
+      "sha256": "fb0b436e620b9ba6ebc140a6290d8c4ad3dfd85c27c5e5ed916d95d63bdfe71f",
+      "size": 2223216
     }
   ]
 }
