@@ -122,6 +122,9 @@ struct Task {
     fault: Option<u64>,
     /// `Some(pid)` while blocked in `wait`; pid 0 means "any child".
     waiting_for: Option<u64>,
+    /// A finished child whose status was already delivered to its waiting parent.
+    /// It is freed by `reap_collected` once the CPU is no longer on its kernel stack.
+    collected: bool,
     files: [Option<OpenFile>; MAX_FILES],
 }
 
@@ -238,6 +241,18 @@ impl Sched {
         }
         self.resume_kernel()
     }
+
+    /// Frees finished children whose exit status was already delivered to their
+    /// waiting parent. Safe to call whenever the calling context is not one of those
+    /// children (their kernel stacks are no longer in use).
+    fn reap_collected(&mut self) {
+        for slot in self.tasks.iter_mut() {
+            if matches!(slot, Some(t) if t.collected) {
+                let t = slot.take().expect("checked above");
+                let _ = destroy_task(t);
+            }
+        }
+    }
 }
 
 static SCHED: IrqLock<Sched> = IrqLock::new(Sched::new());
@@ -318,8 +333,12 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
         cleanup_space(space);
         return Err("bad-entry");
     }
-    // Reject early (before allocating anything) when there is no free slot.
-    if !SCHED.with(|s| s.tasks.iter().any(|t| t.is_none())) {
+    // Reject early (before allocating anything) when there is no free slot; collected
+    // zombies from earlier `wait` calls are freed first so their slots can be reused.
+    if !SCHED.with(|s| {
+        s.reap_collected();
+        s.tasks.iter().any(|t| t.is_none())
+    }) {
         cleanup_space(space);
         return Err("no-task-slot");
     }
@@ -350,6 +369,7 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
             exit_code: 0,
             fault: None,
             waiting_for: None,
+            collected: false,
             files: [const { None }; MAX_FILES],
         });
         s.active = true;
@@ -450,6 +470,7 @@ pub fn on_timer_tick(frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     let due_for_kernel = crate::interrupts::ticks() % KERNEL_SLICE_TICKS == 0;
     SCHED.with(|s| {
+        s.reap_collected();
         if !s.active {
             return fp;
         }
@@ -522,8 +543,10 @@ fn status_of(t: &Task) -> u64 {
 }
 
 /// Wakes `parent_pid` if it is blocked waiting for `child_id` (or for any child) and
-/// stores `status` as the return value in the parent's saved syscall frame.
-fn wake_blocked_parent(s: &mut Sched, parent_pid: u32, child_id: u32, status: u64) {
+/// stores `status` as the return value in the parent's saved syscall frame. Returns
+/// true when the parent was woken, i.e. the child's status has been collected.
+fn wake_blocked_parent(s: &mut Sched, parent_pid: u32, child_id: u32, status: u64) -> bool {
+    let mut woke = false;
     if let Some(p) = s.tasks.iter_mut().flatten().find(|t| t.id == parent_pid) {
         if p.state == TaskState::Blocked {
             let matches = match p.waiting_for {
@@ -539,9 +562,11 @@ fn wake_blocked_parent(s: &mut Sched, parent_pid: u32, child_id: u32, status: u6
                         (*(p.saved_rsp as *mut InterruptFrame)).rax = status;
                     }
                 }
+                woke = true;
             }
         }
     }
+    woke
 }
 
 /// Exception in ring 3: kill the faulting task and schedule the next one.
@@ -557,6 +582,7 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
         0
     };
     SCHED.with(|s| {
+        s.reap_collected();
         let Some(i) = s.current else {
             return fp;
         };
@@ -573,8 +599,14 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
                 t.id, t.name, exception_name(vector), vector, frame.rip, cr2
             ));
         }
-        if let Some(pid) = parent {
-            wake_blocked_parent(s, pid, child_id, WAIT_FAULT_BIT | vector);
+        if let Some(pid) = parent
+            && wake_blocked_parent(s, pid, child_id, WAIT_FAULT_BIT | vector)
+            && let Some(t) = s.tasks[i].as_mut()
+        {
+            // The blocked parent got the fault status: this zombie is collected and
+            // will be freed by the next `reap_collected` (never from here, since this
+            // task is still running on its own kernel stack).
+            t.collected = true;
         }
         s.leave_finished(i)
     })
@@ -584,6 +616,7 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
 pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     SCHED.with(|s| {
+        s.reap_collected();
         let Some(i) = s.current else {
             return fp;
         };
@@ -596,8 +629,11 @@ pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFram
             child_id = t.id;
             parent = t.parent;
         }
-        if let Some(pid) = parent {
-            wake_blocked_parent(s, pid, child_id, code as u64);
+        if let Some(pid) = parent
+            && wake_blocked_parent(s, pid, child_id, code as u64)
+            && let Some(t) = s.tasks[i].as_mut()
+        {
+            t.collected = true;
         }
         s.leave_finished(i)
     })
@@ -607,6 +643,7 @@ pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFram
 pub fn yield_current(frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     SCHED.with(|s| {
+        s.reap_collected();
         let Some(i) = s.current else {
             return fp;
         };
@@ -650,6 +687,7 @@ fn destroy_task(t: Task) -> TaskSummary {
 pub fn wait_current(pid: u64, frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     SCHED.with(|s| {
+        s.reap_collected();
         let Some(i) = s.current else {
             frame.rax = u64::MAX;
             frame.rcx = 0;
@@ -706,6 +744,9 @@ pub fn wait_current(pid: u64, frame: &mut InterruptFrame) -> *mut InterruptFrame
 /// context.
 pub fn reap_finished() -> Vec<TaskSummary> {
     SCHED.with(|s| {
+        // Children whose status was already delivered to a waiting parent are freed
+        // silently; only root tasks and orphans are reported in the returned list.
+        s.reap_collected();
         // Any finished task releases its children to the kernel (they become orphans).
         for i in 0..MAX_TASKS {
             let exited = matches!(s.tasks[i].as_ref(), Some(t) if t.state == TaskState::Exited);

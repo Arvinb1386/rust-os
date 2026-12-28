@@ -171,12 +171,23 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
 /// Spawns `path` from the boot FAT32 volume as a child of `parent`. Returns the new
 /// task id, or a short error string.
 pub fn spawn_path(path: &str, argv: &[&str], parent: Option<u32>) -> Result<u32, &'static str> {
+    spawn_path_named("program", path, argv, parent)
+}
+
+/// Like `spawn_path`, but records `name` for the new task (used by the smoke test so
+/// the root shell's summary can be told apart from its children).
+pub fn spawn_path_named(
+    name: &'static str,
+    path: &str,
+    argv: &[&str],
+    parent: Option<u32>,
+) -> Result<u32, &'static str> {
     let image = read_file(path)?;
     if image.len() < 64 || &image[0..4] != b"\x7fELF" {
         return Err("not-elf");
     }
     let prepared = prepare(&image, argv)?;
-    task::spawn_image("program", prepared, parent)
+    task::spawn_image(name, prepared, parent)
 }
 
 /// Replaces the current task with `path` from the boot FAT32 volume (`exec` syscall).

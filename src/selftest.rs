@@ -880,23 +880,33 @@ fn wait_all_tasks(timeout_ticks: u64) -> Result<Vec<task::TaskSummary>, String> 
 /// captured output text. Fails with a reason when the shell did not exit cleanly.
 fn run_sh(script: &str, timeout_ticks: u64) -> Result<String, String> {
     task::clear_output();
-    program::spawn_path("/bin/sh", &["sh", "-c", script], None)
+    program::spawn_path_named("sh", "/bin/sh", &["sh", "-c", script], None)
         .map_err(|e| format!("reason=spawn-sh error={}", e))?;
     let summaries = wait_all_tasks(timeout_ticks)?;
-    if summaries.len() != 1 {
-        return Err(format!("reason=shell-reap-count count={}", summaries.len()));
-    }
-    let s = &summaries[0];
-    if let Some(c) = &summaries[0].fault {
-        return Err(format!("reason=shell-fault vector={}", c));
-    }
-    if s.exit_code != 0 {
-        return Err(format!("reason=shell-exit code={}", s.exit_code));
-    }
     let out = task::output_copy();
-    let text = core::str::from_utf8(&out)
+    let text: String = core::str::from_utf8(&out)
         .map_err(|_| String::from("reason=shell-output-not-utf8"))?
         .into();
+    // The root shell is reaped by the kernel with its exit status; children were
+    // either collected by the shell's `wait` or faulted while the shell waited, so
+    // its summary is the one named "sh".
+    let Some(s) = summaries.iter().find(|s| s.name == "sh") else {
+        return Err(format!(
+            "reason=shell-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(c) = s.fault {
+        return Err(format!("reason=shell-fault vector={} output={}", c, one_line(&text)));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=shell-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
     Ok(text)
 }
 
