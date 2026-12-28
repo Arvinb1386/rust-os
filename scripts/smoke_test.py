@@ -277,6 +277,10 @@ def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: P
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
             "-drive", "if=pflash,unit=1,format=raw,file=build/OVMF_VARS_smoke.fd",
         ]
+    else:
+        # SeaBIOS tries hard disks before the CD-ROM by default, and the smoke disk
+        # has an active MBR partition (with no boot code), so make the CD-ROM first.
+        cmd += ["-boot", "order=d"]
 
     cmd += ["-cdrom", str(iso.relative_to(ROOT))]
     # Boot volume for the shell checks: a SATA/IDE hard disk on the q35 AHCI controller.
