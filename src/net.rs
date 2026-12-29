@@ -55,6 +55,8 @@ impl NetConfig {
 pub struct HttpResponse {
     pub status_code: u16,
     pub body: Vec<u8>,
+    /// Final URL after following redirects.
+    pub url: String,
 }
 
 struct NetState {
@@ -67,6 +69,8 @@ struct NetState {
     icmp_rx: VecDeque<Vec<u8>>,
     dns_rx: VecDeque<Vec<u8>>,
     tcp_rx: VecDeque<Vec<u8>>,
+    /// Persistent cookies as (domain, name, value); sent on later requests.
+    cookies: Vec<(String, String, String)>,
 }
 
 impl NetState {
@@ -81,7 +85,37 @@ impl NetState {
             icmp_rx: VecDeque::new(),
             dns_rx: VecDeque::new(),
             tcp_rx: VecDeque::new(),
+            cookies: Vec::new(),
         }
+    }
+
+    fn set_cookie(&mut self, domain: &str, name: &str, value: &str) {
+        if domain.is_empty() || name.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.cookies.iter_mut().find(|(d, n, _)| d == domain && n == name) {
+            slot.2 = String::from(value);
+            return;
+        }
+        if self.cookies.len() >= 96 {
+            self.cookies.remove(0);
+        }
+        self.cookies.push((String::from(domain), String::from(name), String::from(value)));
+    }
+
+    fn cookies_for(&self, host: &str) -> String {
+        let mut out = String::new();
+        for (domain, name, value) in &self.cookies {
+            if domain_matches(host, domain) {
+                if !out.is_empty() {
+                    out.push_str("; ");
+                }
+                out.push_str(name);
+                out.push('=');
+                out.push_str(value);
+            }
+        }
+        out
     }
 
     fn set_arp(&mut self, ip: [u8; 4], mac: [u8; 6]) {
@@ -285,6 +319,64 @@ fn push_bounded(q: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
         q.pop_front();
     }
     q.push_back(frame);
+}
+
+/// True when host is domain itself or a subdomain of it.
+fn domain_matches(host: &str, domain: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
+        return false;
+    }
+    if host == domain {
+        return true;
+    }
+    host.len() > domain.len()
+        && host.ends_with(domain.as_str())
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
+/// Saves every Set-Cookie header of a response under the request host
+/// (or the cookie's own Domain attribute when it is a suffix of the host).
+fn store_set_cookies(host: &str, header_str: &str) {
+    let mut parsed: Vec<(String, String, String)> = Vec::new();
+    for line in header_str.lines().skip(1) {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        if !k.trim().eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let mut parts = v.trim().split(';');
+        let Some(pair) = parts.next() else { continue };
+        let Some((name, value)) = pair.split_once('=') else { continue };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut domain = String::from(host);
+        for attr in parts {
+            if let Some((ak, av)) = attr.trim().split_once('=') {
+                if ak.trim().eq_ignore_ascii_case("domain") {
+                    let d = av.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !d.is_empty() && domain_matches(host, &d) {
+                        domain = d;
+                    }
+                }
+            }
+        }
+        parsed.push((domain, String::from(name), String::from(value.trim())));
+    }
+    if parsed.is_empty() {
+        return;
+    }
+    NET.with(|s| {
+        for (domain, name, value) in parsed {
+            s.set_cookie(&domain, &name, &value);
+        }
+    });
+}
+
+fn cookies_for_host(host: &str) -> String {
+    NET.with(|s| s.cookies_for(host))
 }
 
 fn dispatch_frame(frame: Vec<u8>) {
@@ -867,6 +959,9 @@ fn parse_tcp_frame(
 }
 
 fn parse_url(url: &str) -> Result<(bool, String, u16, String), &'static str> {
+    let url = url.trim();
+    // Browsers never send the fragment part of a URL to the server.
+    let url = url.split('#').next().unwrap_or(url);
     let (use_tls, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
         (true, r, 443u16)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -874,9 +969,14 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), &'static str> {
     } else {
         return Err("URL must start with http:// or https://");
     };
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let split_at = rest.find(['/', '?']).unwrap_or(rest.len());
+    let host_port = &rest[..split_at];
+    let path = if split_at >= rest.len() {
+        String::from("/")
+    } else if rest.as_bytes()[split_at] == b'?' {
+        format!("/{}", &rest[split_at..])
+    } else {
+        String::from(&rest[split_at..])
     };
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) => (h, p.parse::<u16>().map_err(|_| "Invalid port")?),
@@ -885,19 +985,31 @@ fn parse_url(url: &str) -> Result<(bool, String, u16, String), &'static str> {
     if host.is_empty() {
         return Err("Empty host");
     }
-    Ok((use_tls, String::from(host), port, String::from(path)))
+    let host = host.to_ascii_lowercase();
+    if host
+        .bytes()
+        .any(|b| b < 0x21 || b == 0x7f || b == b'/' || b == b'@' || b == b'\\')
+    {
+        return Err("Invalid host");
+    }
+    Ok((use_tls, host, port, path))
 }
 
-fn build_http_request(host: &str, port: u16, use_tls: bool, path: &str) -> Vec<u8> {
+fn build_http_request(host: &str, port: u16, use_tls: bool, path: &str, cookie: &str) -> Vec<u8> {
     let default_port = if use_tls { 443 } else { 80 };
     let host_hdr = if port == default_port {
         String::from(host)
     } else {
         format!("{}:{}", host, port)
     };
+    let cookie_line = if cookie.is_empty() {
+        String::new()
+    } else {
+        format!("Cookie: {}\r\n", cookie)
+    };
     format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AllinOS/{} (Mozilla/5.0 compatible)\r\nAccept: text/html, application/vnd.github+json, application/json, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        path, host_hdr, version::VERSION
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0 AllinOS/{}\r\nAccept: text/html,application/xhtml+xml,application/xml;q=0.9,application/vnd.github+json,application/json,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\n{}Connection: close\r\n\r\n",
+        path, host_hdr, version::VERSION, cookie_line
     )
     .into_bytes()
 }
@@ -913,23 +1025,40 @@ fn find_header_value<'a>(headers: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn decode_chunked(data: &[u8]) -> Option<Vec<u8>> {
+/// Decodes a chunked body, tolerating a missing terminator. Returns the decoded bytes
+/// so far and whether the terminating zero-length chunk was seen.
+fn decode_chunked_partial(data: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut pos = 0usize;
     loop {
-        let rel = data[pos..].windows(2).position(|w| w == b"\r\n")?;
-        let line = core::str::from_utf8(&data[pos..pos + rel]).ok()?;
-        let size_hex = line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        let Some(rel) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return (out, false);
+        };
+        let Ok(line) = core::str::from_utf8(&data[pos..pos + rel]) else {
+            return (out, false);
+        };
+        let Some(size_hex) = line.split(';').next().map(str::trim) else {
+            return (out, false);
+        };
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return (out, false);
+        };
         pos += rel + 2;
         if size == 0 {
-            return Some(out);
+            return (out, true);
         }
-        if pos + size + 2 > data.len() {
-            return None;
+        if pos + size > data.len() {
+            out.extend_from_slice(&data[pos..]);
+            return (out, false);
         }
         out.extend_from_slice(&data[pos..pos + size]);
-        pos += size + 2;
+        pos += size;
+        // Every chunk is followed by CRLF; if it has not fully arrived yet, stop here.
+        if pos + 2 <= data.len() && &data[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        } else {
+            return (out, false);
+        }
     }
 }
 
@@ -953,10 +1082,10 @@ fn http_response_complete(raw: &[u8]) -> bool {
     if let Some(te) = find_header_value(header_str, "transfer-encoding")
         && te.to_ascii_lowercase().contains("chunked")
     {
-        return decode_chunked(body).is_some();
+        return decode_chunked_partial(body).1;
     }
     if let Some(cl) = find_header_value(header_str, "content-length")
-        && let Ok(len) = cl.parse::<usize>()
+        && let Ok(len) = cl.trim().parse::<usize>()
     {
         return body.len() >= len;
     }
@@ -968,7 +1097,77 @@ enum ParsedHttp {
     Response(HttpResponse),
 }
 
-fn parse_http_response(raw: &[u8], use_tls: bool, host: &str, port: u16) -> Result<ParsedHttp, String> {
+/// Joins a relative reference against the directory part of an absolute path.
+fn join_relative_path(dir: &str, rel: &str) -> String {
+    let mut segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let (path_part, suffix) = match rel.find(['?', '#']) {
+        Some(i) => (&rel[..i], &rel[i..]),
+        None => (rel, ""),
+    };
+    for part in path_part.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segs.pop();
+            }
+            other => segs.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    out.push_str(suffix);
+    out
+}
+
+/// Resolves a Location header value (absolute, scheme-relative, root-relative,
+/// query-only or path-relative) against the URL that produced the response.
+fn resolve_redirect_location(loc: &str, use_tls: bool, host: &str, port: u16, path: &str) -> String {
+    let loc = loc.trim();
+    let lower = loc.to_ascii_lowercase();
+    let scheme = if use_tls { "https" } else { "http" };
+    let default_port = if use_tls { 443 } else { 80 };
+    let origin = if port == default_port {
+        format!("{}://{}", scheme, host)
+    } else {
+        format!("{}://{}:{}", scheme, host, port)
+    };
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return String::from(loc);
+    }
+    if loc.starts_with("//") {
+        return format!("{}:{}", scheme, loc);
+    }
+    if loc.starts_with('/') {
+        return format!("{}{}", origin, loc);
+    }
+    if loc.is_empty() || loc.starts_with('#') {
+        return format!("{}{}", origin, path);
+    }
+    if let Some(query) = loc.strip_prefix('?') {
+        let path_no_q = path.split('?').next().unwrap_or("/");
+        return format!("{}{}?{}", origin, path_no_q, query);
+    }
+    let path_no_q = path.split(['?', '#']).next().unwrap_or("/");
+    let dir = match path_no_q.rfind('/') {
+        Some(p) => &path_no_q[..p + 1],
+        None => "/",
+    };
+    format!("{}{}", origin, join_relative_path(dir, loc))
+}
+
+fn parse_http_response(
+    raw: &[u8],
+    use_tls: bool,
+    host: &str,
+    port: u16,
+    path: &str,
+    url: &str,
+) -> Result<ParsedHttp, String> {
     if raw.is_empty() {
         return Err(String::from("Empty HTTP response"));
     }
@@ -986,22 +1185,7 @@ fn parse_http_response(raw: &[u8], use_tls: bool, host: &str, port: u16) -> Resu
     if matches!(status_code, 301 | 302 | 303 | 307 | 308)
         && let Some(loc) = find_header_value(header_str, "location")
     {
-        let next_url = if loc.starts_with("http://") || loc.starts_with("https://") {
-            String::from(loc)
-        } else if loc.starts_with("//") {
-            let scheme = if use_tls { "https" } else { "http" };
-            format!("{}:{}", scheme, loc)
-        } else if loc.starts_with('/') {
-            let scheme = if use_tls { "https" } else { "http" };
-            let default_port = if use_tls { 443 } else { 80 };
-            if port == default_port {
-                format!("{}://{}{}", scheme, host, loc)
-            } else {
-                format!("{}://{}:{}{}", scheme, host, port, loc)
-            }
-        } else {
-            return Err(format!("Unsupported redirect: {}", loc));
-        };
+        let next_url = resolve_redirect_location(loc, use_tls, host, port, path);
         return Ok(ParsedHttp::Redirect(next_url));
     }
 
@@ -1009,16 +1193,20 @@ fn parse_http_response(raw: &[u8], use_tls: bool, host: &str, port: u16) -> Resu
     let body = if let Some(te) = find_header_value(header_str, "transfer-encoding")
         && te.to_ascii_lowercase().contains("chunked")
     {
-        decode_chunked(raw_body).unwrap_or_else(|| Vec::from(raw_body))
+        decode_chunked_partial(raw_body).0
     } else if let Some(cl) = find_header_value(header_str, "content-length")
-        && let Ok(len) = cl.parse::<usize>()
+        && let Ok(len) = cl.trim().parse::<usize>()
     {
         Vec::from(&raw_body[..raw_body.len().min(len)])
     } else {
         Vec::from(raw_body)
     };
 
-    Ok(ParsedHttp::Response(HttpResponse { status_code, body }))
+    Ok(ParsedHttp::Response(HttpResponse {
+        status_code,
+        body,
+        url: String::from(url),
+    }))
 }
 
 fn send_dns_query(cfg: NetConfig, dns_ip: [u8; 4], mac: [u8; 6], host: &str, src_port: u16, txid: u16) -> Result<(), String> {
@@ -1091,7 +1279,7 @@ pub struct HttpJob {
 
 impl HttpJob {
     pub fn start(url: &str, timeout_ticks: u64) -> Result<Self, &'static str> {
-        Self::start_inner(url, timeout_ticks, 4)
+        Self::start_inner(url, timeout_ticks, 8)
     }
 
     fn start_inner(url: &str, timeout_ticks: u64, redirects_left: u8) -> Result<Self, &'static str> {
@@ -1328,8 +1516,25 @@ impl HttpJob {
         Some(out)
     }
 
+    fn current_url(&self) -> String {
+        let scheme = if self.use_tls { "https" } else { "http" };
+        let default_port = if self.use_tls { 443 } else { 80 };
+        if self.port == default_port {
+            format!("{}://{}{}", scheme, self.host, self.path)
+        } else {
+            format!("{}://{}:{}{}", scheme, self.host, self.port, self.path)
+        }
+    }
+
     fn finish_http(&mut self, body_bytes: &[u8]) -> JobPoll<HttpResponse> {
-        match parse_http_response(body_bytes, self.use_tls, &self.host, self.port) {
+        // Remember cookies from every response, including redirects (consent / session flows).
+        if let Some(sep) = body_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+            && let Ok(header_str) = core::str::from_utf8(&body_bytes[..sep])
+        {
+            store_set_cookies(&self.host, header_str);
+        }
+        let url = self.current_url();
+        match parse_http_response(body_bytes, self.use_tls, &self.host, self.port, &self.path, &url) {
             Ok(ParsedHttp::Response(resp)) => JobPoll::Done(Ok(resp)),
             Ok(ParsedHttp::Redirect(next_url)) => {
                 if self.redirects_left == 0 {
@@ -1481,7 +1686,8 @@ impl HttpJob {
                     return JobPoll::Done(Err(String::from("Connection refused")));
                 }
                 if connected {
-                    let req = build_http_request(&self.host, self.port, self.use_tls, &self.path);
+                    let cookie = cookies_for_host(&self.host);
+                    let req = build_http_request(&self.host, self.port, self.use_tls, &self.path, &cookie);
                     self.last_activity = now;
                     if self.use_tls {
                         match tls::TlsSession::new(&self.host, req) {

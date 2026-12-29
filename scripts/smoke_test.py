@@ -308,7 +308,7 @@ def run_qemu(cmd: list[str], qemu_log: Path, timeout: int) -> bool:
             return True
 
 
-def analyze(log_text: str, expect_download: bool) -> tuple[list[str], list[str]]:
+def analyze(log_text: str, expect_download: bool, expect_browser: bool = False) -> tuple[list[str], list[str]]:
     smoke_lines = [ln.strip() for ln in log_text.splitlines() if "SMOKE:" in ln]
     problems: list[str] = []
 
@@ -322,6 +322,8 @@ def analyze(log_text: str, expect_download: bool) -> tuple[list[str], list[str]]
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
+    if expect_browser and not any("SMOKE: browser PASS" in ln for ln in smoke_lines):
+        problems.append("missing 'SMOKE: browser PASS' (--browser-url was requested)")
 
     for ln in smoke_lines:
         if ln.startswith("SMOKE: DONE"):
@@ -336,7 +338,7 @@ def analyze(log_text: str, expect_download: bool) -> tuple[list[str], list[str]]
         passed, failed = int(m.group(1)), int(m.group(2))
         if failed != 0:
             problems.append(f"kernel reported fail={failed}")
-        minimum = 7 if expect_download else 6
+        minimum = (7 if expect_download else 6) + (1 if expect_browser else 0)
         if passed < minimum:
             problems.append(f"kernel reported only pass={passed} (expected >= {minimum})")
 
@@ -350,6 +352,7 @@ def main() -> int:
     ap.add_argument("--mode", choices=["uefi", "bios"], default="uefi", help="firmware mode (default: uefi)")
     ap.add_argument("--nic", choices=sorted(NIC_DEVICES), default="e1000", help="emulated NIC (default: e1000)")
     ap.add_argument("--manifest-url", default=None, help="test this manifest URL instead of the local offline update server")
+    ap.add_argument("--browser-url", default=None, help="also fetch and parse this URL with the browser engine (smoke_browser=)")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to wait for the VM to power off (default: 240)")
     ap.add_argument("--skip-build", action="store_true", help="reuse the existing build/iso_root instead of running 'make iso'")
     ap.add_argument("--qemu", default=None, help="path to qemu-system-x86_64")
@@ -373,6 +376,8 @@ def main() -> int:
             manifest_url = args.manifest_url
 
         smoke_cmdline = f"smoke=1 smoke_manifest={manifest_url}"
+        if args.browser_url:
+            smoke_cmdline += f" smoke_browser={args.browser_url}"
         iso = make_smoke_iso(iso_root, smoke_cmdline, version)
 
         serial_rel = "build/smoke-serial.log"
@@ -387,12 +392,13 @@ def main() -> int:
         timed_out = run_qemu(cmd, qemu_log, args.timeout)
 
         text = serial_log.read_text(encoding="utf-8", errors="replace") if serial_log.exists() else ""
-        smoke_lines, problems = analyze(text, expect_download)
+        smoke_lines, problems = analyze(text, expect_download, args.browser_url is not None)
         if timed_out:
             problems.insert(0, f"QEMU did not power off within {args.timeout}s (killed)")
 
         print()
-        print(f"=== {version} / {args.mode} / nic={args.nic} / manifest={manifest_url} ===")
+        browser_note = f" / browser={args.browser_url}" if args.browser_url else ""
+        print(f"=== {version} / {args.mode} / nic={args.nic} / manifest={manifest_url}{browser_note} ===")
         for ln in smoke_lines:
             print("  " + ln)
         if problems:

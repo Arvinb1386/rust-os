@@ -35,6 +35,18 @@ pub struct Browser {
     http: Option<HttpJob>,
     css_job: Option<HttpJob>,
     last_html: String,
+    css_queue: Vec<String>,
+    css_text: String,
+    meta_refresh_left: u8,
+}
+
+/// Largest index <= max that lies on a UTF-8 character boundary of s.
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    let mut end = max.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 fn url_encode_query(raw: &str) -> String {
@@ -103,6 +115,9 @@ impl Browser {
             http: None,
             css_job: None,
             last_html: String::new(),
+            css_queue: Vec::new(),
+            css_text: String::new(),
+            meta_refresh_left: 2,
         };
         b.load_home();
         b
@@ -119,6 +134,10 @@ impl Browser {
             ))),
             Block::plain(BlockKind::Rule),
             Block::plain(BlockKind::Heading(2, String::from("Quick Links"))),
+            Block::plain(BlockKind::Link {
+                text: String::from("Google (HTTPS)"),
+                href: String::from("https://www.google.com/"),
+            }),
             Block::plain(BlockKind::Link {
                 text: String::from("CSS Engine Demo (about:css)"),
                 href: String::from("about:css"),
@@ -137,7 +156,7 @@ impl Browser {
             }),
             Block::plain(BlockKind::Rule),
             Block::plain(BlockKind::Paragraph(String::from(
-                "Type any http:// or https:// URL in the address bar and press Enter or Go.",
+                "Type any http:// or https:// URL in the address bar and press Enter or Go. Type words to search the web.",
             ))),
         ];
         self.scroll = 0;
@@ -234,6 +253,11 @@ impl Browser {
         self.scroll = 0;
         self.css_job = None;
         self.last_html.clear();
+        self.css_queue.clear();
+        self.css_text.clear();
+        if push_history {
+            self.meta_refresh_left = 2;
+        }
 
         if target == HOME_URL {
             self.load_home();
@@ -248,7 +272,7 @@ impl Browser {
             return;
         }
 
-        match HttpJob::start(&target, TIMER_HZ * 15) {
+        match HttpJob::start(&target, TIMER_HZ * 30) {
             Ok(job) => {
                 self.http = Some(job);
                 self.loading = true;
@@ -270,8 +294,44 @@ impl Browser {
 
     pub fn go_back(&mut self) {
         if let Some(prev) = self.history.pop() {
+            self.meta_refresh_left = 2;
             self.navigate(&prev, false);
         }
+    }
+
+    /// Starts fetching the next queued external stylesheet, or re-renders when done.
+    fn start_next_css(&mut self) {
+        while let Some(href) = self.css_queue.first().cloned() {
+            self.css_queue.remove(0);
+            let resolved = resolve_url(&self.current_url, &href);
+            if !(resolved.starts_with("http://") || resolved.starts_with("https://")) {
+                continue;
+            }
+            if let Ok(job) = HttpJob::start(&resolved, TIMER_HZ * 20) {
+                self.css_job = Some(job);
+                self.loading = true;
+                return;
+            }
+        }
+        self.reparse_with_css();
+    }
+
+    fn reparse_with_css(&mut self) {
+        self.loading = false;
+        if self.last_html.is_empty() {
+            return;
+        }
+        let doc = html::parse_html_with_css(&self.last_html, Some(&self.css_text));
+        if doc.page_bg.is_some() {
+            self.page_bg = doc.page_bg;
+        }
+        if doc.page_fg.is_some() {
+            self.page_fg = doc.page_fg;
+        }
+        if !doc.blocks.is_empty() {
+            self.blocks = doc.blocks;
+        }
+        self.status = format!("Styled (+{}B CSS)", self.css_text.len());
     }
 
     pub fn step(&mut self) -> bool {
@@ -280,18 +340,18 @@ impl Browser {
                 JobPoll::Pending(_) => return false,
                 JobPoll::Done(res) => {
                     self.css_job = None;
-                    self.loading = false;
                     if let Ok(resp) = res {
                         if let Ok(css_text) = core::str::from_utf8(&resp.body) {
-                            let doc = html::parse_html_with_css(&self.last_html, Some(css_text));
-                            self.page_bg = doc.page_bg;
-                            self.page_fg = doc.page_fg;
-                            if !doc.blocks.is_empty() {
-                                self.blocks = doc.blocks;
+                            const CSS_CAP: usize = 512 * 1024;
+                            if self.css_text.len() < CSS_CAP {
+                                let room = CSS_CAP - self.css_text.len();
+                                let end = floor_char_boundary(css_text, room);
+                                self.css_text.push_str(&css_text[..end]);
+                                self.css_text.push('\n');
                             }
-                            self.status = format!("Styled (+{}B CSS)", resp.body.len());
                         }
                     }
+                    self.start_next_css();
                     return true;
                 }
             }
@@ -313,9 +373,13 @@ impl Browser {
                 self.loading = false;
                 match res {
                     Ok(resp) => {
-                        let text = core::str::from_utf8(&resp.body).unwrap_or("(binary response)");
+                        // Redirects are followed inside HttpJob: keep the address bar and
+                        // relative-link resolution in sync with the final URL.
+                        self.current_url = resp.url.clone();
+                        self.url_input = resp.url.clone();
+                        let text = String::from_utf8_lossy(&resp.body);
                         if text.contains('<') && text.contains('>') {
-                            let doc = html::parse_html(text);
+                            let doc = html::parse_html(&text);
                             self.title = if doc.title.is_empty() {
                                 self.current_url.clone()
                             } else {
@@ -328,27 +392,59 @@ impl Browser {
                             } else {
                                 doc.blocks
                             };
-                            // Automatically fetch the first external <link rel="stylesheet"> if present.
-                            let css_urls = html::extract_stylesheet_urls(text);
-                            if let Some(first_href) = css_urls.first() {
-                                let resolved = resolve_url(&self.current_url, first_href);
-                                if resolved.starts_with("http://") || resolved.starts_with("https://") {
-                                    if let Ok(job) = HttpJob::start(&resolved, TIMER_HZ * 10) {
-                                        self.last_html = String::from(&text[..text.len().min(64 * 1024)]);
-                                        self.css_job = Some(job);
-                                        self.loading = true;
+                            self.scroll = 0;
+                            self.status = format!(
+                                "HTTP {} ({}B, {} blk)",
+                                resp.status_code,
+                                resp.body.len(),
+                                self.blocks.len()
+                            );
+
+                            // Meta refresh (consent / moved pages), with a small loop budget.
+                            if let Some(target) = doc.redirect {
+                                if self.meta_refresh_left > 0 {
+                                    let next = resolve_url(&self.current_url, &target);
+                                    if (next.starts_with("http://") || next.starts_with("https://"))
+                                        && next != self.current_url
+                                    {
+                                        self.meta_refresh_left -= 1;
+                                        self.navigate(&next, false);
+                                        return true;
                                     }
                                 }
                             }
-                        } else {
-                            self.title = self.current_url.clone();
-                            self.page_bg = None;
-                            self.page_fg = None;
-                            let limit = text.len().min(4096);
-                            self.blocks = vec![Block::plain(BlockKind::Code(String::from(&text[..limit])))];
+
+                            // Queue external stylesheets; each one is fetched in turn and
+                            // the page is re-rendered once all of them have arrived.
+                            let css_urls = html::extract_stylesheet_urls(&text);
+                            if !css_urls.is_empty() {
+                                self.css_queue = css_urls;
+                                self.css_text.clear();
+                                let end = floor_char_boundary(&text, 1024 * 1024);
+                                self.last_html = String::from(&text[..end]);
+                                self.start_next_css();
+                                if self.loading {
+                                    self.status = format!(
+                                        "HTTP {} ({}B) - loading CSS...",
+                                        resp.status_code,
+                                        resp.body.len()
+                                    );
+                                }
+                            }
+                            return true;
                         }
+                        self.title = self.current_url.clone();
+                        self.page_bg = None;
+                        self.page_fg = None;
+                        let limit = floor_char_boundary(&text, 4096);
+                        self.blocks = vec![Block::plain(BlockKind::Code(String::from(&text[..limit])))];
                         self.scroll = 0;
-                        self.status = format!("HTTP {} ({}B, {} blk)", resp.status_code, resp.body.len(), self.blocks.len());
+                        self.status = format!(
+                            "HTTP {} ({}B, {} blk)",
+                            resp.status_code,
+                            resp.body.len(),
+                            self.blocks.len()
+                        );
                     }
                     Err(e) => {
                         self.title = String::from("Load Failed");

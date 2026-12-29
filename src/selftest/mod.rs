@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use crate::elf::{self, ElfError};
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::memory;
-use crate::net::{self, DhcpJob, JobPoll, PingJob};
+use crate::net::{self, DhcpJob, HttpJob, JobPoll, PingJob};
 use crate::nic;
 use crate::program;
 use crate::ramfs::RamFs;
@@ -40,6 +40,8 @@ use crate::vmm::{self, AddressSpace, Mapper, Translation, VmmError};
 pub struct SmokeConfig {
     pub manifest_url: String,
     pub ping_target: Option<[u8; 4]>,
+    /// Optional URL fetched and parsed by the browser engine (smoke_browser=<url>).
+    pub browser_url: Option<String>,
 }
 
 fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
@@ -58,9 +60,13 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
         .map(String::from)
         .unwrap_or_else(|| String::from(updater::DEFAULT_MANIFEST_URL));
     let ping_target = cmdline_value(cmdline, "smoke_ping").and_then(net::parse_ipv4);
+    let browser_url = cmdline_value(cmdline, "smoke_browser")
+        .filter(|u| !u.is_empty())
+        .map(String::from);
     Some(SmokeConfig {
         manifest_url,
         ping_target,
+        browser_url,
     })
 }
 
@@ -270,6 +276,74 @@ fn run_update(t: &mut Tally, manifest_url: &str, ramfs: &mut RamFs) {
         }
         if ticks() >= deadline {
             t.fail("update_download", "error=selftest timeout");
+            return;
+        }
+        wait_tick();
+    }
+}
+
+/// Headless browser check (cmdline token smoke_browser=<url>): fetches the page over
+/// the real HTTP/TLS stack and parses it with the browser HTML engine, reporting the
+/// status, byte count, block count and title. Kept out of the default run so the
+/// core smoke test never depends on third-party sites.
+fn run_browser(t: &mut Tally, url: &str) {
+    let timeout = TIMER_HZ * 30;
+    let mut job = match HttpJob::start(url, timeout) {
+        Ok(job) => job,
+        Err(e) => {
+            t.fail("browser", &format!("error={}", one_line(e)));
+            return;
+        }
+    };
+    let deadline = ticks() + timeout + TIMER_HZ * 30;
+    loop {
+        match job.step() {
+            JobPoll::Done(Ok(resp)) => {
+                let text = String::from_utf8_lossy(&resp.body);
+                let doc = crate::browser::html::parse_html(&text);
+                if resp.status_code >= 400 {
+                    t.fail(
+                        "browser",
+                        &format!(
+                            "error=http-status-{} bytes={} url={}",
+                            resp.status_code,
+                            resp.body.len(),
+                            one_line(&resp.url)
+                        ),
+                    );
+                } else if doc.blocks.is_empty() {
+                    t.fail(
+                        "browser",
+                        &format!(
+                            "error=no-blocks status={} bytes={} url={}",
+                            resp.status_code,
+                            resp.body.len(),
+                            one_line(&resp.url)
+                        ),
+                    );
+                } else {
+                    t.pass(
+                        "browser",
+                        &format!(
+                            "status={} bytes={} blocks={} title=\"{}\" url={}",
+                            resp.status_code,
+                            resp.body.len(),
+                            doc.blocks.len(),
+                            one_line(&doc.title),
+                            one_line(&resp.url)
+                        ),
+                    );
+                }
+                return;
+            }
+            JobPoll::Done(Err(e)) => {
+                t.fail("browser", &format!("error={}", one_line(&e)));
+                return;
+            }
+            JobPoll::Pending(_) => {}
+        }
+        if ticks() >= deadline {
+            t.fail("browser", "error=selftest timeout");
             return;
         }
         wait_tick();
@@ -1040,9 +1114,15 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
             run_ping(&mut t, target);
         }
         run_update(&mut t, &cfg.manifest_url, ramfs);
+        if let Some(url) = &cfg.browser_url {
+            run_browser(&mut t, url);
+        }
     } else {
         t.fail("ping", "error=skipped (no DHCP lease)");
         t.fail("update_check", "error=skipped (no DHCP lease)");
+        if cfg.browser_url.is_some() {
+            t.fail("browser", "error=skipped (no DHCP lease)");
+        }
     }
 
     marker(&format!("DONE pass={} fail={}", t.pass, t.fail));

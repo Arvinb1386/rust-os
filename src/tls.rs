@@ -18,7 +18,9 @@ use rustls::{ClientConfig, RootCertStore};
 use crate::rtc;
 
 const MAX_PLAINTEXT: usize = 16 * 1024 * 1024;
-const MAX_INCOMING_TLS: usize = 256 * 1024;
+/// Buffered ciphertext waiting for the next step(). Large enough to absorb a
+/// full TCP burst for multi-hundred-KiB HTML pages (Google, news sites) without overflow.
+const MAX_INCOMING_TLS: usize = 1024 * 1024;
 
 #[derive(Debug)]
 struct RtcTimeProvider;
@@ -164,7 +166,7 @@ impl TlsSession {
         }
 
         // Bounded state advances per GUI frame so rendering stays silky smooth.
-        for _ in 0..8 {
+        for _ in 0..16 {
             let UnbufferedStatus { discard, state } =
                 self.conn.process_tls_records(&mut self.incoming);
 

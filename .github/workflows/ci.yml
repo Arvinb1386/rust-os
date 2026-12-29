@@ -61,6 +61,12 @@ jobs:
           python3 scripts/smoke_test.py --mode uefi --timeout 240 --skip-build
           --manifest-url https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/latest.json
 
+      - name: Smoke test - Browser loads and renders google.com (advisory)
+        continue-on-error: true
+        run: >
+          python3 scripts/smoke_test.py --mode uefi --timeout 300 --skip-build
+          --browser-url https://www.google.com/
+
       - name: Upload smoke logs
         if: always()
         uses: actions/upload-artifact@v4
