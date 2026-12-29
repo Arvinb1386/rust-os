@@ -18,15 +18,25 @@ pub enum KeyEvent {
     Char(char),
     Enter,
     Backspace,
+    Delete,
     Tab,
     Up,
     Down,
     Left,
     Right,
+    Home,
+    End,
+    ShiftLeft,
+    ShiftRight,
+    ShiftHome,
+    ShiftEnd,
     Esc,
+    CtrlA,
     CtrlC,
     CtrlL,
     CtrlS,
+    CtrlV,
+    CtrlX,
 }
 
 static mut QUEUE: [Option<KeyEvent>; QUEUE_SIZE] = [None; QUEUE_SIZE];
@@ -226,6 +236,7 @@ pub fn handle_irq() {
     if EXTENDED.swap(false, Ordering::Relaxed) {
         let released = (scancode & 0x80) != 0;
         let code = scancode & 0x7F;
+        let shift = SHIFT_LEFT.load(Ordering::Relaxed) || SHIFT_RIGHT.load(Ordering::Relaxed);
         match code {
             0x1D => CTRL.store(!released, Ordering::Relaxed),
             0x38 => ALT.store(!released, Ordering::Relaxed),
@@ -239,11 +250,23 @@ pub fn handle_irq() {
             }
             0x4B if !released => {
                 KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
-                push_event(KeyEvent::Left);
+                push_event(if shift { KeyEvent::ShiftLeft } else { KeyEvent::Left });
             }
             0x4D if !released => {
                 KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
-                push_event(KeyEvent::Right);
+                push_event(if shift { KeyEvent::ShiftRight } else { KeyEvent::Right });
+            }
+            0x47 if !released => {
+                KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+                push_event(if shift { KeyEvent::ShiftHome } else { KeyEvent::Home });
+            }
+            0x4F if !released => {
+                KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+                push_event(if shift { KeyEvent::ShiftEnd } else { KeyEvent::End });
+            }
+            0x53 if !released => {
+                KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+                push_event(KeyEvent::Delete);
             }
             // Extended-keypad Enter (E0 1C) and slash (E0 35, printed as '/' even with NumLock off).
             0x1C if !released => {
@@ -307,9 +330,12 @@ pub fn handle_irq() {
         0x0E => Some(KeyEvent::Backspace),
         0x0F => Some(KeyEvent::Tab),
         _ if ctrl && !alt => match code {
+            0x1E => Some(KeyEvent::CtrlA),
             0x2E => Some(KeyEvent::CtrlC),
             0x26 => Some(KeyEvent::CtrlL),
             0x1F => Some(KeyEvent::CtrlS),
+            0x2F => Some(KeyEvent::CtrlV),
+            0x2D => Some(KeyEvent::CtrlX),
             _ => None,
         },
         _ => scancode_to_ascii(code, shift, caps).map(KeyEvent::Char),

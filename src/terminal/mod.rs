@@ -106,6 +106,31 @@ impl Terminal {
         changed
     }
 
+    /// Pastes plain ASCII text into the active shell or built-in command buffer.
+    pub fn paste_str(&mut self, s: &str) {
+        if self.shell_attached {
+            for b in s.bytes() {
+                if b == b'\r' {
+                    continue;
+                }
+                if b == b'\n' || (0x20..=0x7E).contains(&b) || b == b'\t' {
+                    serial::push_input(&[b]);
+                    self.advance_bytes(&[b]);
+                }
+            }
+            return;
+        }
+        for ch in s.chars() {
+            if ch == '\n' || ch == '\r' || !ch.is_ascii() || ch.is_ascii_control() {
+                continue;
+            }
+            if self.line_buf.len() < 120 {
+                self.line_buf.push(ch);
+                self.advance_bytes(&[ch as u8]);
+            }
+        }
+    }
+
     /// Encodes a keyboard event into shell input (or executes the built-in fallback prompt).
     pub fn handle_key(&mut self, ev: KeyEvent) {
         if self.shell_attached {

@@ -25,11 +25,13 @@ use crate::updater::{self, UpdateJob, UpdateState};
 use crate::{console, disk, memory, mouse, net, nic, serial, sysinfo, version};
 
 
+mod text_input;
 mod theme;
 mod widgets;
 
+use text_input::TextInput;
 use theme::*;
-use widgets::Compositor;
+use widgets::{Compositor, CursorKind};
 
 struct Window {
     id: usize,
@@ -182,7 +184,7 @@ impl CalcState {
 
 struct EditorState {
     filename: String,
-    buffer: String,
+    input: TextInput,
     modified: bool,
     status: String,
 }
@@ -190,7 +192,7 @@ struct EditorState {
 impl EditorState {
     fn open_file(&mut self, ramfs: &RamFs, name: &str) {
         self.filename = String::from(name);
-        self.buffer = String::from(ramfs.read(name).unwrap_or(""));
+        self.input.set_text(ramfs.read(name).unwrap_or(""));
         self.modified = false;
         self.status = String::from("Saved");
     }
@@ -199,18 +201,18 @@ impl EditorState {
         if self.filename.is_empty() {
             self.filename = String::from("untitled.txt");
         }
-        ramfs.write(&self.filename, &self.buffer);
+        ramfs.write(&self.filename, &self.input.text);
         self.modified = false;
         if let Some(vol) = mounted_vol {
             let path = format!("/{}", self.filename);
-            if vol.write_file(&path, self.buffer.as_bytes()).is_ok() {
+            if vol.write_file(&path, self.input.text.as_bytes()).is_ok() {
                 let _ = disk::flush(vol.disk_id);
-                self.status = format!("Saved {}B (Disk)", self.buffer.len());
+                self.status = format!("Saved {}B (Disk)", self.input.text.len());
             } else {
                 self.status = String::from("Disk Write Err");
             }
         } else {
-            self.status = format!("Saved {}B (RAM)", self.buffer.len());
+            self.status = format!("Saved {}B (RAM)", self.input.text.len());
         }
     }
 }
@@ -414,7 +416,7 @@ pub fn run(
     let mut new_file_counter: usize = 1;
     let mut editor = EditorState {
         filename: String::from("readme.txt"),
-        buffer: String::new(),
+        input: TextInput::new(4096, true),
         modified: false,
         status: String::from("Saved"),
     };
@@ -422,6 +424,7 @@ pub fn run(
         let name = first.name.clone();
         editor.open_file(ramfs, &name);
     }
+    let mut clipboard = String::new();
     let mut calc = CalcState::new();
     let mut terminal = crate::terminal::Terminal::new(
         crate::terminal::DEFAULT_COLS,
@@ -429,8 +432,12 @@ pub fn run(
     );
     let mut fm = crate::file_manager::FileManager::new();
     fm.refresh(mounted_vol.as_ref(), ramfs);
+    let mut filter_input = TextInput::new(32, false);
     let mut browser = crate::browser::Browser::new();
+    let mut url_input = TextInput::new(160, false);
+    url_input.set_text(&browser.url_input);
     let mut browser_links: Vec<((i32, i32, i32, i32), String)> = Vec::new();
+    let mut url_selecting = false;
     let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
     let mut update_state = UpdateState::Idle;
     let mut dhcp_job: Option<DhcpJob> = if !net::config().dhcp_ok && nic::info().present {
@@ -527,40 +534,16 @@ pub fn run(
                     dirty = true;
                 }
                 _ => match top_open {
-                    Some(WIN_EDITOR) => match ev {
-                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
-                            if editor.buffer.len() < 4096 {
-                                editor.buffer.push(ch);
-                                editor.modified = true;
-                                editor.status = String::from("Unsaved");
-                                dirty = true;
-                            }
+                    Some(WIN_EDITOR) => {
+                        let (handled, modified) = editor.input.handle_key(ev, &mut clipboard);
+                        if modified {
+                            editor.modified = true;
+                            editor.status = String::from("Unsaved");
                         }
-                        KeyEvent::Enter => {
-                            if editor.buffer.len() < 4096 {
-                                editor.buffer.push('\n');
-                                editor.modified = true;
-                                editor.status = String::from("Unsaved");
-                                dirty = true;
-                            }
+                        if handled {
+                            dirty = true;
                         }
-                        KeyEvent::Backspace => {
-                            if editor.buffer.pop().is_some() {
-                                editor.modified = true;
-                                editor.status = String::from("Unsaved");
-                                dirty = true;
-                            }
-                        }
-                        KeyEvent::Tab => {
-                            if editor.buffer.len() + 2 < 4096 {
-                                editor.buffer.push_str("  ");
-                                editor.modified = true;
-                                editor.status = String::from("Unsaved");
-                                dirty = true;
-                            }
-                        }
-                        _ => {}
-                    },
+                    }
                     Some(WIN_CALC) => match ev {
                         KeyEvent::Char(ch) => {
                             calc.press(ch);
@@ -577,24 +560,19 @@ pub fn run(
                         _ => {}
                     },
                     Some(WIN_TERMINAL) => {
-                        terminal.handle_key(ev);
+                        if ev == KeyEvent::CtrlV {
+                            terminal.paste_str(&clipboard);
+                        } else {
+                            terminal.handle_key(ev);
+                        }
                         dirty = true;
                     }
                     Some(WIN_BROWSER) => match ev {
-                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
-                            if browser.url_input.len() < 160 {
-                                browser.url_input.push(ch);
-                                dirty = true;
-                            }
-                        }
-                        KeyEvent::Backspace => {
-                            if browser.url_input.pop().is_some() {
-                                dirty = true;
-                            }
-                        }
                         KeyEvent::Enter => {
+                            browser.url_input = url_input.text.clone();
                             let target = browser.url_input.clone();
                             browser.navigate(&target, true);
+                            url_input.set_text(&browser.url_input);
                             dirty = true;
                         }
                         KeyEvent::Down => {
@@ -609,24 +587,26 @@ pub fn run(
                                 dirty = true;
                             }
                         }
-                        _ => {}
-                    },
-                    Some(WIN_FILES) => match ev {
-                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
-                            if fm.search.len() < 32 {
-                                fm.search.push(ch);
-                                fm.selected = 0;
+                        _ => {
+                            let (handled, modified) = url_input.handle_key(ev, &mut clipboard);
+                            if modified {
+                                browser.url_input = url_input.text.clone();
+                            }
+                            if handled {
                                 dirty = true;
                             }
                         }
-                        KeyEvent::Backspace => {
-                            if fm.search.pop().is_some() {
-                                fm.selected = 0;
-                                dirty = true;
-                            }
-                        }
-                        _ => {}
                     },
+                    Some(WIN_FILES) => {
+                        let (handled, modified) = filter_input.handle_key(ev, &mut clipboard);
+                        if modified {
+                            fm.search = filter_input.text.clone();
+                            fm.selected = 0;
+                        }
+                        if handled {
+                            dirty = true;
+                        }
+                    }
                     Some(WIN_UPDATER) => match ev {
                         KeyEvent::Enter => {
                             if !matches!(
@@ -859,6 +839,13 @@ pub fn run(
                                             }
                                         }
                                     } else {
+                                        let bar_y = wy + TITLEBAR_H + 42;
+                                        let bar_w = ww - 32;
+                                        let filter_w = 152.min((bar_w / 2).max(90));
+                                        let filter_x = wx + 16 + bar_w - filter_w - 4;
+                                        if hit_rect(m.x, m.y, (filter_x, bar_y, filter_w, 24)) {
+                                            filter_input.set_caret_from_click(m.x, filter_x + 8, false);
+                                        }
                                         let body_y = wy + TITLEBAR_H + 74;
                                         let body_h = (wy + wh - 14 - body_y).max(60);
                                         let sb_x = wx + 16;
@@ -1084,18 +1071,28 @@ pub fn run(
                                     let btn_back = (wx + 12, tb_y, 50, 26);
                                     let btn_home = (wx + 68, tb_y, 50, 26);
                                     let btn_go = (wx + ww - 58, tb_y, 46, 26);
+                                    let url_x = wx + 124;
+                                    let url_w = (btn_go.0 - url_x - 6).max(80);
                                     if hit_rect(m.x, m.y, btn_back) {
                                         browser.go_back();
+                                        url_input.set_text(&browser.url_input);
                                     } else if hit_rect(m.x, m.y, btn_home) {
                                         browser.navigate(crate::browser::HOME_URL, true);
+                                        url_input.set_text(&browser.url_input);
                                     } else if hit_rect(m.x, m.y, btn_go) {
+                                        browser.url_input = url_input.text.clone();
                                         let target = browser.url_input.clone();
                                         browser.navigate(&target, true);
+                                        url_input.set_text(&browser.url_input);
+                                    } else if hit_rect(m.x, m.y, (url_x, tb_y, url_w, 26)) {
+                                        url_input.set_caret_from_click(m.x, url_x + 8, false);
+                                        url_selecting = true;
                                     } else {
                                         for (rect, href) in browser_links.iter() {
                                             if hit_rect(m.x, m.y, *rect) {
                                                 let url = href.clone();
                                                 browser.navigate(&url, true);
+                                                url_input.set_text(&browser.url_input);
                                                 break;
                                             }
                                         }
@@ -1175,9 +1172,18 @@ pub fn run(
                 dirty = true;
             }
         }
+        if left_down && url_selecting && windows[WIN_BROWSER].open {
+            let url_x = windows[WIN_BROWSER].x + 124;
+            let prev = url_input.caret;
+            url_input.set_caret_from_click(m.x, url_x + 8, true);
+            if url_input.caret != prev {
+                dirty = true;
+            }
+        }
         if !left_down {
             dragging = None;
             resizing = None;
+            url_selecting = false;
         }
         prev_buttons = m.buttons;
 
@@ -1499,19 +1505,21 @@ pub fn run(
 
                         let bar_y = win.y + TITLEBAR_H + 42;
                         let bar_w = win.w - 32;
+                        let filter_w = 152.min((bar_w / 2).max(90));
+                        let filter_x = win.x + 16 + bar_w - filter_w - 4;
                         comp.draw_recessed_well(win.x + 16, bar_y, bar_w, 24, 8);
-                        comp.draw_text(win.x + 26, bar_y + 3, &fm.cwd, TEXT_PRIMARY, win.x + bar_w - 120);
-                        if !fm.search.is_empty() {
-                            comp.draw_text(
-                                win.x + bar_w - 110,
-                                bar_y + 3,
-                                &format!("filter:{}", fm.search),
-                                STATUS_SAGE,
-                                win.x + bar_w + 6,
-                            );
-                        } else {
-                            comp.draw_text(win.x + bar_w - 104, bar_y + 3, "type to filter", TEXT_DIM, win.x + bar_w + 6);
-                        }
+                        comp.draw_text(win.x + 26, bar_y + 3, &fm.cwd, TEXT_PRIMARY, filter_x - 8);
+                        let show_caret = active && (now / (TIMER_HZ / 2)) % 2 == 0;
+                        filter_input.draw_single_line(
+                            &mut comp,
+                            filter_x,
+                            bar_y + 1,
+                            filter_w,
+                            22,
+                            active,
+                            show_caret,
+                            "filter...",
+                        );
 
                         let body_y = win.y + TITLEBAR_H + 74;
                         let body_h = (win.y + win.h - 14 - body_y).max(60);
@@ -1646,34 +1654,61 @@ pub fn run(
 
                         let max_cols = ((area_w - 28).max(10) as usize) / GLYPH_WIDTH;
                         let max_lines = ((area_h - 18).max(20) as usize) / 22;
-                        let mut lines: Vec<&str> = Vec::new();
-                        for raw in editor.buffer.split('\n') {
-                            if raw.is_empty() {
-                                lines.push("");
-                                continue;
-                            }
+                        let mut lines: Vec<(usize, usize, &str)> = Vec::new();
+                        let mut char_pos = 0usize;
+                        for raw in editor.input.text.split('\n') {
                             let mut s = raw;
-                            // Wrap by character count on UTF-8 boundaries (never slice bytes).
-                            while let Some((split, _)) = s.char_indices().nth(max_cols) {
-                                lines.push(&s[..split]);
-                                s = &s[split..];
+                            let mut line_start = char_pos;
+                            if s.is_empty() {
+                                lines.push((line_start, line_start, ""));
+                            } else {
+                                // Wrap by character count on UTF-8 boundaries (never slice bytes).
+                                while let Some((split, _)) = s.char_indices().nth(max_cols) {
+                                    let seg = &s[..split];
+                                    let seg_len = seg.chars().count();
+                                    lines.push((line_start, line_start + seg_len, seg));
+                                    line_start += seg_len;
+                                    s = &s[split..];
+                                }
+                                let rem_len = s.chars().count();
+                                lines.push((line_start, line_start + rem_len, s));
                             }
-                            lines.push(s);
+                            char_pos += raw.chars().count() + 1;
                         }
                         if lines.is_empty() {
-                            lines.push("");
+                            lines.push((0, 0, ""));
                         }
                         let start_line = lines.len().saturating_sub(max_lines);
                         let visible = &lines[start_line..];
-                        for (i, line) in visible.iter().enumerate() {
+                        let sel = if active { editor.input.selected_range() } else { None };
+                        for (i, &(l_start, l_end, line)) in visible.iter().enumerate() {
                             let ly = area_y + 10 + (i as i32) * 22;
+                            if let Some((sa, sb)) = sel {
+                                let oa = sa.max(l_start);
+                                let ob = sb.min(l_end);
+                                if ob > oa {
+                                    let sx = win.x + 28 + ((oa - l_start) * GLYPH_WIDTH) as i32;
+                                    let sw = ((ob - oa) * GLYPH_WIDTH) as i32;
+                                    comp.fill_rounded_rect(sx, ly + 1, sw, 18, 2, SEL_BG, 180);
+                                }
+                            }
                             comp.draw_text(win.x + 28, ly, line, TEXT_PRIMARY, win.x + 16 + area_w - 12);
                         }
                         if active && (now / (TIMER_HZ / 2)) % 2 == 0 {
-                            let last_i = visible.len().saturating_sub(1);
-                            let last_len = visible.last().map(|l| l.chars().count()).unwrap_or(0);
-                            let cx_cur = win.x + 28 + (last_len * GLYPH_WIDTH) as i32;
-                            let cy_cur = area_y + 10 + (last_i as i32) * 22;
+                            let caret = editor.input.caret;
+                            let mut caret_pos: Option<(usize, usize)> = None;
+                            for (i, &(l_start, l_end, _)) in visible.iter().enumerate() {
+                                if caret >= l_start && caret <= l_end {
+                                    caret_pos = Some((i, caret - l_start));
+                                }
+                            }
+                            let (ci, cc) = caret_pos.unwrap_or_else(|| {
+                                let last_i = visible.len().saturating_sub(1);
+                                let last_len = visible.last().map(|l| l.2.chars().count()).unwrap_or(0);
+                                (last_i, last_len)
+                            });
+                            let cx_cur = win.x + 28 + (cc * GLYPH_WIDTH) as i32;
+                            let cy_cur = area_y + 10 + (ci as i32) * 22;
                             if cx_cur + 2 < win.x + 16 + area_w - 6 {
                                 comp.fill_rounded_rect(cx_cur, cy_cur + 2, 2, 16, 1, PEARL_TOP, 235);
                             }
@@ -1682,7 +1717,7 @@ pub fn run(
                         comp.draw_text(
                             win.x + 18,
                             win.y + win.h - 27,
-                            &format!("{} lines  |  {} bytes  |  Ctrl+S", lines.len(), editor.buffer.len()),
+                            &format!("{} lines  |  {}B  |  Ctrl+A/C/X/V/S", lines.len(), editor.input.text.len()),
                             TEXT_DIM,
                             win.x + win.w - 16,
                         );
@@ -2032,7 +2067,17 @@ pub fn run(
                         comp.draw_clay_rect(btn_home.0, btn_home.1, btn_home.2, btn_home.3, 8, CLAY_TOP, CLAY_BOTTOM, 30, true);
                         comp.draw_text_centered(btn_home, "Home", TEXT_PRIMARY);
                         comp.draw_recessed_well(url_x, tb_y, url_w, 26, 8);
-                        comp.draw_text(url_x + 10, tb_y + 4, &browser.url_input, TEXT_PRIMARY, url_x + url_w - 8);
+                        let show_caret = active && (now / (TIMER_HZ / 2)) % 2 == 0;
+                        url_input.draw_single_line(
+                            &mut comp,
+                            url_x,
+                            tb_y,
+                            url_w,
+                            26,
+                            active,
+                            show_caret,
+                            "Enter URL...",
+                        );
                         comp.draw_clay_rect(btn_go.0, btn_go.1, btn_go.2, btn_go.3, 8, PEARL_TOP, PEARL_BOT, 88, true);
                         comp.draw_text_centered(btn_go, "Go", TEXT_DARK);
 
@@ -2229,7 +2274,38 @@ pub fn run(
                 }
             }
 
-            comp.draw_cursor(m.x, m.y);
+            let cursor_kind = if resizing.is_some() {
+                CursorKind::ResizeNwSe
+            } else if let Some(idx) = order.iter().rev().copied().find(|&id| windows[id].open && windows[id].in_bounds(m.x, m.y)) {
+                let win = &windows[idx];
+                if win.saved_rect.is_none()
+                    && m.x >= win.x + win.w - 18
+                    && m.y >= win.y + win.h - 18
+                {
+                    CursorKind::ResizeNwSe
+                } else if win.id == WIN_BROWSER
+                    && hit_rect(m.x, m.y, (win.x + 124, win.y + TITLEBAR_H + 8, (win.w - 58 - 124 - 6).max(80), 26))
+                {
+                    CursorKind::IBeam
+                } else if win.id == WIN_EDITOR
+                    && hit_rect(m.x, m.y, (win.x + 16, win.y + TITLEBAR_H + 48, (win.w - 32).max(120), (win.h - 36 - TITLEBAR_H - 48).max(70)))
+                {
+                    CursorKind::IBeam
+                } else if win.id == WIN_FILES
+                    && hit_rect(m.x, m.y, (win.x + 16, win.y + TITLEBAR_H + 42, win.w - 32, 24))
+                {
+                    CursorKind::IBeam
+                } else if win.id == WIN_TERMINAL
+                    && hit_rect(m.x, m.y, (win.x + 12, win.y + TITLEBAR_H + 36, win.w - 24, (win.h - TITLEBAR_H - 48).max(40)))
+                {
+                    CursorKind::IBeam
+                } else {
+                    CursorKind::Arrow
+                }
+            } else {
+                CursorKind::Arrow
+            };
+            comp.draw_cursor_kind(m.x, m.y, cursor_kind);
             console::blit_frame(&comp.pixels);
         }
 

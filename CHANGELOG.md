@@ -3,6 +3,14 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.26.0] - 2026-12-29
+### Added
+- **Context-sensitive cursor shapes (`src/gui/theme.rs`, `src/gui/widgets.rs`, `src/gui/mod.rs`):** diagonal `ResizeNwSe` arrow when hovering/dragging a non-maximized window's bottom-right `18×18` resize corner, and `IBeam` over text inputs (Browser URL bar, Editor, Files filter, Terminal).
+- **Keyboard editing events (`src/keyboard.rs`):** added `Delete`, `Home`, `End`, `ShiftLeft`, `ShiftRight`, `ShiftHome`, `ShiftEnd`, `CtrlA`, `CtrlV`, `CtrlX`.
+- **Reusable `TextInput` widget & OS-wide clipboard (`src/gui/text_input.rs`, `src/gui/mod.rs`, `src/terminal/mod.rs`):**
+  - Caret navigation (`Left`/`Right`/`Home`/`End`, click to place caret), selection (`Shift+Arrow`/`Shift+Home`/`Shift+End`, `Ctrl+A`, mouse drag in Browser URL bar), selection highlight, and `Ctrl+C`/`Ctrl+X`/`Ctrl+V`/`Backspace`/`Delete` across Browser URL bar, File Manager filter, and Editor.
+  - Added `Ctrl+V` paste support in Terminal (`Terminal::paste_str`).
+
 ## [0.25.0] - 2026-12-29
 ### Added
 - **Corner-drag window resizing (`src/gui/mod.rs`):** drag the bottom-right 18×18 corner of any non-maximized window to resize smoothly (min `300×220`, clamped inside screen & dock bounds).

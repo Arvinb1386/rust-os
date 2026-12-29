@@ -6,6 +6,13 @@ use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
 use crate::console;
 use super::theme::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CursorKind {
+    Arrow,
+    ResizeNwSe,
+    IBeam,
+}
+
 pub(super) struct Compositor {
     w: usize,
     h: usize,
@@ -443,12 +450,17 @@ impl Compositor {
         self.draw_text(tx, ty, text, color, x + w - 2);
     }
 
-    pub(super) fn draw_cursor(&mut self, mx: i32, my: i32) {
-        for (ry, line) in CURSOR_SPRITE.iter().enumerate() {
+    pub(super) fn draw_cursor_kind(&mut self, mx: i32, my: i32, kind: CursorKind) {
+        let (rows, ox, oy): (&[&str], i32, i32) = match kind {
+            CursorKind::Arrow => (&CURSOR_SPRITE, 0, 0),
+            CursorKind::ResizeNwSe => (&RESIZE_CURSOR_SPRITE, 6, 6),
+            CursorKind::IBeam => (&IBEAM_CURSOR_SPRITE, 4, 7),
+        };
+        for (ry, line) in rows.iter().enumerate() {
             for (rx, b) in line.bytes().enumerate() {
                 match b {
-                    b'B' => self.set_px(mx + rx as i32, my + ry as i32, rgb(12, 14, 19)),
-                    b'W' => self.set_px(mx + rx as i32, my + ry as i32, rgb(248, 249, 252)),
+                    b'B' => self.set_px(mx - ox + rx as i32, my - oy + ry as i32, rgb(12, 14, 19)),
+                    b'W' => self.set_px(mx - ox + rx as i32, my - oy + ry as i32, rgb(248, 249, 252)),
                     _ => {}
                 }
             }

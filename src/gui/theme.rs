@@ -96,6 +96,46 @@ pub(super) const CURSOR_SPRITE: [&str; CURSOR_H] = [
     "      BB    ",
 ];
 
+/// Diagonal NW-SE resize arrow (14x14, hotspot at center 7,7).
+pub(super) const RESIZE_CURSOR_SPRITE: [&str; 14] = [
+    "BBBBBBB       ",
+    "BWWWWWB       ",
+    "BWWWWB        ",
+    "BWWWB         ",
+    "BWWBWB        ",
+    "BWB BWB       ",
+    "BB   BWB   BB ",
+    "      BWB BWB ",
+    "       BWBWWB ",
+    "        BWWWB ",
+    "       BWWWWB ",
+    "      BWWWWWB ",
+    "      BBBBBBB ",
+    "              ",
+];
+
+/// Text I-beam cursor (16x9, hotspot at center 4,7).
+pub(super) const IBEAM_CURSOR_SPRITE: [&str; 16] = [
+    "BBBB BBBB",
+    "BWWB BWWB",
+    " BBBWBBB ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    "   BWB   ",
+    " BBBWBBB ",
+    "BWWB BWWB",
+    "BBBB BBBB",
+];
+
+pub(super) const SEL_BG: u32 = rgb(92, 118, 152);
+
 /// Returns coverage alpha (0..=255) for an anti-aliased rounded rectangle SDF.
 #[inline]
 pub(super) fn rounded_rect_alpha(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, r: i32) -> u8 {
