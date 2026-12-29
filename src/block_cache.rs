@@ -1,5 +1,8 @@
 //! LRU-style 512-byte sector block cache with dirty write-back tracking.
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 pub const SECTOR_SIZE: usize = 512;
 pub const CACHE_SLOTS: usize = 64; // 32 KiB cache
 
@@ -27,16 +30,16 @@ impl CacheSlot {
 }
 
 pub struct BlockCache {
-    slots: [CacheSlot; CACHE_SLOTS],
+    slots: Vec<CacheSlot>,
     clock: u64,
     pub hits: u64,
     pub misses: u64,
 }
 
 impl BlockCache {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            slots: [CacheSlot::empty(); CACHE_SLOTS],
+            slots: vec![CacheSlot::empty(); CACHE_SLOTS],
             clock: 0,
             hits: 0,
             misses: 0,
