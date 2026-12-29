@@ -1161,13 +1161,13 @@ pub fn run(
                             browser.navigate(&target, true);
                             dirty = true;
                         }
-                        KeyEvent::ArrowDown => {
+                        KeyEvent::Down => {
                             if browser.scroll + 1 < browser.blocks.len() {
                                 browser.scroll += 1;
                                 dirty = true;
                             }
                         }
-                        KeyEvent::ArrowUp => {
+                        KeyEvent::Up => {
                             if browser.scroll > 0 {
                                 browser.scroll -= 1;
                                 dirty = true;
