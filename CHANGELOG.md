@@ -3,6 +3,13 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.35.0] - 2026-12-29
+### Added
+- **Phase 1 open-source core infrastructure (`Cargo.toml`, `src/logger.rs`, `src/main.rs`):**
+  - Integrated `no_std` crates: `log 0.4`, `spin 0.9` (`mutex`, `once`), and `x86_64 0.15` (`instructions`).
+  - Added `src/logger.rs`: idempotent `log::Log` backend backed by `spin::Once` and Allin OS's VirtualBox-safe COM1 serial driver.
+  - Emitted structured boot logs (`log::info!`) and CPU interrupt state check via `x86_64::instructions::interrupts::are_enabled()`.
+
 ## [0.34.0] - 2026-12-29
 ### Added
 - **Browser DOM engine and JavaScript interpreter (`src/browser/dom.rs`, `src/browser/js.rs`, `src/browser/mod.rs`, `src/gui/mod.rs`):**

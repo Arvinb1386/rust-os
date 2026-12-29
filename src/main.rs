@@ -20,6 +20,7 @@ mod interrupts;
 mod io;
 mod keyboard;
 mod limine;
+mod logger;
 mod memory;
 mod mouse;
 mod net;
@@ -119,13 +120,14 @@ fn firmware_label() -> &'static str {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     serial::init();
+    logger::init();
 
     let fw = firmware_label();
-    serial::_print(format_args!(
-        "=== {} (x86_64, {}) ===\n",
-        version::OS_TITLE,
-        fw
-    ));
+    log::info!("{} (x86_64, {}) boot started", version::OS_TITLE, fw);
+    log::info!(
+        "x86_64 interrupts enabled: {}",
+        x86_64::instructions::interrupts::are_enabled()
+    );
 
     if let Some(info) = BOOTLOADER_INFO_REQUEST.response() {
         serial::_print(format_args!(
