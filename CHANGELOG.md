@@ -3,6 +3,15 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.16.5] - 2026-12-29
+### Added
+- **Writable file & unlink syscalls (`src/task.rs`, `src/program.rs`, `src/syscall.rs`):** `open` now honours `OPEN_WRITE` (1), `OPEN_CREATE` (2), and `OPEN_TRUNC` (4); `write` works on writable file fds (>= 3, flushed to FAT32 on `close`); added `13 unlink(path, len)`.
+- **Internal console stdin/stdout rings (`src/serial.rs`, `src/syscall.rs`):** added `push_input` / `push_output` / `read_output` so a GUI Terminal can attach directly to `sh` without requiring COM1.
+- **No-COM1 CI check (`.github/workflows/ci.yml`):** added a `-serial none` QEMU boot/shutdown verification step to catch serial-port hangs automatically.
+### Fixed
+- **Selftest task timing flake (`src/selftest.rs`):** tolerate a faulting task exiting on a timer tick before `task::alive()` is read, and always clean up leftover tasks on failure so frames never leak into `shell`.
+- **Safer error handling (`src/fat32.rs`, `src/syscall.rs`):** replaced remaining `.unwrap()` calls in directory/path and argv parsing with structured `Result` errors.
+
 ## [0.16.0] - 2026-12-29
 ### Added
 - **Atomic OTA updates with rollback (`src/updater.rs`):** stage new kernel to `/boot/kernel.new`, verify size + `SHA-256` on read-back, preserve the existing kernel as `/boot/kernel.bak`, replace and re-verify `/boot/kernel` (restoring from backup on failure), and add a `Rust OS (Previous)` entry to `limine.conf`.

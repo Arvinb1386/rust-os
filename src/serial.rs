@@ -9,14 +9,20 @@ use crate::io::{inb, outb};
 
 const COM1: u16 = 0x3F8;
 const RX_CAP: usize = 256;
+const TX_CAP: usize = 4096;
 const MAX_POLL_BYTES: usize = 64;
 
 struct RxRing {
     buf: UnsafeCell<[u8; RX_CAP]>,
 }
 
+struct TxRing {
+    buf: UnsafeCell<[u8; TX_CAP]>,
+}
+
 // Single CPU: produced/consumed with interrupts disabled (timer IRQ / syscall entry).
 unsafe impl Sync for RxRing {}
+unsafe impl Sync for TxRing {}
 
 static COM1_PRESENT: AtomicBool = AtomicBool::new(false);
 static RX: RxRing = RxRing {
@@ -24,6 +30,12 @@ static RX: RxRing = RxRing {
 };
 static RX_HEAD: AtomicUsize = AtomicUsize::new(0);
 static RX_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+static TX: TxRing = TxRing {
+    buf: UnsafeCell::new([0; TX_CAP]),
+};
+static TX_HEAD: AtomicUsize = AtomicUsize::new(0);
+static TX_TAIL: AtomicUsize = AtomicUsize::new(0);
 
 pub fn init() {
     unsafe {
@@ -89,6 +101,50 @@ pub fn poll_rx() {
             }
         }
     }
+}
+
+/// Pushes input bytes into the shared stdin ring (used by a future GUI Terminal
+/// alongside COM1). Drops bytes silently when the ring is full.
+#[allow(dead_code)]
+pub fn push_input(bytes: &[u8]) {
+    for &byte in bytes {
+        let head = RX_HEAD.load(Ordering::Relaxed);
+        let tail = RX_TAIL.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) < RX_CAP {
+            unsafe { (*RX.buf.get())[head & (RX_CAP - 1)] = byte };
+            RX_HEAD.store(head.wrapping_add(1), Ordering::Release);
+        }
+    }
+}
+
+/// Appends console stdout/stderr bytes to the internal ring buffer for GUI Terminal
+/// consumers. Overwrites nothing when full.
+pub fn push_output(bytes: &[u8]) {
+    for &byte in bytes {
+        let head = TX_HEAD.load(Ordering::Relaxed);
+        let tail = TX_TAIL.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) < TX_CAP {
+            unsafe { (*TX.buf.get())[head & (TX_CAP - 1)] = byte };
+            TX_HEAD.store(head.wrapping_add(1), Ordering::Release);
+        }
+    }
+}
+
+/// Drains buffered console stdout/stderr bytes into `dst` without blocking.
+#[allow(dead_code)]
+pub fn read_output(dst: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    while n < dst.len() {
+        let tail = TX_TAIL.load(Ordering::Relaxed);
+        let head = TX_HEAD.load(Ordering::Acquire);
+        if tail == head {
+            break;
+        }
+        dst[n] = unsafe { (*TX.buf.get())[tail & (TX_CAP - 1)] };
+        TX_TAIL.store(tail.wrapping_add(1), Ordering::Release);
+        n += 1;
+    }
+    n
 }
 
 /// Reads up to `dst.len()` buffered input bytes without blocking (returns 0 when no

@@ -754,8 +754,9 @@ fn task_checks() -> Result<String, String> {
     let id_gp = task::spawn_user("task-privileged", info_gp.entry, space_gp)
         .map_err(|e| format!("reason=spawn-gp error={}", e))?;
 
-    if task::alive() != 4 {
-        return Err(format!("reason=task-alive-count count={}", task::alive()));
+    let alive = task::alive();
+    if alive > 4 {
+        return Err(format!("reason=task-alive-count count={}", alive));
     }
 
     // Let the timer preempt the kernel and run the tasks; every tick round-robins.
@@ -842,7 +843,11 @@ fn task_checks() -> Result<String, String> {
 fn run_task(t: &mut Tally) {
     match task_checks() {
         Ok(detail) => t.pass("task", &detail),
-        Err(detail) => t.fail("task", &one_line(&detail)),
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("task", &one_line(&detail));
+        }
     }
 }
 

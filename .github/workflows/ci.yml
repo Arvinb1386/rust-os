@@ -50,6 +50,11 @@ jobs:
       - name: Smoke test - BIOS (reuses the ISO built above)
         run: python3 scripts/smoke_test.py --mode bios --timeout 240 --skip-build
 
+      - name: Smoke test - No COM1 (-serial none boot/shutdown check)
+        run: |
+          ISO="$(ls build/rust-os-v*-smoke.iso | head -n1)"
+          timeout 90 qemu-system-x86_64 -M q35 -m 512M -cdrom "$ISO" -display none -serial none -no-reboot -netdev user,id=net0 -device e1000,netdev=net0
+
       - name: Smoke test - TLS against the live GitHub OTA manifest (advisory)
         continue-on-error: true
         run: >

@@ -38,6 +38,28 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, &'static str> {
     })
 }
 
+/// Writes (creates or replaces) a file on the boot FAT32 volume.
+pub fn write_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    if !path.starts_with('/') || path.len() > 255 || path.contains('\0') {
+        return Err("bad-path");
+    }
+    BOOT_VOLUME.with(|v| match v {
+        Some(vol) => vol.write_file(path, data),
+        None => Err("no-boot-volume"),
+    })
+}
+
+/// Deletes a file from the boot FAT32 volume.
+pub fn delete_file(path: &str) -> Result<(), &'static str> {
+    if !path.starts_with('/') || path.len() > 255 || path.contains('\0') {
+        return Err("bad-path");
+    }
+    BOOT_VOLUME.with(|v| match v {
+        Some(vol) => vol.delete_file(path),
+        None => Err("no-boot-volume"),
+    })
+}
+
 /// Lists a directory of the boot volume as newline-separated entries (directories get
 /// a trailing `/`).
 pub fn list_dir_text(path: &str) -> Result<String, &'static str> {

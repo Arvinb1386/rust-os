@@ -447,7 +447,7 @@ impl Fat32Volume {
         if parts.is_empty() {
             return Err("Empty path");
         }
-        let filename = String::from(*parts.last().unwrap());
+        let filename = String::from(*parts.last().ok_or("Empty path")?);
         let mut cur = self.root_clus;
         for &dir_name in &parts[..parts.len() - 1] {
             let entries = self.read_dir_entries_raw(cur)?;
@@ -536,7 +536,7 @@ impl Fat32Volume {
             found = Some((chain.len() - 1, 0));
         }
 
-        let (start_ci, start_slot) = found.unwrap();
+        let (start_ci, start_slot) = found.ok_or("No free directory slot")?;
         let mut records: Vec<[u8; 32]> = Vec::with_capacity(needed_slots);
         if need_lfn {
             let csum = short_name_checksum(&short);
@@ -589,7 +589,7 @@ impl Fat32Volume {
                 ci += 1;
                 if ci >= chain.len() {
                     let nc = self.alloc_cluster()?;
-                    let last = *chain.last().unwrap();
+                    let last = *chain.last().ok_or("Empty dir chain")?;
                     self.write_fat(last, nc)?;
                     chain.push(nc);
                 }

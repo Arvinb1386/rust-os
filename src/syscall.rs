@@ -17,6 +17,7 @@
 //!   10 read(fd, buf, len)                  -> bytes read (fd 0 = COM1 input)
 //!   11 close(fd)                           -> 0 or u64::MAX
 //!   12 readdir(path, len, buf, cap)        -> newline-separated listing bytes, u64::MAX on error
+//!   13 unlink(path, len)                   -> 0 or u64::MAX
 //!
 //! `argv` is an array of `{ ptr: u64, len: u64 }` entries in user memory. Wait status is
 //! the exit code, or `WAIT_FAULT_BIT | vector` when the child was killed by a fault.
@@ -44,6 +45,7 @@ pub const SYS_OPEN: u64 = 9;
 pub const SYS_READ: u64 = 10;
 pub const SYS_CLOSE: u64 = 11;
 pub const SYS_READDIR: u64 = 12;
+pub const SYS_UNLINK: u64 = 13;
 
 /// User RSP captured at `syscall` entry (single CPU, interrupts are off until it is saved).
 #[unsafe(no_mangle)]
@@ -171,12 +173,22 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
             return task::wait_current(a0, frame);
         }
         SYS_OPEN => match read_user_path(a0, a1) {
-            Ok(path) => task::open_current(&path),
+            Ok(path) => task::open_current(&path, a2),
             Err(_) => u64::MAX,
         },
         SYS_READ => sys_read(a0, a1, a2),
         SYS_CLOSE => task::close_current(a0),
         SYS_READDIR => sys_readdir(a0, a1, a2, a3),
+        SYS_UNLINK => match read_user_path(a0, a1) {
+            Ok(path) => {
+                if program::delete_file(&path).is_ok() {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+            Err(_) => u64::MAX,
+        },
         _ => u64::MAX, // ENOSYS
     };
 
@@ -220,8 +232,10 @@ fn read_user_argv(argv_ptr: u64, argc: u64) -> Result<Vec<String>, &'static str>
         if !task::copy_from_current(addr, &mut ent) {
             return Err("bad-argv-ptr");
         }
-        let p = u64::from_le_bytes(ent[0..8].try_into().unwrap());
-        let l = u64::from_le_bytes(ent[8..16].try_into().unwrap()) as usize;
+        let p_bytes: [u8; 8] = ent[0..8].try_into().map_err(|_| "bad-argv-ent")?;
+        let l_bytes: [u8; 8] = ent[8..16].try_into().map_err(|_| "bad-argv-ent")?;
+        let p = u64::from_le_bytes(p_bytes);
+        let l = u64::from_le_bytes(l_bytes) as usize;
         if l > task::MAX_ARG_LEN {
             return Err("arg-too-long");
         }
@@ -284,9 +298,12 @@ fn sys_readdir(path_ptr: u64, path_len: u64, buf: u64, cap: u64) -> u64 {
     n as u64
 }
 
-/// `write(fd, buf, len)`: copies up to 128 bytes from the calling task's buffer to COM1
-/// and into the kernel capture buffer used by the smoke tests.
+/// `write(fd, buf, len)`: writes up to 128 bytes to COM1 + console ring + capture
+/// buffer for stdout/stderr (fd 1/2), or writes to a writable file fd (>= 3).
 fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
+    if fd >= task::FIRST_FILE_FD {
+        return task::write_file_current(fd, buf, len);
+    }
     if fd != 1 && fd != 2 {
         return u64::MAX;
     }
@@ -301,6 +318,7 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
     for &b in &tmp[..len] {
         serial::write_byte(b);
     }
+    serial::push_output(&tmp[..len]);
     task::capture_output(&tmp[..len]);
     len as u64
 }
