@@ -2,6 +2,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::fat32::Fat32Volume;
 use crate::interrupts::TIMER_HZ;
@@ -10,7 +11,7 @@ use crate::ramfs::RamFs;
 use crate::version;
 
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/latest.json";
+    "https://api.github.com/repos/Arvinb1386/rust-os/releases/latest";
 
 #[derive(Clone, Debug)]
 pub struct UpdateManifest {
@@ -25,6 +26,10 @@ pub enum UpdateState {
     Idle,
     Checking(String),
     Downloading(String),
+    Installing {
+        pct: usize,
+        label: String,
+    },
     UpToDate(String),
     Available(UpdateManifest),
     Downloaded {
@@ -42,6 +47,14 @@ pub enum UpdateJob {
     Download {
         manifest: UpdateManifest,
         http: HttpJob,
+    },
+    Install {
+        manifest: UpdateManifest,
+        body: Vec<u8>,
+        stage: u8,
+        digest: String,
+        verified: bool,
+        has_backup: bool,
     },
 }
 
@@ -63,20 +76,155 @@ impl UpdateJob {
         ramfs: &mut RamFs,
         mounted_vol: Option<&Fat32Volume>,
     ) -> Option<UpdateState> {
-        match self {
+        let mut next_install: Option<UpdateJob> = None;
+        let out = match self {
             Self::Check(http) => match http.step() {
                 JobPoll::Pending(stage) => Some(UpdateState::Checking(stage)),
                 JobPoll::Done(res) => Some(finish_check(res)),
             },
             Self::Download { manifest, http } => match http.step() {
                 JobPoll::Pending(stage) => Some(UpdateState::Downloading(stage)),
-                JobPoll::Done(res) => Some(finish_download(manifest, res, ramfs, mounted_vol)),
+                JobPoll::Done(res) => match res {
+                    Ok(resp) => {
+                        if resp.status_code != 200 {
+                            Some(UpdateState::Error(format!("Download HTTP {}", resp.status_code)))
+                        } else {
+                            let is_elf = resp.body.len() > 64 && &resp.body[0..4] == b"\x7fELF";
+                            if is_elf && mounted_vol.is_some() {
+                                next_install = Some(Self::Install {
+                                    manifest: manifest.clone(),
+                                    body: resp.body,
+                                    stage: 0,
+                                    digest: String::new(),
+                                    verified: false,
+                                    has_backup: false,
+                                });
+                                Some(UpdateState::Installing {
+                                    pct: 10,
+                                    label: String::from("Verifying SHA-256 checksum..."),
+                                })
+                            } else {
+                                Some(finish_download(manifest, Ok(resp), ramfs, mounted_vol))
+                            }
+                        }
+                    }
+                    Err(e) => Some(UpdateState::Error(e)),
+                },
             },
+            Self::Install { manifest, body, stage, digest, verified, has_backup } => {
+                let Some(vol) = mounted_vol else {
+                    return Some(UpdateState::Error(String::from("Disk unmounted")));
+                };
+                match *stage {
+                    0 => {
+                        let d = sha256_hex(body);
+                        let ver_ok = if !manifest.sha256.is_empty() {
+                            if !d.eq_ignore_ascii_case(manifest.sha256.trim()) {
+                                return Some(UpdateState::Error(String::from("SHA-256 mismatch!")));
+                            }
+                            true
+                        } else {
+                            false
+                        };
+                        *digest = d;
+                        *verified = ver_ok;
+                        *stage = 1;
+                        Some(UpdateState::Installing {
+                            pct: 30,
+                            label: String::from("Staging /boot/kernel.new..."),
+                        })
+                    }
+                    1 => {
+                        if let Err(e) = vol.write_file("/boot/kernel.new", body) {
+                            return Some(UpdateState::Error(format!("Stage write error: {}", e)));
+                        }
+                        *stage = 2;
+                        Some(UpdateState::Installing {
+                            pct: 55,
+                            label: String::from("Verifying staged kernel..."),
+                        })
+                    }
+                    2 => {
+                        match vol.read_file("/boot/kernel.new") {
+                            Ok(staged) if staged.len() == body.len() && &staged[0..4] == b"\x7fELF" => {}
+                            Ok(_) => {
+                                let _ = vol.delete_file("/boot/kernel.new");
+                                return Some(UpdateState::Error(String::from("Staged kernel verify failed!")));
+                            }
+                            Err(e) => {
+                                let _ = vol.delete_file("/boot/kernel.new");
+                                return Some(UpdateState::Error(format!("Stage readback error: {}", e)));
+                            }
+                        }
+                        *stage = 3;
+                        Some(UpdateState::Installing {
+                            pct: 70,
+                            label: String::from("Backing up previous kernel..."),
+                        })
+                    }
+                    3 => {
+                        *has_backup = match vol.read_file("/boot/kernel") {
+                            Ok(prev) if prev.len() > 64 && &prev[0..4] == b"\x7fELF" => {
+                                vol.write_file("/boot/kernel.bak", &prev).is_ok()
+                            }
+                            _ => false,
+                        };
+                        *stage = 4;
+                        Some(UpdateState::Installing {
+                            pct: 85,
+                            label: String::from("Installing /boot/kernel..."),
+                        })
+                    }
+                    4 => {
+                        if let Err(e) = vol.write_file("/boot/kernel", body) {
+                            return Some(UpdateState::Error(format!("Disk write error: {}", e)));
+                        }
+                        let _ = vol.delete_file("/boot/kernel.new");
+                        let ver_clean = manifest.version.trim_start_matches('v');
+                        let conf = if *has_backup {
+                            format!(
+                                "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n\n/Rust OS (Previous)\n    protocol: limine\n    path: boot():/boot/kernel.bak\n    cmdline: installed=1\n",
+                                ver_clean
+                            )
+                        } else {
+                            format!(
+                                "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
+                                ver_clean
+                            )
+                        };
+                        if let Err(e) = vol.write_file("/boot/limine/limine.conf", conf.as_bytes()) {
+                            return Some(UpdateState::Error(format!("Config write error: {}", e)));
+                        }
+                        *stage = 5;
+                        Some(UpdateState::Downloaded {
+                            version: manifest.version.clone(),
+                            filename: String::from("/boot/kernel (Disk)"),
+                            bytes: body.len(),
+                            verified: *verified,
+                            disk_updated: true,
+                        })
+                    }
+                    _ => Some(UpdateState::Downloaded {
+                        version: manifest.version.clone(),
+                        filename: String::from("/boot/kernel (Disk)"),
+                        bytes: body.len(),
+                        verified: *verified,
+                        disk_updated: true,
+                    }),
+                }
+            }
+        };
+        if let Some(job) = next_install {
+            *self = job;
         }
+        out
     }
 
     pub fn is_done_state(state: &UpdateState) -> bool {
-        !matches!(state, UpdateState::Checking(_) | UpdateState::Downloading(_))
+        !matches!(
+            state,
+            UpdateState::Checking(_) | UpdateState::Downloading(_) | UpdateState::Installing { .. }
+        )
     }
 }
 

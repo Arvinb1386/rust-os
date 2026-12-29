@@ -3,6 +3,15 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.18.0] - 2026-12-29
+### Added
+- **Non-blocking stepped OTA installer (`src/updater.rs`, `src/gui.rs`):** split SHA-256 verification, staging to `/boot/kernel.new`, read-back verification, `/boot/kernel.bak` backup, kernel installation, and `limine.conf` update across separate frames (`UpdateJob::Install`) so the UI stays responsive with a live percentage progress bar instead of freezing after download.
+### Changed
+- **GitHub Releases API as default OTA source (`src/updater.rs`):** switched `DEFAULT_MANIFEST_URL` to `https://api.github.com/repos/Arvinb1386/rust-os/releases/latest` (1-minute cache instead of 5 minutes on `raw.githubusercontent.com`).
+- **Cleaner Updater UI (`src/gui.rs`):** removed the raw URL input box and replaced it with a sleek progress bar showing check/download/install progress.
+- **Clean desktop on boot (`src/gui.rs`):** `System` and `Files` windows no longer auto-open at startup.
+- **Top bar RTC clock (`src/gui.rs`):** display real system time (`HH:MM:SS` from `rtc::read_datetime()`) instead of uptime.
+
 ## [0.17.0] - 2026-12-29
 ### Added
 - **Dark Clay + Glass boot splash screen (`src/boot_splash.rs`, `src/console.rs`, `src/main.rs`):** zero-allocation, integer-only boot screen featuring a radial obsidian glow, sculpted clay emblem tile, 2× tracked `RUST OS` wordmark, version subtitle, recessed pill progress bar, and live boot stage labels before `gui::run()` starts.

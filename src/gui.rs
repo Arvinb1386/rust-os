@@ -477,6 +477,16 @@ impl Compositor {
     }
 
     /// Smoothly gliding indeterminate progress pill inside a recessed clay track.
+    fn draw_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize, top: u32, bot: u32) {
+        let r = h / 2;
+        self.draw_recessed_well(x, y, w, h, r);
+        let inner_w = (w - 4).max(0);
+        let fill_w = (inner_w * pct.min(100) as i32) / 100;
+        if fill_w >= 6 {
+            self.draw_clay_rect(x + 2, y + 2, fill_w, h - 4, (h - 4) / 2, top, bot, 90, true);
+        }
+    }
+
     fn draw_indeterminate_bar(&mut self, x: i32, y: i32, w: i32, h: i32, tick: u64) {
         let r = h / 2;
         self.draw_recessed_well(x, y, w, h, r);
@@ -864,7 +874,7 @@ pub fn run(
             w: sys_w,
             h: sys_h,
             saved_rect: None,
-            open: true,
+            open: false,
         },
         Window {
             id: WIN_FILES,
@@ -874,7 +884,7 @@ pub fn run(
             w: files_w,
             h: files_h,
             saved_rect: None,
-            open: true,
+            open: false,
         },
         Window {
             id: WIN_EDITOR,
@@ -1099,20 +1109,11 @@ pub fn run(
                         _ => {}
                     },
                     Some(WIN_UPDATER) => match ev {
-                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
-                            if update_url.len() < 128 {
-                                update_url.push(ch);
-                                dirty = true;
-                            }
-                        }
-                        KeyEvent::Backspace => {
-                            if update_url.pop().is_some() {
-                                dirty = true;
-                            }
-                        }
                         KeyEvent::Enter => {
-                            if !matches!(update_state, UpdateState::Checking(_) | UpdateState::Downloading(_))
-                                && update_job.is_none()
+                            if !matches!(
+                                update_state,
+                                UpdateState::Checking(_) | UpdateState::Downloading(_) | UpdateState::Installing { .. }
+                            ) && update_job.is_none()
                             {
                                 if !net::config().dhcp_ok && nic::info().present {
                                     let dhcp_ready = if dhcp_job.is_some() {
@@ -1420,7 +1421,10 @@ pub fn run(
                                             update_job = None;
                                             pending_check_after_dhcp = false;
                                             update_state = UpdateState::Idle;
-                                        } else if !matches!(update_state, UpdateState::Downloading(_)) && update_job.is_none() {
+                                        } else if !matches!(
+                                            update_state,
+                                            UpdateState::Downloading(_) | UpdateState::Installing { .. }
+                                        ) && update_job.is_none() {
                                             if !net::config().dhcp_ok && nic::info().present {
                                                 let dhcp_ready = if dhcp_job.is_some() {
                                                     true
@@ -1651,7 +1655,10 @@ pub fn run(
             || ping_job.is_some()
             || update_job.is_some()
             || install_job.is_some()
-            || matches!(update_state, UpdateState::Checking(_) | UpdateState::Downloading(_));
+            || matches!(
+                update_state,
+                UpdateState::Checking(_) | UpdateState::Downloading(_) | UpdateState::Installing { .. }
+            );
         let refresh_interval = if busy_net { TIMER_HZ / 20 } else { TIMER_HZ / 2 };
         if now.saturating_sub(last_tick) >= refresh_interval {
             last_tick = now;
@@ -1665,7 +1672,7 @@ pub fn run(
 
             let active_id = order.iter().rev().copied().find(|&id| windows[id].open);
             let mem = memory::stats();
-            let secs = now / TIMER_HZ;
+            let dt = crate::rtc::read_datetime();
 
             // --- Minimal Frosted Top Status Bar ---
             comp.blur_region(0, 0, sw_i, TOPBAR_H, 6);
@@ -1674,7 +1681,7 @@ pub fn run(
             comp.draw_text(16, 7, version::OS_NAME, TEXT_PRIMARY, 200);
             comp.draw_text(98, 7, version::VERSION_TAG, TEXT_DIM, 220);
 
-            let clock_str = format!("{:02}:{:02}", secs / 60, secs % 60);
+            let clock_str = format!("{:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second);
             let clock_w = (clock_str.len() * GLYPH_WIDTH) as i32;
             comp.draw_text((sw_i - clock_w) / 2, 7, &clock_str, TEXT_PRIMARY, sw_i);
 
@@ -2127,30 +2134,35 @@ pub fn run(
                             comp.draw_text_centered(btn_ping, "Ping GW", TEXT_PRIMARY);
                         }
 
-                        // Update Server URL input well
+                        // Update Progress overview (no raw URL shown)
                         let uy = win.y + TITLEBAR_H + 162;
-                        comp.draw_text(bx, uy, &format!("OTA Update Server (current: {})", version::VERSION_TAG), TEXT_PRIMARY, max_x);
-                        comp.draw_recessed_well(bx, uy + 24, card_w, 32, 10);
-                        let max_url_chars = ((card_w - 28).max(10) as usize) / GLYPH_WIDTH;
-                        let url_chars = update_url.chars().count();
-                        let skip_chars = url_chars.saturating_sub(max_url_chars);
-                        let url_start = update_url
-                            .char_indices()
-                            .nth(skip_chars)
-                            .map(|(i, _)| i)
-                            .unwrap_or(update_url.len());
-                        let visible_url = &update_url[url_start..];
-                        comp.draw_text(bx + 12, uy + 30, visible_url, TEXT_MUTED, bx + card_w - 12);
-                        if active && (now / (TIMER_HZ / 2)) % 2 == 0 {
-                            let cur_x = bx + 12 + (visible_url.chars().count() * GLYPH_WIDTH) as i32;
-                            if cur_x + 2 < bx + card_w - 8 {
-                                comp.fill_rounded_rect(cur_x, uy + 32, 2, 16, 1, PEARL_TOP, 225);
+                        comp.draw_text(bx, uy, &format!("System Update (current: {})", version::VERSION_TAG), TEXT_PRIMARY, max_x);
+                        match &update_state {
+                            UpdateState::Installing { pct, .. } => {
+                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, *pct, PEARL_TOP, PEARL_BOT);
+                                let pct_lbl = format!("{}%", pct);
+                                comp.draw_text(bx + card_w - 40, uy, &pct_lbl, TEXT_MUTED, max_x);
+                            }
+                            UpdateState::Downloaded { .. } => {
+                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, 100, STATUS_SAGE, STATUS_SAGE);
+                                comp.draw_text(bx + card_w - 44, uy, "100%", STATUS_SAGE, max_x);
+                            }
+                            UpdateState::Checking(_) | UpdateState::Downloading(_) => {
+                                comp.draw_indeterminate_bar(bx, uy + 28, card_w, 16, now);
+                            }
+                            UpdateState::UpToDate(_) => {
+                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, 100, STATUS_SAGE, STATUS_SAGE);
+                            }
+                            _ => {
+                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, 0, PEARL_TOP, PEARL_BOT);
                             }
                         }
 
                         // Updater action buttons
                         let is_checking = matches!(update_state, UpdateState::Checking(_));
                         let is_downloading = matches!(update_state, UpdateState::Downloading(_));
+                        let is_installing = matches!(update_state, UpdateState::Installing { .. });
+                        let is_busy = is_downloading || is_installing;
                         let btn_check = (win.x + 20, win.y + TITLEBAR_H + 228, 136, 30);
                         let btn_dl = (win.x + 166, win.y + TITLEBAR_H + 228, 132, 30);
                         let btn_reset = (win.x + 308, win.y + TITLEBAR_H + 228, 86, 30);
@@ -2164,7 +2176,7 @@ pub fn run(
 
                         let can_dl = matches!(&update_state, UpdateState::Available(m) if !m.url.is_empty());
                         let can_reboot = matches!(update_state, UpdateState::Downloaded { disk_updated: true, .. });
-                        let dl_highlight = can_dl || is_downloading || can_reboot;
+                        let dl_highlight = can_dl || is_busy || can_reboot;
                         comp.draw_clay_rect(
                             btn_dl.0,
                             btn_dl.1,
@@ -2179,6 +2191,9 @@ pub fn run(
                         if is_downloading {
                             comp.draw_spinner(btn_dl.0 + 20, btn_dl.1 + btn_dl.3 / 2, 6, now, PEARL_TOP);
                             comp.draw_text(btn_dl.0 + 38, btn_dl.1 + 5, "Loading", TEXT_PRIMARY, btn_dl.0 + btn_dl.2 - 6);
+                        } else if is_installing {
+                            comp.draw_spinner(btn_dl.0 + 20, btn_dl.1 + btn_dl.3 / 2, 6, now, PEARL_TOP);
+                            comp.draw_text(btn_dl.0 + 38, btn_dl.1 + 5, "Install", TEXT_PRIMARY, btn_dl.0 + btn_dl.2 - 6);
                         } else if can_reboot {
                             comp.draw_text_centered(btn_dl, "Reboot", STATUS_SAGE);
                         } else {
@@ -2198,14 +2213,13 @@ pub fn run(
                         comp.draw_recessed_well(bx, sy, card_w, sh_card, 12);
                         match &update_state {
                             UpdateState::Idle => {
-                                comp.draw_text(bx + 14, sy + 14, "Ready. Click Check to query GitHub Releases.", TEXT_MUTED, bx + card_w - 12);
-                                comp.draw_text(bx + 14, sy + 38, "Uses native TLS 1.3/1.2 HTTPS + webpki roots.", TEXT_DIM, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 14, "Ready. Click Check to look for updates.", TEXT_MUTED, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 38, "Uses verified HTTPS + SHA-256 checksums.", TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::Checking(stage) => {
                                 comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
                                 comp.draw_text(bx + 36, sy + 10, "Checking for updates...", PEARL_TOP, bx + card_w - 12);
-                                comp.draw_indeterminate_bar(bx + 14, sy + 38, card_w - 28, 10, now);
-                                comp.draw_text(bx + 14, sy + 55, stage, TEXT_DIM, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 40, stage, TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::Downloading(stage) => {
                                 let hdr = match &update_job {
@@ -2216,8 +2230,12 @@ pub fn run(
                                 };
                                 comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
                                 comp.draw_text(bx + 36, sy + 10, &hdr, PEARL_TOP, bx + card_w - 12);
-                                comp.draw_indeterminate_bar(bx + 14, sy + 38, card_w - 28, 10, now);
-                                comp.draw_text(bx + 14, sy + 55, stage, TEXT_DIM, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 40, stage, TEXT_DIM, bx + card_w - 12);
+                            }
+                            UpdateState::Installing { pct, label } => {
+                                comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
+                                comp.draw_text(bx + 36, sy + 10, &format!("Installing update... {}%", pct), PEARL_TOP, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 40, label, TEXT_DIM, bx + card_w - 12);
                             }
                             UpdateState::UpToDate(v) => {
                                 comp.draw_text(bx + 14, sy + 16, &format!("Up to date (latest: v{})", v.trim_start_matches('v')), STATUS_SAGE, bx + card_w - 12);
