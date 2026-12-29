@@ -3,6 +3,13 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.25.0] - 2026-12-29
+### Added
+- **Corner-drag window resizing (`src/gui/mod.rs`):** drag the bottom-right 18×18 corner of any non-maximized window to resize smoothly (min `300×220`, clamped inside screen & dock bounds).
+- **Terminal keyboard shortcuts (`src/terminal/mod.rs`):** added `Ctrl+C` (cancel line / send `0x03`) and `Ctrl+L` (clear screen).
+### Changed
+- **Modularized `src/gui/`:** split monochrome theme & constants into `src/gui/theme.rs` (124 lines) and compositor/clay/SDF widgets into `src/gui/widgets.rs` (458 lines), keeping desktop event loop in `src/gui/mod.rs`.
+
 ## [0.24.0] - 2026-12-29
 ### Added
 - **Southstar-inspired native Web Browser (`src/browser/`, Dock `Web` app in `src/gui.rs`):**

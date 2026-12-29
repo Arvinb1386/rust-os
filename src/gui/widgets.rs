@@ -1,0 +1,458 @@
+//! Region-scoped blur compositor, SDF rounded rectangles, clay widgets & text rendering.
+
+use alloc::vec;
+use alloc::vec::Vec;
+use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
+use crate::console;
+use super::theme::*;
+
+pub(super) struct Compositor {
+    w: usize,
+    h: usize,
+    wallpaper: Vec<u32>,
+    pixels: Vec<u32>,
+    blur_tmp: Vec<u32>,
+}
+
+impl Compositor {
+    pub(super) fn new(w: usize, h: usize) -> Self {
+        let mut comp = Self {
+            w,
+            h,
+            wallpaper: vec![WALL_TOP; w * h],
+            pixels: vec![WALL_TOP; w * h],
+            blur_tmp: Vec::new(),
+        };
+        comp.generate_wallpaper();
+        comp
+    }
+
+    /// Generates a calm, sculpted monochrome dark backdrop with soft light orbs
+    /// and a subtle matte-clay arch/ring so frosted glass blur visibly shines through.
+    pub(super) fn generate_wallpaper(&mut self) {
+        let w = self.w;
+        let h = self.h;
+        let wi = w as i64;
+        let hi = h as i64;
+
+        // Three restrained monochrome light sources (silver-graphite & warm pewter)
+        let o1x = (wi * 24) / 100;
+        let o1y = (hi * 28) / 100;
+        let o1r2 = ((wi * 36) / 100).max(120).pow(2);
+
+        let o2x = (wi * 76) / 100;
+        let o2y = (hi * 66) / 100;
+        let o2r2 = ((wi * 42) / 100).max(140).pow(2);
+
+        let o3x = (wi * 52) / 100;
+        let o3y = (hi * 92) / 100;
+        let o3r2 = ((wi * 30) / 100).max(100).pow(2);
+
+        // Soft floating monochrome ring/disc behind windows for authentic glass refraction
+        let ring_cx = (wi * 52) / 100;
+        let ring_cy = (hi * 44) / 100;
+        let ring_r = (hi * 31) / 100;
+        let ring_thick = (hi * 7) / 100;
+
+        for y in 0..h {
+            let yi = y as i64;
+            let ty = ((y * 255) / h.max(1)) as u8;
+            let base_row = blend(WALL_BOTTOM, WALL_TOP, ty);
+            let row_off = y * w;
+            for x in 0..w {
+                let xi = x as i64;
+                let mut c = base_row;
+
+                // Soft radial orb 1 (cool silver-graphite glow)
+                let d1 = (xi - o1x) * (xi - o1x) + (yi - o1y) * (yi - o1y);
+                if d1 < o1r2 {
+                    let s = (o1r2 - d1) * 100 / o1r2;
+                    let a = ((s * s) / 180).min(56) as u8;
+                    c = blend(rgb(96, 102, 120), c, a);
+                }
+
+                // Soft radial orb 2 (warm graphite glow)
+                let d2 = (xi - o2x) * (xi - o2x) + (yi - o2y) * (yi - o2y);
+                if d2 < o2r2 {
+                    let s = (o2r2 - d2) * 100 / o2r2;
+                    let a = ((s * s) / 190).min(48) as u8;
+                    c = blend(rgb(104, 100, 110), c, a);
+                }
+
+                // Subtle bottom-center ambient bounce under dock
+                let d3 = (xi - o3x) * (xi - o3x) + (yi - o3y) * (yi - o3y);
+                if d3 < o3r2 {
+                    let s = (o3r2 - d3) * 100 / o3r2;
+                    let a = ((s * s) / 220).min(42) as u8;
+                    c = blend(rgb(138, 142, 156), c, a);
+                }
+
+                // Soft sculpted monochrome clay ring (gives glass windows something rich to blur)
+                let dr2 = (xi - ring_cx) * (xi - ring_cx) + (yi - ring_cy) * (yi - ring_cy);
+                let inner = (ring_r - ring_thick).max(0);
+                let outer = ring_r + ring_thick;
+                if dr2 >= inner * inner && dr2 <= outer * outer {
+                    let dist = isqrt_u64(dr2 as u64) as i64;
+                    let edge = (dist - ring_r).abs();
+                    if edge < ring_thick {
+                        let f = ((ring_thick - edge) * 255) / ring_thick.max(1);
+                        let shade = if yi < ring_cy {
+                            rgb(148, 152, 168)
+                        } else {
+                            rgb(70, 74, 88)
+                        };
+                        let alpha = ((f * 42) / 255) as u8;
+                        c = blend(shade, c, alpha);
+                    }
+                }
+
+                self.wallpaper[row_off + x] = c;
+            }
+        }
+    }
+
+    pub(super) fn reset_frame(&mut self) {
+        self.pixels.copy_from_slice(&self.wallpaper);
+    }
+
+    #[inline]
+    pub(super) fn set_px(&mut self, x: i32, y: i32, color: u32) {
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            self.pixels[(y as usize) * self.w + (x as usize)] = color;
+        }
+    }
+
+    #[inline]
+    pub(super) fn blend_px(&mut self, x: i32, y: i32, fg: u32, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
+            let idx = (y as usize) * self.w + (x as usize);
+            self.pixels[idx] = if alpha == 255 {
+                fg
+            } else {
+                blend(fg, self.pixels[idx], alpha)
+            };
+        }
+    }
+
+    /// Applies a fast 2x-downsampled frosted blur to a bounded region for silky-smooth glassmorphism.
+    pub(super) fn blur_region(&mut self, x: i32, y: i32, w: i32, h: i32, _radius: usize) {
+        let x0 = x.clamp(0, self.w as i32) as usize;
+        let y0 = y.clamp(0, self.h as i32) as usize;
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32) as usize;
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        // 4x downsampled grid for creamy wide-radius glass blur at very low CPU cost
+        let dw = rw.div_ceil(4).max(1);
+        let dh = rh.div_ceil(4).max(1);
+        let need = dw * dh * 2;
+        if self.blur_tmp.len() < need {
+            self.blur_tmp.resize(need, 0);
+        }
+        let (ds, tmp) = self.blur_tmp.split_at_mut(dw * dh);
+
+        // Downsample 4x4 blocks by averaging corner/center samples
+        for gy in 0..dh {
+            let sy0 = (y0 + gy * 4).min(self.h - 1);
+            let sy1 = (sy0 + 2).min(self.h - 1);
+            for gx in 0..dw {
+                let sx0 = (x0 + gx * 4).min(self.w - 1);
+                let sx1 = (sx0 + 2).min(self.w - 1);
+                let p0 = self.pixels[sy0 * self.w + sx0];
+                let p1 = self.pixels[sy0 * self.w + sx1];
+                let p2 = self.pixels[sy1 * self.w + sx0];
+                let p3 = self.pixels[sy1 * self.w + sx1];
+                let r = (((p0 >> 16) & 0xFF) + ((p1 >> 16) & 0xFF) + ((p2 >> 16) & 0xFF) + ((p3 >> 16) & 0xFF)) >> 2;
+                let g = (((p0 >> 8) & 0xFF) + ((p1 >> 8) & 0xFF) + ((p2 >> 8) & 0xFF) + ((p3 >> 8) & 0xFF)) >> 2;
+                let b = ((p0 & 0xFF) + (p1 & 0xFF) + (p2 & 0xFF) + (p3 & 0xFF)) >> 2;
+                ds[gy * dw + gx] = (r << 16) | (g << 8) | b;
+            }
+        }
+
+        // Fast 3-tap horizontal + vertical pass on downsampled grid -> tmp then back to ds
+        for gy in 0..dh {
+            let row = gy * dw;
+            for gx in 0..dw {
+                let l = ds[row + gx.saturating_sub(1)];
+                let c = ds[row + gx];
+                let rt = ds[row + (gx + 1).min(dw - 1)];
+                let r = (((l >> 16) & 0xFF) + (((c >> 16) & 0xFF) << 1) + ((rt >> 16) & 0xFF)) >> 2;
+                let g = (((l >> 8) & 0xFF) + (((c >> 8) & 0xFF) << 1) + ((rt >> 8) & 0xFF)) >> 2;
+                let b = ((l & 0xFF) + ((c & 0xFF) << 1) + (rt & 0xFF)) >> 2;
+                tmp[row + gx] = (r << 16) | (g << 8) | b;
+            }
+        }
+        for gy in 0..dh {
+            let u = gy.saturating_sub(1) * dw;
+            let c_row = gy * dw;
+            let d = (gy + 1).min(dh - 1) * dw;
+            for gx in 0..dw {
+                let pu = tmp[u + gx];
+                let pc = tmp[c_row + gx];
+                let pd = tmp[d + gx];
+                let r = (((pu >> 16) & 0xFF) + (((pc >> 16) & 0xFF) << 1) + ((pd >> 16) & 0xFF)) >> 2;
+                let g = (((pu >> 8) & 0xFF) + (((pc >> 8) & 0xFF) << 1) + ((pd >> 8) & 0xFF)) >> 2;
+                let b = ((pu & 0xFF) + ((pc & 0xFF) << 1) + (pd & 0xFF)) >> 2;
+                ds[c_row + gx] = (r << 16) | (g << 8) | b;
+            }
+        }
+
+        // Write blurred result back into pixels
+        for ry in 0..rh {
+            let gy = (ry / 4).min(dh - 1);
+            let dst_row = (y0 + ry) * self.w + x0;
+            let src_row = gy * dw;
+            for rx in 0..rw {
+                self.pixels[dst_row + rx] = ds[src_row + (rx / 4).min(dw - 1)];
+            }
+        }
+    }
+
+    pub(super) fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha: u8) {
+        if w <= 0 || h <= 0 || alpha == 0 {
+            return;
+        }
+        let x0 = x.clamp(0, self.w as i32);
+        let y0 = y.clamp(0, self.h as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let cov = rounded_rect_alpha(px, py, x, y, w, h, r);
+                if cov > 0 {
+                    let a = ((cov as u16 * alpha as u16) / 255) as u8;
+                    self.blend_px(px, py, color, a);
+                }
+            }
+        }
+    }
+
+    pub(super) fn draw_rounded_border(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha_top: u8, alpha_bot: u8) {
+        if w <= 2 || h <= 2 {
+            return;
+        }
+        let x0 = x.clamp(0, self.w as i32);
+        let y0 = y.clamp(0, self.h as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let ir = (r - 1).max(0);
+        for py in y0..y1 {
+            let t = ((py - y).max(0) as u32 * 255) / (h.max(1) as u32);
+            let edge_alpha = ((alpha_top as u32 * (255 - t) + alpha_bot as u32 * t) / 255) as u8;
+            for px in x0..x1 {
+                let outer = rounded_rect_alpha(px, py, x, y, w, h, r);
+                if outer == 0 {
+                    continue;
+                }
+                let inner = rounded_rect_alpha(px, py, x + 1, y + 1, w - 2, h - 2, ir);
+                let ring = outer.saturating_sub(inner);
+                if ring > 0 {
+                    let a = ((ring as u16 * edge_alpha as u16) / 255) as u8;
+                    self.blend_px(px, py, color, a);
+                }
+            }
+        }
+    }
+
+    /// Soft multi-layer ambient shadow for floating clay & glass elements.
+    pub(super) fn draw_soft_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, depth: i32) {
+        self.fill_rounded_rect(x - depth, y + depth / 2 + 2, w + depth * 2, h + depth, r + depth, SHADOW_COLOR, 28);
+        self.fill_rounded_rect(x - depth / 2, y + depth / 2 + 1, w + depth, h + depth / 2, r + depth / 2, SHADOW_COLOR, 42);
+        self.fill_rounded_rect(x, y + 3, w, h, r, SHADOW_COLOR, 65);
+    }
+
+    /// Frosted glass panel: shadow + live blur behind + dark tint + specular rim highlight.
+    pub(super) fn draw_glass_panel(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, tint: u32, tint_alpha: u8, active: bool) {
+        self.draw_soft_shadow(x, y, w, h, r, if active { 14 } else { 9 });
+        // Fast frosted blur behind the panel
+        self.blur_region(x, y, w, h, 8);
+        self.fill_rounded_rect(x, y, w, h, r, tint, tint_alpha);
+        // Subtle inner top gloss sheen
+        self.fill_rounded_rect(x + 2, y + 2, w - 4, (h / 3).min(46), (r - 2).max(2), GLASS_TOP_RIM, if active { 10 } else { 6 });
+        // Specular rim (stronger on top edge like real thick glass)
+        self.draw_rounded_border(
+            x,
+            y,
+            w,
+            h,
+            r,
+            GLASS_TOP_RIM,
+            if active { 56 } else { 32 },
+            if active { 16 } else { 10 },
+        );
+    }
+
+    /// Tactile pillowy clay button/card with soft gradient, shadow, and inner bevel.
+    pub(super) fn draw_clay_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, top_c: u32, bot_c: u32, highlight_alpha: u8, shadow: bool) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        if shadow {
+            self.fill_rounded_rect(x, y + 3, w, h, r, SHADOW_COLOR, 78);
+        }
+        let x0 = x.clamp(0, self.w as i32);
+        let y0 = y.clamp(0, self.h as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let t = (((py - y).max(0) as u32) * 255 / h.max(1) as u32) as u8;
+            let row_c = blend(bot_c, top_c, t);
+            for px in x0..x1 {
+                let cov = rounded_rect_alpha(px, py, x, y, w, h, r);
+                if cov > 0 {
+                    self.blend_px(px, py, row_c, cov);
+                }
+            }
+        }
+        // Soft pillowy inner top rim highlight
+        self.draw_rounded_border(x, y, w, h, r, GLASS_TOP_RIM, highlight_alpha, 8);
+    }
+
+    pub(super) fn draw_recessed_well(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32) {
+        self.fill_rounded_rect(x, y, w, h, r, CLAY_WELL, 215);
+        self.draw_rounded_border(x, y, w, h, r, SHADOW_COLOR, 110, 20);
+        self.draw_rounded_border(x, y, w, h, r, GLASS_TOP_RIM, 6, 22);
+    }
+
+    pub(super) fn draw_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize) {
+        let r = h / 2;
+        self.draw_recessed_well(x, y, w, h, r);
+        let filled = ((w.saturating_sub(4).max(0) as usize) * pct.min(100)) / 100;
+        if filled >= 6 {
+            self.draw_clay_rect(x + 2, y + 2, filled as i32, h - 4, (h - 4) / 2, PEARL_TOP, PEARL_BOT, 85, false);
+        }
+    }
+
+    /// Smoothly gliding indeterminate progress pill inside a recessed clay track.
+    pub(super) fn draw_colored_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize, top: u32, bot: u32) {
+        let r = h / 2;
+        self.draw_recessed_well(x, y, w, h, r);
+        let inner_w = (w - 4).max(0);
+        let fill_w = (inner_w * pct.min(100) as i32) / 100;
+        if fill_w >= 6 {
+            self.draw_clay_rect(x + 2, y + 2, fill_w, h - 4, (h - 4) / 2, top, bot, 90, true);
+        }
+    }
+
+    pub(super) fn draw_indeterminate_bar(&mut self, x: i32, y: i32, w: i32, h: i32, tick: u64) {
+        let r = h / 2;
+        self.draw_recessed_well(x, y, w, h, r);
+        let inner_w = (w - 4).max(10);
+        let pill_w = (inner_w / 3).clamp(36, 120);
+        let travel = (inner_w - pill_w).max(1) as u64;
+        // Triangle ping-pong wave driven by PIT ticks (~100 Hz)
+        let period = travel.max(1) * 2;
+        let phase = (tick * 4) % period;
+        let offset = if phase < travel { phase } else { period - phase } as i32;
+        self.draw_clay_rect(
+            x + 2 + offset,
+            y + 2,
+            pill_w,
+            h - 4,
+            (h - 4) / 2,
+            PEARL_TOP,
+            PEARL_BOT,
+            85,
+            false,
+        );
+    }
+
+    /// Crisp 8-dot rotating spinner (pure integer offsets, zero floating point).
+    pub(super) fn draw_spinner(&mut self, cx: i32, cy: i32, r: i32, tick: u64, color: u32) {
+        const DIRS: [(i32, i32); 8] = [
+            (0, -100),
+            (71, -71),
+            (100, 0),
+            (71, 71),
+            (0, 100),
+            (-71, 71),
+            (-100, 0),
+            (-71, -71),
+        ];
+        let head = ((tick / 6) % 8) as usize;
+        for (i, &(dx, dy)) in DIRS.iter().enumerate() {
+            let age = (head + 8 - i) % 8; // 0 = brightest leading dot
+            let alpha = match age {
+                0 => 255,
+                1 => 205,
+                2 => 155,
+                3 => 115,
+                4 => 80,
+                5 => 55,
+                _ => 34,
+            };
+            let px = cx + (dx * r) / 100;
+            let py = cy + (dy * r) / 100;
+            let dot_r = if age == 0 { 2 } else { 1 };
+            self.fill_circle(px, py, dot_r, color, alpha);
+        }
+    }
+
+    pub(super) fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32, alpha: u8) {
+        self.fill_rounded_rect(cx - r, cy - r, r * 2 + 1, r * 2 + 1, r, color, alpha);
+    }
+
+    pub(super) fn draw_hline(&mut self, x: i32, y: i32, w: i32, color: u32, alpha: u8) {
+        let x0 = x.clamp(0, self.w as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        for px in x0..x1 {
+            self.blend_px(px, y, color, alpha);
+        }
+    }
+
+    pub(super) fn draw_text(&mut self, mut x: i32, y: i32, text: &str, color: u32, max_x: i32) {
+        for ch in text.chars() {
+            if x + (GLYPH_WIDTH as i32) > max_x {
+                break;
+            }
+            let bitmap = glyph(ch);
+            for row in 0..GLYPH_HEIGHT {
+                let off = row * GLYPH_WIDTH;
+                let py = y + row as i32;
+                for col in 0..GLYPH_WIDTH {
+                    let a = bitmap[off + col];
+                    if a > 0 {
+                        self.blend_px(x + col as i32, py, color, a);
+                    }
+                }
+            }
+            x += GLYPH_WIDTH as i32;
+        }
+    }
+
+    pub(super) fn draw_text_centered(&mut self, rect: (i32, i32, i32, i32), text: &str, color: u32) {
+        let (x, y, w, h) = rect;
+        let tw = (text.chars().count() * GLYPH_WIDTH) as i32;
+        let tx = x + ((w - tw).max(0)) / 2;
+        let ty = y + ((h - GLYPH_HEIGHT as i32).max(0)) / 2;
+        self.draw_text(tx, ty, text, color, x + w - 2);
+    }
+
+    pub(super) fn draw_cursor(&mut self, mx: i32, my: i32) {
+        for (ry, line) in CURSOR_SPRITE.iter().enumerate() {
+            for (rx, b) in line.bytes().enumerate() {
+                match b {
+                    b'B' => self.set_px(mx + rx as i32, my + ry as i32, rgb(12, 14, 19)),
+                    b'W' => self.set_px(mx + rx as i32, my + ry as i32, rgb(248, 249, 252)),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+

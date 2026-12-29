@@ -122,6 +122,14 @@ impl Terminal {
                     serial::push_input(&[0x08]);
                     self.advance_bytes(&[0x08]);
                 }
+                KeyEvent::CtrlC => {
+                    serial::push_input(&[0x03]);
+                    self.advance_bytes(b"^C\n");
+                }
+                KeyEvent::CtrlL => {
+                    self.grid.clear_all();
+                    serial::push_input(&[0x0C]);
+                }
                 _ => {}
             }
             return;
@@ -144,6 +152,15 @@ impl Terminal {
                 let cmd = self.line_buf.clone();
                 self.line_buf.clear();
                 self.run_builtin(&cmd);
+                self.print_prompt();
+            }
+            KeyEvent::CtrlC => {
+                self.line_buf.clear();
+                self.advance_bytes(b"^C\n");
+                self.print_prompt();
+            }
+            KeyEvent::CtrlL => {
+                self.grid.clear_all();
                 self.print_prompt();
             }
             _ => {}
