@@ -41,7 +41,11 @@ pub fn resolve_mount<'a>(mounts: &[(&'a str, usize)], path: &'a str) -> Option<(
         }
     }
     let (prefix, idx) = best?;
-    let rest = path.strip_prefix(prefix).unwrap_or(path);
+    let rest = if prefix == "/" {
+        path
+    } else {
+        path.strip_prefix(prefix).unwrap_or(path)
+    };
     let rel = if rest.is_empty() { "/" } else { rest };
     Some((idx, rel))
 }
