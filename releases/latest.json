@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.15.0",
-  "name": "Rust OS v0.15.0 (exec/wait, FAT32 Program Loading & Ring-3 Shell)",
-  "body": "Step 4: parent/child process tracking with wait and collected zombies, exec/spawn/wait + open/read/close/readdir syscalls, ELF loading from the FAT32 boot volume with argc/argv, COM1 input ring, a separate no_std Ring-3 userland crate (sh, hello, echo, cat, ls, crash) bundled in the Setup ISO and installed to /bin/*, and a smoke test (SMOKE: shell PASS) running three shell scripts from a FAT32 smoke disk with zero leaked frames.",
-  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.0-kernel.elf",
+  "tag_name": "v0.15.1",
+  "name": "Rust OS v0.15.1 (Fix VirtualBox / No-COM1 Boot Hang)",
+  "body": "Fix black-screen hang on boot in VirtualBox and headless VMs when COM1 serial port is disabled/absent. Probe COM1 during init (LSR == 0xFF check and 16550 loopback test), guard poll_rx/write_byte on COM1_PRESENT, and bound both loops.",
+  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.1-kernel.elf",
   "assets": [
     {
-      "name": "rust-os-v0.15.0-kernel.elf",
-      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.0-kernel.elf",
-      "sha256": "fb0b436e620b9ba6ebc140a6290d8c4ad3dfd85c27c5e5ed916d95d63bdfe71f",
-      "size": 2223216
+      "name": "rust-os-v0.15.1-kernel.elf",
+      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.1-kernel.elf",
+      "sha256": "28bf9de8b57c56bcd4be6e7334b20a0d550d923057a324552a54126cecb69662",
+      "size": 2227288
     }
   ]
 }
