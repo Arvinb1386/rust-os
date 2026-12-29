@@ -10,7 +10,7 @@ pub(super) struct Compositor {
     w: usize,
     h: usize,
     wallpaper: Vec<u32>,
-    pixels: Vec<u32>,
+    pub(super) pixels: Vec<u32>,
     blur_tmp: Vec<u32>,
 }
 
