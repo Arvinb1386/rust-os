@@ -477,7 +477,7 @@ impl Compositor {
     }
 
     /// Smoothly gliding indeterminate progress pill inside a recessed clay track.
-    fn draw_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize, top: u32, bot: u32) {
+    fn draw_colored_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize, top: u32, bot: u32) {
         let r = h / 2;
         self.draw_recessed_well(x, y, w, h, r);
         let inner_w = (w - 4).max(0);
@@ -2139,22 +2139,22 @@ pub fn run(
                         comp.draw_text(bx, uy, &format!("System Update (current: {})", version::VERSION_TAG), TEXT_PRIMARY, max_x);
                         match &update_state {
                             UpdateState::Installing { pct, .. } => {
-                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, *pct, PEARL_TOP, PEARL_BOT);
+                                comp.draw_colored_progress_bar(bx, uy + 28, card_w, 16, *pct, PEARL_TOP, PEARL_BOT);
                                 let pct_lbl = format!("{}%", pct);
                                 comp.draw_text(bx + card_w - 40, uy, &pct_lbl, TEXT_MUTED, max_x);
                             }
                             UpdateState::Downloaded { .. } => {
-                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, 100, STATUS_SAGE, STATUS_SAGE);
+                                comp.draw_colored_progress_bar(bx, uy + 28, card_w, 16, 100, STATUS_SAGE, STATUS_SAGE);
                                 comp.draw_text(bx + card_w - 44, uy, "100%", STATUS_SAGE, max_x);
                             }
                             UpdateState::Checking(_) | UpdateState::Downloading(_) => {
                                 comp.draw_indeterminate_bar(bx, uy + 28, card_w, 16, now);
                             }
                             UpdateState::UpToDate(_) => {
-                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, 100, STATUS_SAGE, STATUS_SAGE);
+                                comp.draw_colored_progress_bar(bx, uy + 28, card_w, 16, 100, STATUS_SAGE, STATUS_SAGE);
                             }
                             _ => {
-                                comp.draw_progress_bar(bx, uy + 28, card_w, 16, 0, PEARL_TOP, PEARL_BOT);
+                                comp.draw_colored_progress_bar(bx, uy + 28, card_w, 16, 0, PEARL_TOP, PEARL_BOT);
                             }
                         }
 
