@@ -9,6 +9,7 @@ mod boot_splash;
 mod browser;
 mod console;
 mod disk;
+mod driver;
 mod e1000;
 mod elf;
 mod fat32;
@@ -28,6 +29,7 @@ mod memory;
 mod mouse;
 mod net;
 mod nic;
+mod nvme;
 mod objects;
 mod pci;
 mod pcnet;
@@ -52,6 +54,7 @@ mod text_bidi;
 mod tls;
 mod updater;
 mod version;
+mod virtio_bus;
 mod virtio_net;
 mod vmm;
 mod win32;
@@ -246,7 +249,18 @@ pub extern "C" fn _start() -> ! {
     serial::_print(format_args!("[ OK ] PS/2 keyboard & mouse enabled\n"));
 
     // Auto-detect any supported Ethernet NIC across all PCI buses and acquire DHCP.
+    let virtio_count = virtio_bus::init();
+    let nvme_count = nvme::init(hhdm_offset);
     let nic = nic::init_auto(hhdm_offset);
+    if nic.present {
+        driver::register(nic.driver_name, driver::DriverKind::Network, nic.pci_bus, nic.pci_slot, true);
+    }
+    log::info!(
+        "Driver registry: {} entries (virtio={}, nvme={})",
+        driver::count(),
+        virtio_count,
+        nvme_count
+    );
     if nic.present {
         serial::_print(format_args!(
             "[ OK ] {} NIC at PCI {:02x}:{:02x} (dev={:#06x}, mac={}, link={})\n",

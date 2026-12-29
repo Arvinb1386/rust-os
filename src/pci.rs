@@ -96,6 +96,45 @@ pub fn list_devices_by_class(target_class: u8) -> Vec<PciDevice> {
     found
 }
 
+/// Enumerates all PCI devices across all 256 buses.
+pub fn list_all_devices() -> Vec<PciDevice> {
+    let mut found = Vec::new();
+    for bus in 0..=255u8 {
+        for slot in 0..32u8 {
+            let id = read_u32(bus, slot, 0, 0x00);
+            if (id & 0xFFFF) as u16 == 0xFFFF {
+                continue;
+            }
+            let header = (read_u32(bus, slot, 0, 0x0C) >> 16) as u8;
+            let max_func = if (header & 0x80) != 0 { 8u8 } else { 1u8 };
+            for func in 0..max_func {
+                let fid = read_u32(bus, slot, func, 0x00);
+                let vendor_id = (fid & 0xFFFF) as u16;
+                if vendor_id == 0xFFFF {
+                    continue;
+                }
+                let device_id = ((fid >> 16) & 0xFFFF) as u16;
+                let class_reg = read_u32(bus, slot, func, 0x08);
+                found.push(PciDevice {
+                    bus,
+                    slot,
+                    func,
+                    vendor_id,
+                    device_id,
+                    class_code: ((class_reg >> 24) & 0xFF) as u8,
+                    subclass: ((class_reg >> 16) & 0xFF) as u8,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// Reads the PCI programming interface byte (class register offset 0x09).
+pub fn read_prog_if(dev: PciDevice) -> u8 {
+    ((read_u32(dev.bus, dev.slot, dev.func, 0x08) >> 8) & 0xFF) as u8
+}
+
 /// Enumerates all PCI network controllers (class code 0x02) across all 256 buses.
 pub fn list_network_devices() -> Vec<PciDevice> {
     list_devices_by_class(0x02)

@@ -3,6 +3,13 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.39.0] - 2026-12-29
+### Added
+- **Unified Driver Registry (`src/driver.rs`):** `DriverKind`, `DriverEntry`, `register`, `list`, `count` backed by `spin::Mutex`.
+- **PCIe full-bus enumeration (`src/pci.rs`):** added `list_all_devices()` and `read_prog_if()`.
+- **VirtIO PCI bus scanner (`src/virtio_bus.rs`):** discovers legacy & modern VirtIO devices (`virtio-net`, `virtio-blk`, `virtio-console`, `virtio-balloon`, `virtio-gpu`, `virtio-input`) and registers them in `DriverRegistry`.
+- **NVMe controller probe (`src/nvme.rs`):** discovers PCI class `0x01/0x08/0x02` controllers, maps BAR0 MMIO uncacheable, reads `CAP`, `VS`, `CSTS`, queue depth, and doorbell stride.
+
 ## [0.38.0] - 2026-12-29
 ### Added
 - **Local APIC, IOAPIC & APIC Timer driver (`src/apic.rs`, `src/acpi_info.rs`, `src/main.rs`):**
