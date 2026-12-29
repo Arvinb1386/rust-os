@@ -72,7 +72,8 @@ pub(super) const WIN_UPDATER: usize = 4;
 pub(super) const WIN_INSTALLER: usize = 5;
 pub(super) const WIN_TERMINAL: usize = 6;
 pub(super) const WIN_BROWSER: usize = 7;
-pub(super) const WIN_COUNT: usize = 8;
+pub(super) const WIN_SETTINGS: usize = 8;
+pub(super) const WIN_COUNT: usize = 9;
 
 pub(super) const CURSOR_H: usize = 18;
 pub(super) const CURSOR_SPRITE: [&str; CURSOR_H] = [
@@ -112,6 +113,60 @@ pub(super) const RESIZE_CURSOR_SPRITE: [&str; 14] = [
     "      BWWWWWB ",
     "      BBBBBBB ",
     "              ",
+];
+
+/// Diagonal NE-SW resize arrow (14x14, hotspot at center 6,6).
+pub(super) const RESIZE_NESW_SPRITE: [&str; 14] = [
+    "       BBBBBBB",
+    "       BWWWWWB",
+    "        BWWWWB",
+    "         BWWWB",
+    "        BWBWWB",
+    "       BWB BWB",
+    " BB   BWB   BB",
+    " BWB BWB      ",
+    " BWWBWB       ",
+    " BWWWB        ",
+    " BWWWWB       ",
+    " BWWWWWB      ",
+    " BBBBBBB      ",
+    "              ",
+];
+
+/// Horizontal E-W resize arrow (11x17, hotspot at 8,5).
+pub(super) const RESIZE_EW_SPRITE: [&str; 11] = [
+    "    B       B    ",
+    "   BB       BB   ",
+    "  BWB       BWB  ",
+    " BWWBBBBBBBBBWWB ",
+    "BWWWWWWWWWWWWWWWB",
+    "BWWWWWWWWWWWWWWWB",
+    "BWWWWWWWWWWWWWWWB",
+    " BWWBBBBBBBBBWWB ",
+    "  BWB       BWB  ",
+    "   BB       BB   ",
+    "    B       B    ",
+];
+
+/// Vertical N-S resize arrow (17x11, hotspot at 5,8).
+pub(super) const RESIZE_NS_SPRITE: [&str; 17] = [
+    "    BBB    ",
+    "   BWWWB   ",
+    "  BWWWWWB  ",
+    " BWWWWWWWB ",
+    "BBBBWWWBBBB",
+    "   BWWWB   ",
+    "   BWWWB   ",
+    "   BWWWB   ",
+    "   BWWWB   ",
+    "   BWWWB   ",
+    "   BWWWB   ",
+    "   BWWWB   ",
+    "BBBBWWWBBBB",
+    " BWWWWWWWB ",
+    "  BWWWWWB  ",
+    "   BWWWB   ",
+    "    BBB    ",
 ];
 
 /// Text I-beam cursor (16x9, hotspot at center 4,7).

@@ -25,13 +25,37 @@ use crate::updater::{self, UpdateJob, UpdateState};
 use crate::{console, disk, memory, mouse, net, nic, serial, sysinfo, version};
 
 
+mod settings;
 mod text_input;
 mod theme;
 mod widgets;
 
+use settings::{SettingsAction, SettingsState};
 use text_input::TextInput;
 use theme::*;
 use widgets::{Compositor, CursorKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResizeEdge {
+    left: bool,
+    right: bool,
+    top: bool,
+    bottom: bool,
+}
+
+impl ResizeEdge {
+    fn cursor_kind(self) -> CursorKind {
+        if (self.left && self.top) || (self.right && self.bottom) {
+            CursorKind::ResizeNwSe
+        } else if (self.right && self.top) || (self.left && self.bottom) {
+            CursorKind::ResizeNeSw
+        } else if self.left || self.right {
+            CursorKind::ResizeEw
+        } else {
+            CursorKind::ResizeNs
+        }
+    }
+}
 
 struct Window {
     id: usize,
@@ -65,6 +89,34 @@ impl Window {
 
     fn in_bounds(&self, mx: i32, my: i32) -> bool {
         mx >= self.x && mx < self.x + self.w && my >= self.y && my < self.y + self.h
+    }
+
+    fn resize_hit(&self, mx: i32, my: i32) -> Option<ResizeEdge> {
+        if self.saved_rect.is_some() || !self.in_bounds(mx, my) {
+            return None;
+        }
+        let edge = 8;
+        let corner = 16;
+        let near_l = mx < self.x + edge;
+        let near_r = mx >= self.x + self.w - edge;
+        let near_t = my < self.y + edge;
+        let near_b = my >= self.y + self.h - edge;
+
+        let in_br = mx >= self.x + self.w - corner && my >= self.y + self.h - corner;
+        let in_bl = mx < self.x + corner && my >= self.y + self.h - corner;
+        let in_tr = mx >= self.x + self.w - corner && my < self.y + corner;
+        let in_tl = mx < self.x + corner && my < self.y + corner;
+
+        let left = near_l || in_bl || in_tl;
+        let right = near_r || in_br || in_tr;
+        let top = near_t || in_tr || in_tl;
+        let bottom = near_b || in_br || in_bl;
+
+        if left || right || top || bottom {
+            Some(ResizeEdge { left, right, top, bottom })
+        } else {
+            None
+        }
     }
 
     fn toggle_maximize(&mut self, sw_i: i32, bottom_limit: i32) {
@@ -385,11 +437,21 @@ pub fn run(
             saved_rect: None,
             open: false,
         },
+        Window {
+            id: WIN_SETTINGS,
+            title: "Settings",
+            x: (sw_i - 520.min(sw_i - 40)) / 2,
+            y: (work_top + (work_h - 360.min(work_h - 24)) / 2).max(work_top),
+            w: 520.min(sw_i - 40),
+            h: 360.min(work_h - 24),
+            saved_rect: None,
+            open: false,
+        },
     ];
     let mut order: [usize; WIN_COUNT] = if setup_payload.is_setup_iso {
-        [WIN_BROWSER, WIN_TERMINAL, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES, WIN_INSTALLER]
+        [WIN_SETTINGS, WIN_BROWSER, WIN_TERMINAL, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES, WIN_INSTALLER]
     } else {
-        [WIN_BROWSER, WIN_TERMINAL, WIN_INSTALLER, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES]
+        [WIN_SETTINGS, WIN_BROWSER, WIN_TERMINAL, WIN_INSTALLER, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES]
     };
 
     if let Some(ref vol) = mounted_vol {
@@ -465,9 +527,11 @@ pub fn run(
         }
     };
 
+    let mut settings = SettingsState::new();
     let mut menu_open = false;
+    let mut ctx_menu: Option<(i32, i32, Option<usize>)> = None;
     let mut dragging: Option<(usize, i32, i32)> = None;
-    let mut resizing: Option<(usize, i32, i32, i32, i32)> = None;
+    let mut resizing: Option<(usize, ResizeEdge, i32, i32, i32, i32, i32, i32)> = None;
     let mut prev_buttons: u8 = 0;
     let mut prev_mouse = mouse::state();
     let mut last_tick = ticks();
@@ -495,12 +559,13 @@ pub fn run(
 
     // Floating control/apps popover above the dock
     let menu_w = 248;
-    let menu_items: [(&str, usize); 8] = [
+    let menu_items: [(&str, usize); 9] = [
         ("System Monitor", 0),
         ("Files", 1),
         ("Text Editor", 2),
         ("Calculator", 3),
         ("Network & Update", 4),
+        ("Settings", 8),
         ("Setup / Install", 7),
         ("Restart", 5),
         ("Shut Down", 6),
@@ -524,8 +589,9 @@ pub fn run(
         while let Some(ev) = keyboard::pop_event() {
             match ev {
                 KeyEvent::Esc => {
-                    if menu_open {
+                    if menu_open || ctx_menu.is_some() {
                         menu_open = false;
+                        ctx_menu = None;
                         dirty = true;
                     }
                 }
@@ -662,15 +728,79 @@ pub fn run(
         let m = mouse::state();
         let left_down = (m.buttons & 1) != 0;
         let left_pressed = left_down && (prev_buttons & 1) == 0;
+        let right_pressed = (m.buttons & 2) != 0 && (prev_buttons & 2) == 0;
 
         if m.x != prev_mouse.x || m.y != prev_mouse.y {
             dirty = true;
             prev_mouse = m;
         }
 
+        if right_pressed {
+            menu_open = false;
+            let hit_idx = order.iter().rev().copied().find(|&id| windows[id].open && windows[id].in_bounds(m.x, m.y));
+            if let Some(idx) = hit_idx {
+                bring_to_front(&mut order, idx);
+            }
+            let cx = m.x.clamp(8, (sw_i - 144).max(8));
+            let cy = m.y.clamp(TOPBAR_H + 4, (dock_y - 124).max(TOPBAR_H + 4));
+            ctx_menu = Some((cx, cy, hit_idx));
+            dirty = true;
+        }
+
         if left_pressed {
             let mut handled = false;
-            if menu_open {
+            if let Some((cx, cy, target_win)) = ctx_menu.take() {
+                let cw = 136;
+                let item_h = 26;
+                let ch = 8 + 4 * item_h;
+                if hit_rect(m.x, m.y, (cx, cy, cw, ch)) {
+                    handled = true;
+                    let rel_y = m.y - (cy + 4);
+                    if rel_y >= 0 {
+                        let key_ev = match rel_y / item_h {
+                            0 => Some(KeyEvent::CtrlX),
+                            1 => Some(KeyEvent::CtrlC),
+                            2 => Some(KeyEvent::CtrlV),
+                            3 => Some(KeyEvent::CtrlA),
+                            _ => None,
+                        };
+                        if let Some(ev) = key_ev {
+                            match target_win.or(top_open) {
+                                Some(WIN_BROWSER) => {
+                                    let (_, modified) = url_input.handle_key(ev, &mut clipboard);
+                                    if modified {
+                                        browser.url_input = url_input.text.clone();
+                                    }
+                                }
+                                Some(WIN_FILES) => {
+                                    let (_, modified) = filter_input.handle_key(ev, &mut clipboard);
+                                    if modified {
+                                        fm.search = filter_input.text.clone();
+                                        fm.selected = 0;
+                                    }
+                                }
+                                Some(WIN_EDITOR) => {
+                                    let (_, modified) = editor.input.handle_key(ev, &mut clipboard);
+                                    if modified {
+                                        editor.modified = true;
+                                        editor.status = String::from("Unsaved");
+                                    }
+                                }
+                                Some(WIN_TERMINAL) => {
+                                    if ev == KeyEvent::CtrlV {
+                                        terminal.paste_str(&clipboard);
+                                    } else {
+                                        terminal.handle_key(ev);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                dirty = true;
+            }
+            if !handled && menu_open {
                 if hit_rect(m.x, m.y, (menu_x, menu_y, menu_w, menu_h)) {
                     handled = true;
                     let rel_y = m.y - (menu_y + 42);
@@ -703,6 +833,10 @@ pub fn run(
                                 7 => {
                                     windows[WIN_INSTALLER].open = true;
                                     bring_to_front(&mut order, WIN_INSTALLER);
+                                }
+                                8 => {
+                                    windows[WIN_SETTINGS].open = true;
+                                    bring_to_front(&mut order, WIN_SETTINGS);
                                 }
                                 _ => {}
                             }
@@ -763,11 +897,9 @@ pub fn run(
                             windows[idx].toggle_maximize(sw_i, dock_y);
                             dragging = None;
                             resizing = None;
-                        } else if windows[idx].saved_rect.is_none()
-                            && m.x >= windows[idx].x + windows[idx].w - 18
-                            && m.y >= windows[idx].y + windows[idx].h - 18
-                        {
-                            resizing = Some((idx, m.x, m.y, windows[idx].w, windows[idx].h));
+                        } else if let Some(edge) = windows[idx].resize_hit(m.x, m.y) {
+                            let w = &windows[idx];
+                            resizing = Some((idx, edge, m.x, m.y, w.x, w.y, w.w, w.h));
                         } else if windows[idx].in_titlebar(m.x, m.y) {
                             if windows[idx].saved_rect.is_none() {
                                 dragging = Some((idx, m.x - windows[idx].x, m.y - windows[idx].y));
@@ -1098,7 +1230,10 @@ pub fn run(
                                         }
                                     }
                                 }
-                                WIN_INSTALLER => {
+                                WIN_SETTINGS => {
+                        settings::draw(&mut comp, &settings, win.x, win.y, win.w, win.h);
+                    }
+                    WIN_INSTALLER => {
                                     let wx = windows[idx].x;
                                     let wy = windows[idx].y;
                                     let wh = windows[idx].h;
@@ -1137,6 +1272,20 @@ pub fn run(
                                         windows[WIN_INSTALLER].open = false;
                                     }
                                 }
+                                WIN_SETTINGS => {
+                                    let w = &windows[idx];
+                                    match settings::handle_click(&mut settings, m.x, m.y, w.x, w.y, w.w, w.h) {
+                                        SettingsAction::WallpaperChanged(v) => comp.generate_wallpaper_variant(v),
+                                        SettingsAction::MouseSpeedChanged(s) => mouse::set_speed(s),
+                                        SettingsAction::OpenUpdater => {
+                                            windows[WIN_UPDATER].open = true;
+                                            bring_to_front(&mut order, WIN_UPDATER);
+                                        }
+                                        SettingsAction::Reboot => sysinfo::power_reboot(),
+                                        SettingsAction::Shutdown => sysinfo::power_shutdown(),
+                                        SettingsAction::Changed | SettingsAction::None => {}
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -1159,16 +1308,42 @@ pub fn run(
             }
         }
         if left_down
-            && let Some((idx, sx, sy, sw0, sh0)) = resizing
+            && let Some((idx, edge, sx, sy, ox, oy, ow, oh)) = resizing
         {
+            let dx = m.x - sx;
+            let dy = m.y - sy;
+            let min_w = 300;
+            let min_h = 220;
+            let top_limit = TOPBAR_H + 2;
+            let bot_limit = (dock_y - 4).max(top_limit + min_h);
+            let mut nx = ox;
+            let mut ny = oy;
+            let mut nw = ow;
+            let mut nh = oh;
+            if edge.right {
+                nw = (ow + dx).clamp(min_w, (sw_i - ox).max(min_w));
+            }
+            if edge.left {
+                let right_edge = ox + ow;
+                let clamped_x = (ox + dx).clamp(0, (right_edge - min_w).max(0));
+                nx = clamped_x;
+                nw = right_edge - clamped_x;
+            }
+            if edge.bottom {
+                nh = (oh + dy).clamp(min_h, (bot_limit - oy).max(min_h));
+            }
+            if edge.top {
+                let bot_edge = oy + oh;
+                let clamped_y = (oy + dy).clamp(top_limit, (bot_edge - min_h).max(top_limit));
+                ny = clamped_y;
+                nh = bot_edge - clamped_y;
+            }
             let win = &mut windows[idx];
-            let max_w = (sw_i - win.x).max(300);
-            let max_h = (dock_y - win.y - 4).max(220);
-            let new_w = (sw0 + (m.x - sx)).clamp(300, max_w);
-            let new_h = (sh0 + (m.y - sy)).clamp(220, max_h);
-            if win.w != new_w || win.h != new_h {
-                win.w = new_w;
-                win.h = new_h;
+            if win.x != nx || win.y != ny || win.w != nw || win.h != nh {
+                win.x = nx;
+                win.y = ny;
+                win.w = nw;
+                win.h = nh;
                 dirty = true;
             }
         }
@@ -1324,7 +1499,7 @@ pub fn run(
             comp.draw_text(16, 7, version::OS_NAME, TEXT_PRIMARY, 200);
             comp.draw_text(98, 7, version::VERSION_TAG, TEXT_DIM, 220);
 
-            let clock_str = format!("{:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second);
+            let clock_str = settings.format_clock(dt.hour, dt.minute, dt.second);
             let clock_w = (clock_str.len() * GLYPH_WIDTH) as i32;
             comp.draw_text((sw_i - clock_w) / 2, 7, &clock_str, TEXT_PRIMARY, sw_i);
 
@@ -1385,7 +1560,9 @@ pub fn run(
                     continue;
                 }
                 let active = Some(idx) == active_id;
-                comp.draw_glass_panel(win.x, win.y, win.w, win.h, 18, GLASS_TINT, if active { 188 } else { 164 }, active);
+                let base_alpha = settings.glass_alpha();
+                let win_alpha = if active { base_alpha } else { base_alpha.saturating_sub(24) };
+                comp.draw_glass_panel(win.x, win.y, win.w, win.h, 18, GLASS_TINT, win_alpha, active);
 
                 // Subtle titlebar divider
                 comp.draw_hline(win.x + 18, win.y + TITLEBAR_H, win.w - 36, GLASS_TOP_RIM, if active { 22 } else { 12 });
@@ -2140,6 +2317,9 @@ pub fn run(
                         }
                         comp.draw_text(win.x + 16, win.y + win.h - 22, &format!("{}  |  {}", browser.title, browser.status), TEXT_DIM, win.x + win.w - 16);
                     }
+                    WIN_SETTINGS => {
+                        settings::draw(&mut comp, &settings, win.x, win.y, win.w, win.h);
+                    }
                     WIN_INSTALLER => {
                         let card_w = win.w - 40;
                         let mode_str = if mounted_vol.is_some() && !setup_payload.is_setup_iso {
@@ -2258,7 +2438,7 @@ pub fn run(
                 for (i, &(label, _)) in menu_items.iter().enumerate() {
                     let iy = menu_y + 42 + (i as i32) * menu_item_h;
                     let item_rect = (menu_x + 10, iy, menu_w - 20, menu_item_h - 4);
-                    if i == 6 {
+                    if i == 7 {
                         comp.draw_hline(menu_x + 18, iy - 2, menu_w - 36, DIVIDER, 130);
                     }
                     if hit_rect(m.x, m.y, item_rect) {
@@ -2268,21 +2448,37 @@ pub fn run(
                         menu_x + 22,
                         iy + 4,
                         label,
-                        if i == 7 { DOT_CLOSE } else { TEXT_PRIMARY },
+                        if i == 8 { DOT_CLOSE } else { TEXT_PRIMARY },
                         menu_x + menu_w - 14,
                     );
                 }
             }
 
-            let cursor_kind = if resizing.is_some() {
-                CursorKind::ResizeNwSe
+            // --- Right-Click Context Menu (Cut / Copy / Paste / Select All) ---
+            if let Some((cx, cy, _)) = ctx_menu {
+                let cw = 136;
+                let item_h = 26;
+                let ch = 8 + 4 * item_h;
+                comp.draw_glass_panel(cx, cy, cw, ch, 10, GLASS_TINT, 224, true);
+                let labels = ["Cut", "Copy", "Paste", "Select All"];
+                let hints = ["^X", "^C", "^V", "^A"];
+                for i in 0..4 {
+                    let iy = cy + 4 + (i as i32) * item_h;
+                    let rect = (cx + 4, iy, cw - 8, item_h - 2);
+                    if hit_rect(m.x, m.y, rect) {
+                        comp.draw_clay_rect(rect.0, rect.1, rect.2, rect.3, 6, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 42, false);
+                    }
+                    comp.draw_text(cx + 12, iy + 4, labels[i], TEXT_PRIMARY, cx + cw - 34);
+                    comp.draw_text(cx + cw - 28, iy + 4, hints[i], TEXT_DIM, cx + cw - 6);
+                }
+            }
+
+            let cursor_kind = if let Some((_, edge, _, _, _, _, _, _)) = resizing {
+                edge.cursor_kind()
             } else if let Some(idx) = order.iter().rev().copied().find(|&id| windows[id].open && windows[id].in_bounds(m.x, m.y)) {
                 let win = &windows[idx];
-                if win.saved_rect.is_none()
-                    && m.x >= win.x + win.w - 18
-                    && m.y >= win.y + win.h - 18
-                {
-                    CursorKind::ResizeNwSe
+                if let Some(edge) = win.resize_hit(m.x, m.y) {
+                    edge.cursor_kind()
                 } else if win.id == WIN_BROWSER
                     && hit_rect(m.x, m.y, (win.x + 124, win.y + TITLEBAR_H + 8, (win.w - 58 - 124 - 6).max(80), 26))
                 {

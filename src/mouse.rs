@@ -19,6 +19,7 @@ static MOUSE_X: AtomicI32 = AtomicI32::new(640);
 static MOUSE_Y: AtomicI32 = AtomicI32::new(400);
 static MAX_X: AtomicI32 = AtomicI32::new(1279);
 static MAX_Y: AtomicI32 = AtomicI32::new(799);
+static SPEED_NUM: AtomicI32 = AtomicI32::new(2);
 static BUTTONS: AtomicU8 = AtomicU8::new(0);
 static PACKET_COUNT: AtomicU64 = AtomicU64::new(0);
 static CYCLE: AtomicUsize = AtomicUsize::new(0);
@@ -34,6 +35,15 @@ pub fn state() -> MouseState {
 
 pub fn packet_count() -> u64 {
     PACKET_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn set_speed(level: u8) {
+    let num = match level {
+        1 => 1,
+        3 => 3,
+        _ => 2,
+    };
+    SPEED_NUM.store(num, Ordering::Relaxed);
 }
 
 pub fn set_bounds(width: usize, height: usize) {
@@ -173,9 +183,12 @@ pub fn handle_irq() {
 
             let max_x = MAX_X.load(Ordering::Relaxed);
             let max_y = MAX_Y.load(Ordering::Relaxed);
-            let new_x = (MOUSE_X.load(Ordering::Relaxed) + dx).clamp(0, max_x);
+            let spd = SPEED_NUM.load(Ordering::Relaxed);
+            let sdx = (dx * spd + if dx >= 0 { 1 } else { -1 }) / 2;
+            let sdy = (dy * spd + if dy >= 0 { 1 } else { -1 }) / 2;
+            let new_x = (MOUSE_X.load(Ordering::Relaxed) + sdx).clamp(0, max_x);
             // PS/2 Y axis is upward-positive; screen Y is downward-positive.
-            let new_y = (MOUSE_Y.load(Ordering::Relaxed) - dy).clamp(0, max_y);
+            let new_y = (MOUSE_Y.load(Ordering::Relaxed) - sdy).clamp(0, max_y);
 
             MOUSE_X.store(new_x, Ordering::Relaxed);
             MOUSE_Y.store(new_y, Ordering::Relaxed);

@@ -10,6 +10,9 @@ use super::theme::*;
 pub(super) enum CursorKind {
     Arrow,
     ResizeNwSe,
+    ResizeNeSw,
+    ResizeEw,
+    ResizeNs,
     IBeam,
 }
 
@@ -450,10 +453,88 @@ impl Compositor {
         self.draw_text(tx, ty, text, color, x + w - 2);
     }
 
+    pub(super) fn generate_wallpaper_variant(&mut self, variant: u8) {
+        let (top_c, bot_c, orb1, orb2, orb3) = match variant {
+            1 => (rgb(12, 18, 28), rgb(22, 32, 48), rgb(78, 114, 152), rgb(84, 102, 134), rgb(118, 148, 184)),
+            2 => (rgb(18, 18, 20), rgb(34, 34, 38), rgb(112, 112, 118), rgb(96, 94, 98), rgb(156, 156, 162)),
+            _ => (WALL_TOP, WALL_BOTTOM, rgb(96, 102, 120), rgb(104, 100, 110), rgb(138, 142, 156)),
+        };
+        let w = self.w;
+        let h = self.h;
+        let wi = w as i64;
+        let hi = h as i64;
+
+        let o1x = (wi * 24) / 100;
+        let o1y = (hi * 28) / 100;
+        let o1r2 = ((wi * 36) / 100).max(120).pow(2);
+        let o2x = (wi * 76) / 100;
+        let o2y = (hi * 66) / 100;
+        let o2r2 = ((wi * 42) / 100).max(140).pow(2);
+        let o3x = (wi * 52) / 100;
+        let o3y = (hi * 92) / 100;
+        let o3r2 = ((wi * 30) / 100).max(100).pow(2);
+
+        let ring_cx = (wi * 52) / 100;
+        let ring_cy = (hi * 44) / 100;
+        let ring_r = (hi * 31) / 100;
+        let ring_thick = (hi * 7) / 100;
+
+        for y in 0..h {
+            let yi = y as i64;
+            let ty = ((y * 255) / h.max(1)) as u8;
+            let base_row = blend(bot_c, top_c, ty);
+            let row_off = y * w;
+            for x in 0..w {
+                let xi = x as i64;
+                let mut c = base_row;
+
+                let d1 = (xi - o1x) * (xi - o1x) + (yi - o1y) * (yi - o1y);
+                if d1 < o1r2 {
+                    let s = (o1r2 - d1) * 100 / o1r2;
+                    let a = ((s * s) / 180).min(56) as u8;
+                    c = blend(orb1, c, a);
+                }
+
+                let d2 = (xi - o2x) * (xi - o2x) + (yi - o2y) * (yi - o2y);
+                if d2 < o2r2 {
+                    let s = (o2r2 - d2) * 100 / o2r2;
+                    let a = ((s * s) / 190).min(48) as u8;
+                    c = blend(orb2, c, a);
+                }
+
+                let d3 = (xi - o3x) * (xi - o3x) + (yi - o3y) * (yi - o3y);
+                if d3 < o3r2 {
+                    let s = (o3r2 - d3) * 100 / o3r2;
+                    let a = ((s * s) / 220).min(42) as u8;
+                    c = blend(orb3, c, a);
+                }
+
+                let dr2 = (xi - ring_cx) * (xi - ring_cx) + (yi - ring_cy) * (yi - ring_cy);
+                let inner = (ring_r - ring_thick).max(0);
+                let outer = ring_r + ring_thick;
+                if dr2 >= inner * inner && dr2 <= outer * outer {
+                    let dist = isqrt_u64(dr2 as u64) as i64;
+                    let edge = (dist - ring_r).abs();
+                    if edge < ring_thick {
+                        let f = ((ring_thick - edge) * 255) / ring_thick.max(1);
+                        let shade = if yi < ring_cy { orb3 } else { orb1 };
+                        let alpha = ((f * 42) / 255) as u8;
+                        c = blend(shade, c, alpha);
+                    }
+                }
+
+                self.wallpaper[row_off + x] = c;
+            }
+        }
+    }
+
     pub(super) fn draw_cursor_kind(&mut self, mx: i32, my: i32, kind: CursorKind) {
         let (rows, ox, oy): (&[&str], i32, i32) = match kind {
             CursorKind::Arrow => (&CURSOR_SPRITE, 0, 0),
             CursorKind::ResizeNwSe => (&RESIZE_CURSOR_SPRITE, 6, 6),
+            CursorKind::ResizeNeSw => (&RESIZE_NESW_SPRITE, 6, 6),
+            CursorKind::ResizeEw => (&RESIZE_EW_SPRITE, 8, 5),
+            CursorKind::ResizeNs => (&RESIZE_NS_SPRITE, 5, 8),
             CursorKind::IBeam => (&IBEAM_CURSOR_SPRITE, 4, 7),
         };
         for (ry, line) in rows.iter().enumerate() {

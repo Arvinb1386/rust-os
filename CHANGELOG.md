@@ -3,6 +3,12 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.27.0] - 2026-12-29
+### Added
+- **8-direction window resizing (`src/gui/theme.rs`, `src/gui/widgets.rs`, `src/gui/mod.rs`):** grab any edge (`Left`, `Right`, `Top`, `Bottom`) or corner (`TL`, `TR`, `BL`, `BR`) of a non-maximized window to resize smoothly with matching cursor shapes (`ResizeEw`, `ResizeNs`, `ResizeNwSe`, `ResizeNeSw`).
+- **Right-click context menu (`src/gui/mod.rs`):** right-clicking opens a frosted glass context menu with `Cut` (`^X`), `Copy` (`^C`), `Paste` (`^V`), and `Select All` (`^A`) wired to the OS clipboard across Browser URL bar, File Manager filter, Editor, and Terminal.
+- **Settings app (`src/gui/settings.rs`, `WIN_SETTINGS` in `src/gui/mod.rs`, `src/mouse.rs`):** accessible from the `Apps` menu; configure clock format (`24-hour`/`12-hour`), clock seconds visibility, wallpaper theme (`Obsidian`/`Slate`/`Graph`), glass opacity (`Light`/`Normal`/`Solid`), and mouse speed (`Slow`/`Normal`/`Fast`), plus quick buttons for Updates, Restart, and Shutdown.
+
 ## [0.26.0] - 2026-12-29
 ### Added
 - **Context-sensitive cursor shapes (`src/gui/theme.rs`, `src/gui/widgets.rs`, `src/gui/mod.rs`):** diagonal `ResizeNwSe` arrow when hovering/dragging a non-maximized window's bottom-right `18×18` resize corner, and `IBeam` over text inputs (Browser URL bar, Editor, Files filter, Terminal).
