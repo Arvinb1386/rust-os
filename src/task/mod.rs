@@ -145,6 +145,11 @@ struct Task {
     collected: bool,
     mmap_cursor: u64,
     teb_addr: u64,
+    priority: u8,
+    #[allow(dead_code)]
+    tgid: u32,
+    #[allow(dead_code)]
+    is_thread: bool,
     files: [Option<OpenFile>; MAX_FILES],
 }
 
@@ -200,24 +205,35 @@ impl Sched {
         }
     }
 
-    /// Round-robin choice: first `Ready` task after `after`, wrapping around. If no
-    /// other task is ready, a still-`Running` task `after` is returned (no switch).
+    /// Priority-aware round-robin choice: picks the highest-priority `Ready` task
+    /// (ties broken round-robin starting after `after`). Keeps a `Running` task if
+    /// no `Ready` task has equal or higher priority.
     fn pick_next(&self, after: Option<usize>) -> Option<usize> {
         let start = after.map(|i| i + 1).unwrap_or(0);
+        let mut best: Option<(usize, u8)> = None;
         for k in 0..MAX_TASKS {
             let i = (start + k) % MAX_TASKS;
             if let Some(t) = &self.tasks[i]
                 && t.state == TaskState::Ready
             {
-                return Some(i);
+                if best.is_none_or(|(_, bp)| t.priority > bp) {
+                    best = Some((i, t.priority));
+                }
             }
         }
-        after.filter(|&i| {
-            self.tasks[i]
-                .as_ref()
-                .map(|t| t.state == TaskState::Running)
-                .unwrap_or(false)
-        })
+        if let Some(cur) = after
+            && let Some(ct) = &self.tasks[cur]
+            && ct.state == TaskState::Running
+        {
+            if let Some((bi, bp)) = best {
+                if ct.priority > bp {
+                    return Some(cur);
+                }
+                return Some(bi);
+            }
+            return Some(cur);
+        }
+        best.map(|(bi, _)| bi)
     }
 
     /// Makes task `i` current: switches CR3, the ring-0 stack and the syscall stack.
@@ -281,6 +297,30 @@ impl Sched {
 static SCHED: IrqLock<Sched> = IrqLock::new(Sched::new());
 
 /// Records the kernel CR3. Called once after the VMM/memory is ready.
+#[allow(dead_code)]
+pub fn set_priority(id: u32, prio: u8) -> bool {
+    SCHED.with(|s| {
+        for slot in s.tasks.iter_mut().flatten() {
+            if slot.id == id {
+                slot.priority = prio.min(3);
+                return true;
+            }
+        }
+        false
+    })
+}
+
+#[allow(dead_code)]
+pub fn priority(id: u32) -> Option<u8> {
+    SCHED.with(|s| {
+        s.tasks
+            .iter()
+            .flatten()
+            .find(|t| t.id == id)
+            .map(|t| t.priority)
+    })
+}
+
 pub fn init() {
     SCHED.with(|s| {
         s.kernel_cr3 = vmm::read_cr3();
@@ -399,6 +439,9 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
             collected: false,
             mmap_cursor: MMAP_BASE,
             teb_addr,
+            priority: 1, // Normal priority (0 = low, 1 = normal, 2 = high, 3 = realtime)
+            tgid: id,
+            is_thread: false,
             files: [const { None }; MAX_FILES],
         });
         s.active = true;

@@ -15,6 +15,7 @@
 use core::arch::asm;
 mod mem_stress;
 mod pe;
+mod sync_smp;
 mod win32;
 mod win_abi;
 
@@ -1324,6 +1325,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     // CPU-side checks first: they need no network and run before DHCP touches the NIC.
     run_vmm(&mut t);
     mem_stress::run_mem_stress(&mut t);
+    sync_smp::run_sync_smp(&mut t);
     pe::run_pe(&mut t);
     win_abi::run_win_abi(&mut t);
     win32::run_win32(&mut t);

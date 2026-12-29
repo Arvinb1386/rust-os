@@ -38,6 +38,8 @@ mod rtc;
 mod rtl8139;
 mod selftest;
 mod serial;
+mod smp;
+mod sync;
 mod syscall;
 mod sysinfo;
 mod task;
@@ -209,6 +211,13 @@ pub extern "C" fn _start() -> ! {
                         ap.ioapic_max_redirs
                     );
                 }
+                smp::init(&info);
+                log::info!(
+                    "SMP topology: max_cpus={} online_cpus={} bsp_apic={}",
+                    smp::max_cpus(),
+                    smp::online_cpus(),
+                    smp::current_cpu_id()
+                );
             }
             None => log::warn!("ACPI tables unavailable"),
         }

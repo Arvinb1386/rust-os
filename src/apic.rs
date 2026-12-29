@@ -25,6 +25,8 @@ const LAPIC_VER: usize = 0x030;
 const LAPIC_TPR: usize = 0x080;
 const LAPIC_EOI: usize = 0x0B0;
 const LAPIC_SVR: usize = 0x0F0;
+const LAPIC_ICR_LO: usize = 0x300;
+const LAPIC_ICR_HI: usize = 0x310;
 const LAPIC_LVT_TIMER: usize = 0x320;
 const LAPIC_TIMER_INIT: usize = 0x380;
 const LAPIC_TIMER_CUR: usize = 0x390;
@@ -215,6 +217,27 @@ pub fn eoi() {
     if let Some(info) = APIC_INFO.get() {
         unsafe { lapic_write(info.lapic_virt, LAPIC_EOI, 0) };
     }
+}
+
+/// Sends an Inter-Processor Interrupt (IPI) to `target_lapic_id` via ICR.
+#[allow(dead_code)]
+pub fn send_ipi(target_lapic_id: u8, icr_low: u32) -> bool {
+    let Some(info) = APIC_INFO.get() else {
+        return false;
+    };
+    let base = info.lapic_virt;
+    unsafe {
+        lapic_write(base, LAPIC_ICR_HI, (target_lapic_id as u32) << 24);
+        lapic_write(base, LAPIC_ICR_LO, icr_low);
+        // Bounded wait for delivery status bit (bit 12) to clear.
+        for _ in 0..100_000 {
+            if (lapic_read(base, LAPIC_ICR_LO) & (1 << 12)) == 0 {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    false
 }
 
 #[allow(dead_code)]
