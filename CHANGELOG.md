@@ -3,6 +3,10 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.17.0] - 2026-12-29
+### Added
+- **Dark Clay + Glass boot splash screen (`src/boot_splash.rs`, `src/console.rs`, `src/main.rs`):** zero-allocation, integer-only boot screen featuring a radial obsidian glow, sculpted clay emblem tile, 2× tracked `RUST OS` wordmark, version subtitle, recessed pill progress bar, and live boot stage labels before `gui::run()` starts.
+
 ## [0.16.5] - 2026-12-29
 ### Added
 - **Writable file & unlink syscalls (`src/task.rs`, `src/program.rs`, `src/syscall.rs`):** `open` now honours `OPEN_WRITE` (1), `OPEN_CREATE` (2), and `OPEN_TRUNC` (4); `write` works on writable file fds (>= 3, flushed to FAT32 on `close`); added `13 unlink(path, len)`.
