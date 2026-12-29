@@ -67,13 +67,13 @@ pub fn init(rsdp_addr: u64, hhdm_offset: u64) -> Option<AcpiSummary> {
             // Count BSP (1) + all enabled APs.
             cpu_count = 1 + proc_info.application_processors.len();
         }
-        if matches!(platform.interrupt_model, acpi::InterruptModel::Apic(_)) {
+        if matches!(platform.interrupt_model, acpi::platform::InterruptModel::Apic(_)) {
             has_apic = true;
         }
     }
 
     let summary = AcpiSummary {
-        revision: tables.rsdp_revision(),
+        revision: tables.revision(),
         cpu_count,
         rsdp_phys,
         has_apic,
