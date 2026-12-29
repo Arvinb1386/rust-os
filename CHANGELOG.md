@@ -3,6 +3,13 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.37.0] - 2026-12-29
+### Added
+- **Phase 3 Unicode BiDi & Persian shaping foundation (`Cargo.toml`, `src/text_bidi.rs`, `src/main.rs`):**
+  - Integrated `unicode-bidi = "0.3"` (`default-features = false`, `hardcoded-data`, stable `no_std`).
+  - Added `src/text_bidi.rs`: RTL script detection, full Persian/Arabic Presentation Forms-B contextual shaping (`پ`, `چ`, `ژ`, `گ`, `ک`, `ی`, ...), and visual-order BiDi reordering for mixed Persian/English strings.
+  - Added deterministic boot self-check logged via `log::info!`.
+
 ## [0.36.0] - 2026-12-29
 ### Added
 - **Phase 2 hardware & ACPI foundation (`Cargo.toml`, `src/limine.rs`, `src/acpi_info.rs`, `src/main.rs`):**

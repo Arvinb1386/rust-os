@@ -41,6 +41,7 @@ mod syscall;
 mod sysinfo;
 mod task;
 mod terminal;
+mod text_bidi;
 mod tls;
 mod updater;
 mod version;
@@ -201,6 +202,7 @@ pub extern "C" fn _start() -> ! {
     }
     task::init();
 
+    log::info!("Text BiDi/Persian shaping self-check: {}", text_bidi::self_check());
     let mut ramfs = ramfs::RamFs::new();
     let (file_count, fs_bytes) = ramfs.stats();
     serial::_print(format_args!(
