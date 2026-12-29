@@ -10,6 +10,8 @@ use acpi::madt::{Madt, MadtEntry};
 use acpi::{AcpiHandler, AcpiTables, PhysicalMapping};
 use spin::Once;
 
+use crate::memory;
+
 #[derive(Clone, Copy, Debug)]
 pub struct AcpiSummary {
     pub revision: u8,
@@ -31,13 +33,16 @@ impl AcpiHandler for HhdmAcpiHandler {
         physical_address: usize,
         size: usize,
     ) -> PhysicalMapping<Self, T> {
-        let virt = (self.hhdm_offset + physical_address as u64) as *mut T;
+        let mapped_size = size.max(core::mem::size_of::<T>()).max(1);
+        let virt_addr = memory::map_mmio(physical_address as u64, mapped_size, self.hhdm_offset)
+            .unwrap_or((self.hhdm_offset + physical_address as u64) as usize);
+        let virt = virt_addr as *mut T;
         unsafe {
             PhysicalMapping::new(
                 physical_address,
                 NonNull::new_unchecked(virt),
-                size,
-                size,
+                mapped_size,
+                mapped_size,
                 *self,
             )
         }
