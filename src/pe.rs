@@ -69,6 +69,8 @@ pub struct PeInfo {
     pub sections: u32,
     pub pages: u64,
     pub relocs_applied: u32,
+    pub import_rva: u32,
+    pub import_size: u32,
     pub imports: Vec<String>,
 }
 
@@ -435,6 +437,8 @@ pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
         sections: sections_mapped,
         pages: pages_mapped,
         relocs_applied,
+        import_rva,
+        import_size,
         imports,
     })
 }

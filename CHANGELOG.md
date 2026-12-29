@@ -3,6 +3,11 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.21.0] - 2026-12-29
+### Added
+- **Phase 3 Win32 `kernel32.dll` compatibility shim (`src/win32/`):** maps a user RX trampoline page at `0x6E00_0000` with 12 Microsoft-x64 -> Rust-OS-syscall stubs (`ExitProcess`, `GetStdHandle`, `GetLastError`, `SetLastError`, `GetCurrentProcessId`, `GetModuleHandleA`, `GetTickCount64`, `WriteFile`, `VirtualAlloc`, `VirtualFree`, `CloseHandle`, `Sleep`) and patches PE32+ Import Address Table (`IAT`) slots automatically during load.
+- **Win32 IAT smoke check (`src/selftest/win32.rs`):** builds a 2-section PE32+ image importing `GetStdHandle`, `WriteFile`, and `ExitProcess`, binds its IAT, verifies every patched stub address and RX flags, and asserts `leak=0`.
+
 ## [0.20.0] - 2026-12-29
 ### Added
 - **Phase 2 Windows x64 ABI foundation (`src/win_abi.rs`, `src/task/mod.rs`, `src/program.rs`, `src/selftest/win_abi.rs`):** `IA32_GS_BASE` MSR helpers, minimal `TEB`/`PEB` mapping (`0x6F00_0000` / `0x6F00_1000`) with `StackBase`, `StackLimit`, `Self`, `UniqueProcess`, `PEB` pointer, `LastErrorValue`, and `ImageBaseAddress`, automatic `GS_BASE` switching per task, and `SMOKE: win_abi PASS` check.

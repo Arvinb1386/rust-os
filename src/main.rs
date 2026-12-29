@@ -41,6 +41,7 @@ mod updater;
 mod version;
 mod virtio_net;
 mod vmm;
+mod win32;
 mod win_abi;
 
 use core::arch::asm;

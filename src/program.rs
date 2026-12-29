@@ -166,7 +166,18 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
     };
     let (entry, pe_base) = if pe::is_pe(image) {
         match pe::load(image, &space) {
-            Ok(info) => (info.entry, Some(info.image_base)),
+            Ok(info) => {
+                if let Err(e) = crate::win32::bind_imports(
+                    &space,
+                    info.image_base,
+                    info.import_rva,
+                    info.import_size,
+                ) {
+                    task::cleanup_space(space);
+                    return Err(e);
+                }
+                (info.entry, Some(info.image_base))
+            }
             Err(e) => {
                 task::cleanup_space(space);
                 return Err(e.as_str());

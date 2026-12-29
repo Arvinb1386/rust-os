@@ -1,0 +1,130 @@
+//! Phase 3 Win32 (`kernel32.dll`) stub mapping & PE32+ IAT binding smoke checks.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use core::ptr;
+
+use crate::memory;
+use crate::pe;
+use crate::vmm::AddressSpace;
+use crate::win32;
+
+use super::{Tally, one_line};
+
+pub(super) fn run_win32(t: &mut Tally) {
+    match win32_checks() {
+        Ok(detail) => t.pass("win32", &detail),
+        Err(detail) => t.fail("win32", &one_line(&detail)),
+    }
+}
+
+fn read_u64_phys(phys: u64) -> u64 {
+    let hhdm = memory::hhdm_offset();
+    unsafe { ptr::read_volatile((hhdm + phys) as *const u64) }
+}
+
+fn write_bytes(buf: &mut [u8], off: usize, data: &[u8]) {
+    buf[off..off + data.len()].copy_from_slice(data);
+}
+
+fn win32_checks() -> Result<String, String> {
+    let used_before = memory::stats().used_frames;
+    let mut img = vec![0u8; 2048];
+
+    // DOS + PE headers
+    img[0..2].copy_from_slice(b"MZ");
+    img[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+    img[0x40..0x44].copy_from_slice(b"PE\0\0");
+    img[0x44..0x46].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+    img[0x46..0x48].copy_from_slice(&2u16.to_le_bytes()); // 2 sections (.text, .idata)
+    img[0x54..0x56].copy_from_slice(&240u16.to_le_bytes()); // opt header size
+
+    // PE32+ optional header at 0x58
+    img[0x58..0x5A].copy_from_slice(&0x020Bu16.to_le_bytes());
+    img[0x58 + 16..0x58 + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // entry RVA
+    img[0x58 + 24..0x58 + 32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // image base
+    img[0x58 + 56..0x58 + 60].copy_from_slice(&0x3000u32.to_le_bytes()); // size of image
+    img[0x58 + 108..0x58 + 112].copy_from_slice(&16u32.to_le_bytes()); // num data dirs
+    // Data directory 1 (IMPORT) -> RVA 0x2000, size 40
+    img[0x58 + 112 + 8..0x58 + 112 + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+    img[0x58 + 112 + 12..0x58 + 112 + 16].copy_from_slice(&40u32.to_le_bytes());
+
+    // Section 0: .text (RVA 0x1000, file 512, size 512, RX)
+    let s0 = 0x58 + 240;
+    write_bytes(&mut img, s0, b".text");
+    img[s0 + 8..s0 + 12].copy_from_slice(&16u32.to_le_bytes());
+    img[s0 + 12..s0 + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+    img[s0 + 16..s0 + 20].copy_from_slice(&512u32.to_le_bytes());
+    img[s0 + 20..s0 + 24].copy_from_slice(&512u32.to_le_bytes());
+    img[s0 + 36..s0 + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    img[512] = 0xC3;
+
+    // Section 1: .idata (RVA 0x2000, file 1024, size 512, RW)
+    let s1 = s0 + 40;
+    write_bytes(&mut img, s1, b".idata");
+    img[s1 + 8..s1 + 12].copy_from_slice(&256u32.to_le_bytes());
+    img[s1 + 12..s1 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+    img[s1 + 16..s1 + 20].copy_from_slice(&512u32.to_le_bytes());
+    img[s1 + 20..s1 + 24].copy_from_slice(&1024u32.to_le_bytes());
+    img[s1 + 36..s1 + 40].copy_from_slice(&0xC000_0040u32.to_le_bytes());
+
+    // Build import descriptor table at file offset 1024 (RVA 0x2000)
+    // +0:  OriginalFirstThunk (RVA 0x2040)
+    // +12: Name (RVA 0x2080 = "kernel32.dll\0")
+    // +16: FirstThunk / IAT (RVA 0x2060)
+    img[1024..1028].copy_from_slice(&0x2040u32.to_le_bytes());
+    img[1024 + 12..1024 + 16].copy_from_slice(&0x2080u32.to_le_bytes());
+    img[1024 + 16..1024 + 20].copy_from_slice(&0x2060u32.to_le_bytes());
+    // ILT entries at 0x2040 (file 1024+0x40) pointing to Hint/Name entries
+    img[1024 + 0x40..1024 + 0x48].copy_from_slice(&0x20A0u64.to_le_bytes()); // GetStdHandle
+    img[1024 + 0x48..1024 + 0x50].copy_from_slice(&0x20C0u64.to_le_bytes()); // WriteFile
+    img[1024 + 0x50..1024 + 0x58].copy_from_slice(&0x20E0u64.to_le_bytes()); // ExitProcess
+    // DLL name
+    write_bytes(&mut img, 1024 + 0x80, b"kernel32.dll\0");
+    // Hint/Name entries (2-byte hint + ASCII name + NUL)
+    write_bytes(&mut img, 1024 + 0xA0 + 2, b"GetStdHandle\0");
+    write_bytes(&mut img, 1024 + 0xC0 + 2, b"WriteFile\0");
+    write_bytes(&mut img, 1024 + 0xE0 + 2, b"ExitProcess\0");
+
+    let space = AddressSpace::new().ok_or_else(|| String::from("reason=win32-space-alloc"))?;
+    let info = pe::load(&img, &space).map_err(|e| format!("reason=win32-pe-load err={}", e.as_str()))?;
+    let report = win32::bind_imports(&space, info.image_base, info.import_rva, info.import_size)
+        .map_err(|e| format!("reason=win32-bind err={}", e))?;
+
+    if report.bound != 3 || !report.unresolved.is_empty() {
+        return Err(format!(
+            "reason=win32-bind-count bound={} unresolved={}",
+            report.bound,
+            report.unresolved.len()
+        ));
+    }
+
+    // Verify each IAT slot was patched to a stub address inside the executable stub page.
+    let expected = [
+        ("GetStdHandle", 0u64),
+        ("WriteFile", 8u64),
+        ("ExitProcess", 16u64),
+    ];
+    for (name, off) in expected {
+        let iat_va = info.image_base + 0x2060 + off;
+        let tr = space.translate(iat_va).ok_or_else(|| String::from("reason=win32-iat-unmapped"))?;
+        let patched = read_u64_phys(tr.phys);
+        let want = win32::stubs::lookup("kernel32.dll", name).unwrap_or(0);
+        if patched != want {
+            return Err(format!("reason=win32-iat-mismatch fn={} got={:#x} want={:#x}", name, patched, want));
+        }
+        let stub_tr = space.translate(patched).ok_or_else(|| String::from("reason=win32-stub-unmapped"))?;
+        if !stub_tr.is_user() || !stub_tr.is_executable() {
+            return Err(format!("reason=win32-stub-flags flags={:#x}", stub_tr.flags));
+        }
+    }
+
+    space.unmap_all();
+    drop(space);
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!("reason=win32-leak used={} expected={}", used_after, used_before));
+    }
+    Ok(format!("bound=3 stubs={} leak=0", win32::stubs::STUBS.len()))
+}

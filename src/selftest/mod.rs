@@ -14,6 +14,7 @@
 
 use core::arch::asm;
 mod pe;
+mod win32;
 mod win_abi;
 
 use core::ptr;
@@ -1027,6 +1028,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     run_vmm(&mut t);
     pe::run_pe(&mut t);
     win_abi::run_win_abi(&mut t);
+    win32::run_win32(&mut t);
     run_task(&mut t);
     run_shell(&mut t);
 
