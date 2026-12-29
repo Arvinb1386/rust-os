@@ -67,8 +67,7 @@ jobs:
           python3 scripts/smoke_test.py --mode uefi --timeout 300 --skip-build
           --browser-url https://www.google.com/
 
-      - name: Smoke test - Browser executes JavaScript (advisory)
-        continue-on-error: true
+      - name: Smoke test - Browser executes JavaScript (DOM + external script + click + timer)
         run: >
           python3 scripts/smoke_test.py --mode uefi --timeout 240 --skip-build
           --js-test
