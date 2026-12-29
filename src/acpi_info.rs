@@ -18,6 +18,9 @@ pub struct AcpiSummary {
     pub cpu_count: usize,
     pub rsdp_phys: u64,
     pub has_apic: bool,
+    pub lapic_addr: u64,
+    pub ioapic_addr: Option<u64>,
+    pub ioapic_gsi_base: u32,
 }
 
 static ACPI_SUMMARY: Once<AcpiSummary> = Once::new();
@@ -68,8 +71,15 @@ pub fn init(rsdp_addr: u64, hhdm_offset: u64) -> Option<AcpiSummary> {
 
     let mut cpu_count = 0usize;
     let mut has_apic = false;
+    let mut lapic_addr = 0xFEE0_0000u64;
+    let mut ioapic_addr = None;
+    let mut ioapic_gsi_base = 0u32;
     if let Ok(madt) = tables.find_table::<Madt>() {
-        for entry in madt.get().entries() {
+        let m = madt.get();
+        if m.local_apic_address != 0 {
+            lapic_addr = m.local_apic_address as u64;
+        }
+        for entry in m.entries() {
             match entry {
                 MadtEntry::LocalApic(apic) => {
                     has_apic = true;
@@ -83,7 +93,13 @@ pub fn init(rsdp_addr: u64, hhdm_offset: u64) -> Option<AcpiSummary> {
                         cpu_count += 1;
                     }
                 }
-                MadtEntry::IoApic(_) => has_apic = true,
+                MadtEntry::IoApic(io) => {
+                    has_apic = true;
+                    if ioapic_addr.is_none() {
+                        ioapic_addr = Some(io.io_apic_address as u64);
+                        ioapic_gsi_base = io.global_system_interrupt_base;
+                    }
+                }
                 _ => {}
             }
         }
@@ -94,6 +110,9 @@ pub fn init(rsdp_addr: u64, hhdm_offset: u64) -> Option<AcpiSummary> {
         cpu_count: cpu_count.max(1),
         rsdp_phys,
         has_apic,
+        lapic_addr,
+        ioapic_addr,
+        ioapic_gsi_base,
     };
     ACPI_SUMMARY.call_once(|| summary);
     Some(summary)

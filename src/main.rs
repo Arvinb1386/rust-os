@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod acpi_info;
+mod apic;
 mod boot_splash;
 mod browser;
 mod console;
@@ -190,13 +191,25 @@ pub extern "C" fn _start() -> ! {
 
     if let Some(rsdp_resp) = RSDP_REQUEST.response() {
         match acpi_info::init(rsdp_resp.data.address, hhdm_offset) {
-            Some(info) => log::info!(
-                "ACPI rev={} RSDP=0x{:x} CPUs={} APIC={}",
-                info.revision,
-                info.rsdp_phys,
-                info.cpu_count,
-                info.has_apic
-            ),
+            Some(info) => {
+                log::info!(
+                    "ACPI rev={} RSDP=0x{:x} CPUs={} APIC={}",
+                    info.revision,
+                    info.rsdp_phys,
+                    info.cpu_count,
+                    info.has_apic
+                );
+                if let Some(ap) = apic::init(info, hhdm_offset) {
+                    log::info!(
+                        "APIC ready: LAPIC id={} ver={:#x} bsp={} IOAPIC ver={:#x} redirs={}",
+                        ap.lapic_id,
+                        ap.lapic_version,
+                        ap.is_bsp,
+                        ap.ioapic_version,
+                        ap.ioapic_max_redirs
+                    );
+                }
+            }
             None => log::warn!("ACPI tables unavailable"),
         }
     }
@@ -213,6 +226,9 @@ pub extern "C" fn _start() -> ! {
     keyboard::init();
     mouse::init(fb_width, fb_height);
     interrupts::enable();
+    if let Some(cal) = apic::calibrate_timer() {
+        log::info!("APIC timer calibrated: {} ticks / 10ms (div 16)", cal);
+    }
     boot_splash::set_progress(45, "Detecting network adapter...");
     serial::_print(format_args!("[ OK ] PS/2 keyboard & mouse enabled\n"));
 
