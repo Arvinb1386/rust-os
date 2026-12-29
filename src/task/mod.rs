@@ -436,6 +436,7 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
             user_rsp: USER_STACK_TOP,
             argc: 0,
             argv: 0,
+            teb_addr: 0,
         },
         None,
     )
