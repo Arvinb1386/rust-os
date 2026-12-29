@@ -3,6 +3,12 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.15.1] - 2026-12-29
+### Fixed
+- **VirtualBox / headless boot hang (black screen) when COM1 is absent (`src/serial.rs`):**
+  - Probe COM1 during `serial::init()` (bail if `LSR == 0xFF` and verify a real 16550 UART via loopback test `0x1E` / `0xAE`) and record `COM1_PRESENT`.
+  - Guard `poll_rx()` and `write_byte()` on `COM1_PRESENT`, stop immediately when `LSR == 0xFF`, and bound both loops (`MAX_POLL_BYTES = 64` per IRQ, `100_000` spins on TX) so a missing or disabled serial port can never hang the first timer interrupt with `IF = 0`.
+
 ## [0.15.0] - 2026-12-28
 ### Added
 - **exec/wait, FAT32 program loading and a Ring-3 shell (Step 4) — `src/task.rs`, `src/program.rs`, `src/syscall.rs`, `src/serial.rs`, `src/installer.rs`, `userland/`, `src/selftest.rs`:**
