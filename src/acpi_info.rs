@@ -64,7 +64,7 @@ pub fn init(rsdp_addr: u64, hhdm_offset: u64) -> Option<AcpiSummary> {
     let mut cpu_count = 0usize;
     let mut has_apic = false;
     if let Ok(madt) = tables.find_table::<Madt>() {
-        for entry in madt.entries() {
+        for entry in madt.get().entries() {
             match entry {
                 MadtEntry::LocalApic(apic) => {
                     has_apic = true;
