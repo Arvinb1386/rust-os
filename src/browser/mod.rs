@@ -36,7 +36,7 @@ impl Browser {
         let mut b = Self {
             url_input: String::from(HOME_URL),
             current_url: String::from(HOME_URL),
-            title: String::from("Rust OS Browser"),
+            title: String::from("Allin OS Browser"),
             blocks: Vec::new(),
             history: Vec::new(),
             scroll: 0,
@@ -51,7 +51,7 @@ impl Browser {
     fn load_home(&mut self) {
         self.title = String::from("New Tab");
         self.blocks = vec![
-            Block::Heading(1, format!("Rust OS Browser ({})", version::VERSION_TAG)),
+            Block::Heading(1, format!("Allin OS Browser ({})", version::VERSION_TAG)),
             Block::Paragraph(String::from(
                 "Inspired by Southstar Browser: safe-Rust HTML parser over in-tree pure-Rust TLS/HTTPS.",
             )),
@@ -83,7 +83,7 @@ impl Browser {
     fn load_help(&mut self) {
         self.title = String::from("Browser Help");
         self.blocks = vec![
-            Block::Heading(1, String::from("Rust OS Browser Help")),
+            Block::Heading(1, String::from("Allin OS Browser Help")),
             Block::ListItem(String::from("Supports HTTP and TLS 1.3/1.2 HTTPS via rustls.")),
             Block::ListItem(String::from("Safe-Rust HTML parser skips scripts/styles/comments.")),
             Block::ListItem(String::from("Use Up/Down arrows to scroll long pages.")),

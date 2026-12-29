@@ -183,12 +183,12 @@ impl UpdateJob {
                         let ver_clean = manifest.version.trim_start_matches('v');
                         let conf = if *has_backup {
                             format!(
-                                "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n\n/Rust OS (Previous)\n    protocol: limine\n    path: boot():/boot/kernel.bak\n    cmdline: installed=1\n",
+                                "timeout: 0\n\n/Allin OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n\n/Allin OS (Previous)\n    protocol: limine\n    path: boot():/boot/kernel.bak\n    cmdline: installed=1\n",
                                 ver_clean
                             )
                         } else {
                             format!(
-                                "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
+                                "timeout: 0\n\n/Allin OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
                                 ver_clean
                             )
                         };
@@ -629,12 +629,12 @@ fn finish_download(
 
             let conf = if has_backup {
                 format!(
-                    "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n\n/Rust OS (Previous)\n    protocol: limine\n    path: boot():/boot/kernel.bak\n    cmdline: installed=1\n",
+                    "timeout: 0\n\n/Allin OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n\n/Allin OS (Previous)\n    protocol: limine\n    path: boot():/boot/kernel.bak\n    cmdline: installed=1\n",
                     ver_clean
                 )
             } else {
                 format!(
-                    "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
+                    "timeout: 0\n\n/Allin OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
                     ver_clean
                 )
             };
@@ -653,7 +653,7 @@ fn finish_download(
 
     let filename = format!("update-v{}.txt", ver_clean);
     let report = format!(
-        "Rust OS Update Package v{}\n\
+        "Allin OS Update Package v{}\n\
          Source   : {}\n\
          Size     : {} bytes\n\
          SHA-256  : {}\n\
@@ -661,7 +661,7 @@ fn finish_download(
          ELF      : {}\n\n\
          Notes:\n{}\n\n\
          Note: Booted from live ISO or no writable FAT32 disk mounted.\n\
-         Install Rust OS to disk first to enable persistent Reboot updates.\n",
+         Install Allin OS to disk first to enable persistent Reboot updates.\n",
         ver_clean,
         manifest.url,
         resp.body.len(),

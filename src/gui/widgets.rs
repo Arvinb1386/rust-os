@@ -472,7 +472,11 @@ impl Compositor {
         let tw = (text.chars().count() * GLYPH_WIDTH) as i32;
         let tx = x + ((w - tw).max(0)) / 2;
         let ty = y + ((h - GLYPH_HEIGHT as i32).max(0)) / 2;
+        // Centered labels are UI buttons/chrome, so exclude them from global text selection.
+        let prev = self.record_text;
+        self.record_text = false;
         self.draw_text(tx, ty, text, color, x + w - 2);
+        self.record_text = prev;
     }
 
     pub(super) fn generate_wallpaper_variant(&mut self, variant: u8) {

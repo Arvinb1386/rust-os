@@ -324,7 +324,7 @@ pub fn show(initial_status: &str) {
 
         draw_background(canvas);
         draw_emblem(canvas, w / 2, emblem_cy);
-        draw_centered_text(canvas, title_y, "RUST OS", TITLE_FG, 2, 5);
+        draw_centered_text(canvas, title_y, "ALLIN OS", TITLE_FG, 2, 5);
         draw_centered_text(canvas, subtitle_y, version::VERSION_TAG, SUBTITLE_FG, 1, 1);
 
         let bar_x = w.saturating_sub(BAR_WIDTH) / 2;

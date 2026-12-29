@@ -44,7 +44,7 @@ impl Terminal {
 
     fn print_banner(&mut self) {
         let banner = format!(
-            "\x1b[1;33mRust OS Terminal\x1b[0m \x1b[90m({})  [WezTerm-style grid]\x1b[0m\n\
+            "\x1b[1;33mAllin OS Terminal\x1b[0m \x1b[90m({})  [WezTerm-style grid]\x1b[0m\n\
              \x1b[90mType 'help' for built-in commands.\x1b[0m\n\n",
             version::VERSION_TAG
         );

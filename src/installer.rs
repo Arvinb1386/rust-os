@@ -141,7 +141,7 @@ impl InstallJob {
                     return InstallState::Error(String::from(e));
                 }
                 let conf = format!(
-                    "timeout: 0\n\n/Rust OS {}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
+                    "timeout: 0\n\n/Allin OS {}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
                     version::VERSION_TAG
                 );
                 if let Err(e) = vol.write_file("/boot/limine/limine.conf", conf.as_bytes()) {
@@ -161,7 +161,7 @@ impl InstallJob {
                     return InstallState::Error(String::from(e));
                 }
                 let readme = format!(
-                    "Welcome to Rust OS {} (Installed on Disk)!\n\
+                    "Welcome to Allin OS {} (Installed on Disk)!\n\
                      This file lives on your writable FAT32 hard disk.\n\
                      Updates downloaded in the Update app replace /boot/kernel directly.\n",
                     version::VERSION_TAG

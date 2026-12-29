@@ -3,6 +3,11 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.30.0] - 2026-12-29
+### Changed
+- **Rebranded to Allin OS (`src/version.rs`, `src/boot_splash.rs`, `src/browser/mod.rs`, `src/terminal/mod.rs`, `src/ramfs.rs`, `src/installer.rs`, `src/updater.rs`, `src/gui/mod.rs`):** updated boot splash title (`ALLIN OS`), desktop top bar, window titles, Limine menu entries, browser/terminal banners, and setup/updater text (while keeping the GitHub OTA URL & repo compatibility intact).
+- **Non-selectable OS chrome (`src/gui/widgets.rs`, `src/gui/mod.rs`):** disabled global text selection recording on the top status bar, window titlebars, floating dock, centered button labels (`draw_text_centered`), and Settings UI labels so only real app content is selectable and copyable.
+
 ## [0.29.0] - 2026-12-29
 ### Added
 - **Modern Consolas typography (`src/font.rs`):** regenerated the OS bitmap font from **Consolas** (`9×18`, 4× supersampled anti-aliasing with gamma boost) for sharper, cleaner, more modern text across all apps while preserving exact monospace alignment for Terminal, Editor, and text selection.

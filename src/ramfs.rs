@@ -18,7 +18,7 @@ impl RamFs {
         fs.write(
             "readme.txt",
             concat!(
-                "Welcome to Rust OS v", env!("CARGO_PKG_VERSION"), ".\n",
+                "Welcome to Allin OS v", env!("CARGO_PKG_VERSION"), ".\n",
                 "A modern, direct-to-GUI operating system\n",
                 "built from scratch in Rust.\n\n",
                 "Click any file to preview it here, or\n",
@@ -28,7 +28,7 @@ impl RamFs {
         fs.write(
             "about.md",
             concat!(
-                "Rust OS v", env!("CARGO_PKG_VERSION"), " (x86_64)\n",
+                "Allin OS v", env!("CARGO_PKG_VERSION"), " (x86_64)\n",
                 "Bootloader : Limine 11 (UEFI + BIOS)\n",
                 "Kernel     : Higher-half no_std + alloc\n",
                 "CPU        : GDT/TSS (IST0), IDT, PIC, PIT\n",

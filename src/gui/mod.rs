@@ -412,7 +412,7 @@ pub fn run(
         },
         Window {
             id: WIN_INSTALLER,
-            title: "Rust OS Setup",
+            title: "Allin OS Setup",
             x: inst_x,
             y: inst_y,
             w: inst_w,
@@ -1638,7 +1638,8 @@ pub fn run(
             let mem = memory::stats();
             let dt = crate::rtc::read_datetime();
 
-            // --- Minimal Frosted Top Status Bar ---
+            // --- Minimal Frosted Top Status Bar (system chrome: non-selectable) ---
+            comp.record_text = false;
             comp.blur_region(0, 0, sw_i, TOPBAR_H, 6);
             comp.fill_rounded_rect(0, 0, sw_i, TOPBAR_H, 0, GLASS_BAR_TINT, 178);
             comp.draw_hline(0, TOPBAR_H - 1, sw_i, GLASS_TOP_RIM, 24);
@@ -1722,6 +1723,7 @@ pub fn run(
                 } else {
                     String::from(win.title)
                 };
+                comp.record_text = false;
                 comp.draw_text(
                     win.x + 20,
                     win.y + 9,
@@ -1731,6 +1733,7 @@ pub fn run(
                 );
 
                 // Tactile minimal circular window controls
+                comp.record_text = true;
                 let max_c = win.max_dot();
                 let close_c = win.close_dot();
                 comp.fill_circle(max_c.0, max_c.1, 6, DOT_MAX, if active { 215 } else { 130 });
@@ -2464,7 +2467,9 @@ pub fn run(
                         comp.draw_text(win.x + 16, win.y + win.h - 22, &format!("{}  |  {}", browser.title, browser.status), TEXT_DIM, win.x + win.w - 16);
                     }
                     WIN_SETTINGS => {
+                        comp.record_text = false;
                         settings::draw(&mut comp, &settings, win.x, win.y, win.w, win.h);
+                        comp.record_text = true;
                     }
                     WIN_INSTALLER => {
                         let card_w = win.w - 40;
@@ -2473,7 +2478,7 @@ pub fn run(
                         } else if setup_payload.ready() {
                             format!("Setup ISO Ready  |  Install {} to Hard Disk", version::VERSION_TAG)
                         } else {
-                            String::from("Boot from Setup ISO to install Rust OS to disk.")
+                            String::from("Boot from Setup ISO to install Allin OS to disk.")
                         };
                         comp.draw_text(bx, by, &mode_str, TEXT_PRIMARY, max_x);
 
@@ -2503,7 +2508,7 @@ pub fn run(
                         match &install_state {
                             InstallState::Idle => {
                                 comp.draw_text(bx + 14, sy + 14, "Formats selected disk as MBR + FAT32 (UEFI + BIOS).", TEXT_MUTED, bx + card_w - 12);
-                                comp.draw_text(bx + 14, sy + 38, "Copies Limine bootloader and Rust OS kernel.", TEXT_DIM, bx + card_w - 12);
+                                comp.draw_text(bx + 14, sy + 38, "Copies Limine bootloader and Allin OS kernel.", TEXT_DIM, bx + card_w - 12);
                             }
                             InstallState::Installing { pct, label } => {
                                 comp.draw_spinner(bx + 22, sy + 20, 6, now, PEARL_TOP);
@@ -2541,7 +2546,8 @@ pub fn run(
                 }
             }
 
-            // --- Centered Floating Glass-Clay Dock ---
+            // --- Centered Floating Glass-Clay Dock (system chrome: non-selectable) ---
+            comp.record_text = false;
             comp.draw_glass_panel(dock_x, dock_y, dock_w, DOCK_H, 22, GLASS_BAR_TINT, 196, true);
             let dock_specs: [((i32, i32, i32, i32), &str, bool); 8] = [
                 (dock_apps, "Apps", menu_open),
