@@ -88,10 +88,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            "${{ steps.meta.outputs.kernel }}" \
-            "${{ steps.meta.outputs.iso }}" \
-            "latest.json" \
-            --title "Rust OS ${GITHUB_REF_NAME}" \
-            --notes "Automated release ${GITHUB_REF_NAME}. Kernel SHA-256: ${{ steps.meta.outputs.sha256 }} (${{ steps.meta.outputs.size }} bytes)." \
-            --latest
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              "${{ steps.meta.outputs.kernel }}" \
+              "${{ steps.meta.outputs.iso }}" \
+              "latest.json" \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              "${{ steps.meta.outputs.kernel }}" \
+              "${{ steps.meta.outputs.iso }}" \
+              "latest.json" \
+              --title "Rust OS ${GITHUB_REF_NAME}" \
+              --notes "Automated release ${GITHUB_REF_NAME}. Kernel SHA-256: ${{ steps.meta.outputs.sha256 }} (${{ steps.meta.outputs.size }} bytes)." \
+              --latest
+          fi
