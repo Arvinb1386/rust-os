@@ -4,7 +4,9 @@
 extern crate alloc;
 
 mod acpi_info;
+mod allinfs;
 mod apic;
+mod block_cache;
 mod boot_splash;
 mod browser;
 mod console;
@@ -22,6 +24,7 @@ mod installer;
 mod interrupts;
 mod io;
 mod ipc;
+mod journal;
 mod keyboard;
 mod limine;
 mod logger;
@@ -54,6 +57,7 @@ mod text_bidi;
 mod tls;
 mod updater;
 mod version;
+mod vfs;
 mod virtio_bus;
 mod virtio_net;
 mod vmm;
