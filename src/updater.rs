@@ -436,13 +436,60 @@ fn finish_download(
 
     if is_elf {
         if let Some(vol) = mounted_vol {
+            // 1. Stage to /boot/kernel.new and verify read-back before touching /boot/kernel.
+            if let Err(e) = vol.write_file("/boot/kernel.new", &resp.body) {
+                return UpdateState::Error(format!("Stage write error: {}", e));
+            }
+            match vol.read_file("/boot/kernel.new") {
+                Ok(staged) if staged.len() == resp.body.len() && sha256_hex(&staged) == digest => {}
+                Ok(_) => {
+                    let _ = vol.delete_file("/boot/kernel.new");
+                    return UpdateState::Error(String::from("Staged kernel verify failed!"));
+                }
+                Err(e) => {
+                    let _ = vol.delete_file("/boot/kernel.new");
+                    return UpdateState::Error(format!("Stage readback error: {}", e));
+                }
+            }
+
+            // 2. Preserve current /boot/kernel as /boot/kernel.bak for Limine rollback.
+            let has_backup = match vol.read_file("/boot/kernel") {
+                Ok(prev) if prev.len() > 64 && &prev[0..4] == b"\x7fELF" => {
+                    vol.write_file("/boot/kernel.bak", &prev).is_ok()
+                }
+                _ => false,
+            };
+
+            // 3. Replace /boot/kernel and verify read-back.
             if let Err(e) = vol.write_file("/boot/kernel", &resp.body) {
                 return UpdateState::Error(format!("Disk write error: {}", e));
             }
-            let conf = format!(
-                "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
-                ver_clean
-            );
+            match vol.read_file("/boot/kernel") {
+                Ok(installed) if installed.len() == resp.body.len() && sha256_hex(&installed) == digest => {}
+                _ => {
+                    // Best-effort restore from /boot/kernel.bak if verification failed.
+                    if has_backup {
+                        if let Ok(prev) = vol.read_file("/boot/kernel.bak") {
+                            let _ = vol.write_file("/boot/kernel", &prev);
+                        }
+                    }
+                    let _ = vol.delete_file("/boot/kernel.new");
+                    return UpdateState::Error(String::from("Installed kernel verify failed!"));
+                }
+            }
+            let _ = vol.delete_file("/boot/kernel.new");
+
+            let conf = if has_backup {
+                format!(
+                    "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n\n/Rust OS (Previous)\n    protocol: limine\n    path: boot():/boot/kernel.bak\n    cmdline: installed=1\n",
+                    ver_clean
+                )
+            } else {
+                format!(
+                    "timeout: 0\n\n/Rust OS v{}\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: installed=1\n",
+                    ver_clean
+                )
+            };
             if let Err(e) = vol.write_file("/boot/limine/limine.conf", conf.as_bytes()) {
                 return UpdateState::Error(format!("Config write error: {}", e));
             }

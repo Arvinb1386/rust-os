@@ -1371,7 +1371,7 @@ impl HttpJob {
                         *last_arp = now.max(1);
                     }
                     poll();
-                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 2 {
+                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 4 {
                         self.phase = phase;
                         return JobPoll::Done(Err(String::from("DNS ARP failed")));
                     }
@@ -1401,7 +1401,7 @@ impl HttpJob {
                         let _ = send_dns_query(self.cfg, *dns_ip, *dns_mac, &self.host, *src_port, *txid);
                         *last_send = now;
                     }
-                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 4 {
+                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 8 {
                         self.phase = phase;
                         return JobPoll::Done(Err(String::from("DNS timeout")));
                     }
@@ -1423,7 +1423,7 @@ impl HttpJob {
                         *last_arp = now.max(1);
                     }
                     poll();
-                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 2 {
+                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 4 {
                         self.phase = phase;
                         return JobPoll::Done(Err(String::from("Gateway ARP failed")));
                     }

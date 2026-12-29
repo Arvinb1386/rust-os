@@ -45,9 +45,15 @@ pub fn cpu_vendor_string() -> &'static str {
 pub fn power_reboot() -> ! {
     serial::_print(format_args!("[SYS] Rebooting VM...\n"));
     unsafe {
+        // Primary: 8042 keyboard controller CPU reset pulse.
         outb(0x64, 0xFE);
+        for _ in 0..1_000_000 {
+            core::hint::spin_loop();
+        }
+        // Fallback: PCI reset control register (cold/system reset) for UEFI/modern chipsets.
+        outb(0xCF9, 0x06);
         loop {
-            asm!("hlt", options(nomem, nostack));
+            asm!("cli; hlt", options(nomem, nostack));
         }
     }
 }

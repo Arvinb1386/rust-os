@@ -304,22 +304,30 @@ impl Fat32Volume {
     }
 
     fn alloc_cluster(&self) -> Result<u32, &'static str> {
+        self.alloc_cluster_from(2)
+    }
+
+    fn alloc_cluster_from(&self, hint: u32) -> Result<u32, &'static str> {
         let max_clus = self.total_clusters + 2;
+        let start = if hint >= 2 && hint < max_clus { hint } else { 2 };
         let mut buf = [0u8; SECTOR_SIZE];
         let mut cur_sec = u64::MAX;
-        for c in 2..max_clus {
-            let fat_off = c * 4;
-            let sec = self.part_lba + self.rsvd_sec as u64 + (fat_off / SECTOR_SIZE as u32) as u64;
-            if sec != cur_sec {
-                disk::read_sectors(self.disk_id, sec, 1, &mut buf)?;
-                cur_sec = sec;
-            }
-            let off = (fat_off % SECTOR_SIZE as u32) as usize;
-            if (read_u32(&buf, off) & 0x0FFF_FFFF) == 0 {
-                self.write_fat(c, 0x0FFF_FFFF)?;
-                let zeros = vec![0u8; self.cluster_size()];
-                self.write_cluster(c, &zeros)?;
-                return Ok(c);
+        for pass in 0..2 {
+            let (from, to) = if pass == 0 { (start, max_clus) } else { (2, start) };
+            for c in from..to {
+                let fat_off = c * 4;
+                let sec = self.part_lba + self.rsvd_sec as u64 + (fat_off / SECTOR_SIZE as u32) as u64;
+                if sec != cur_sec {
+                    disk::read_sectors(self.disk_id, sec, 1, &mut buf)?;
+                    cur_sec = sec;
+                }
+                let off = (fat_off % SECTOR_SIZE as u32) as usize;
+                if (read_u32(&buf, off) & 0x0FFF_FFFF) == 0 {
+                    self.write_fat(c, 0x0FFF_FFFF)?;
+                    let zeros = vec![0u8; self.cluster_size()];
+                    self.write_cluster(c, &zeros)?;
+                    return Ok(c);
+                }
             }
         }
         Err("FAT32 disk full")
@@ -673,9 +681,11 @@ impl Fat32Volume {
         if !data.is_empty() {
             let mut prev_clus = 0u32;
             let mut offset = 0usize;
+            let mut alloc_hint = 2u32;
             let mut buf = vec![0u8; csize];
             while offset < data.len() {
-                let clus = self.alloc_cluster()?;
+                let clus = self.alloc_cluster_from(alloc_hint)?;
+                alloc_hint = clus.saturating_add(1);
                 if first_clus == 0 {
                     first_clus = clus;
                 } else {
