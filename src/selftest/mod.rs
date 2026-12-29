@@ -387,7 +387,7 @@ for (var i = 0; i < 3; i++) {
 }
 var ok = [3, 1, 2].sort(function(a, b) { return a - b; }).join('') === '123'
   && /^a.+z$/.test('abcz') && JSON.parse(JSON.stringify({ v: 7 })).v === 7
-  && 'a,b,c'.split(',').reverse().join('') === 'c,b,a';
+  && 'a,b,c'.split(',').reverse().join(',') === 'c,b,a'
 if (ok) { document.getElementById('h').className = 'ok'; }
 console.log('sum', add(10));
 document.getElementById('h').addEventListener('click', function() {
@@ -462,7 +462,17 @@ fn run_js_engine(t: &mut Tally) {
     if failed.is_empty() {
         t.pass("js", &format!("checks={} console={}B", checks.len(), it.output.len()));
     } else {
-        t.fail("js", &format!("failed={} errors={}", failed.join(","), one_line(&errs.join("; "))));
+        t.fail(
+            "js",
+            &format!(
+                "failed={} errors={} click(before={} allowed={} after={})",
+                failed.join(","),
+                one_line(&errs.join("; ")),
+                attr_before,
+                allowed,
+                attr_after
+            ),
+        );
     }
 }
 
