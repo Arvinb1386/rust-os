@@ -1,11 +1,12 @@
 //! ACPI table discovery powered by `rust-osdev/acpi` (Phase 2).
 //!
 //! Uses Limine's RSDP response and HHDM mapping to parse ACPI tables cleanly in
-//! `no_std`, recording CPU/APIC counts and firmware revision for future SMP &
-//! power-management drivers.
+//! stable `no_std` (zero nightly features), recording CPU/APIC counts from MADT
+//! and ACPI revision for future SMP & power-management drivers.
 
 use core::ptr::NonNull;
 
+use acpi::madt::{Madt, MadtEntry};
 use acpi::{AcpiHandler, AcpiTables, PhysicalMapping};
 use spin::Once;
 
@@ -60,21 +61,32 @@ pub fn init(rsdp_addr: u64, hhdm_offset: u64) -> Option<AcpiSummary> {
     let handler = HhdmAcpiHandler { hhdm_offset };
     let tables = unsafe { AcpiTables::from_rsdp(handler, rsdp_phys as usize) }.ok()?;
 
-    let mut cpu_count = 1usize;
+    let mut cpu_count = 0usize;
     let mut has_apic = false;
-    if let Ok(platform) = tables.platform_info() {
-        if let Some(proc_info) = platform.processor_info {
-            // Count BSP (1) + all enabled APs.
-            cpu_count = 1 + proc_info.application_processors.len();
-        }
-        if matches!(platform.interrupt_model, acpi::platform::InterruptModel::Apic(_)) {
-            has_apic = true;
+    if let Ok(madt) = tables.find_table::<Madt>() {
+        for entry in madt.entries() {
+            match entry {
+                MadtEntry::LocalApic(apic) => {
+                    has_apic = true;
+                    if apic.flags & 1 != 0 {
+                        cpu_count += 1;
+                    }
+                }
+                MadtEntry::LocalX2Apic(x2) => {
+                    has_apic = true;
+                    if x2.flags & 1 != 0 {
+                        cpu_count += 1;
+                    }
+                }
+                MadtEntry::IoApic(_) => has_apic = true,
+                _ => {}
+            }
         }
     }
 
     let summary = AcpiSummary {
         revision: tables.revision(),
-        cpu_count,
+        cpu_count: cpu_count.max(1),
         rsdp_phys,
         has_apic,
     };
