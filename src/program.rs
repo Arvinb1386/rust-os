@@ -12,6 +12,7 @@ use crate::elf;
 use crate::fat32::Fat32Volume;
 use crate::interrupts::InterruptFrame;
 use crate::memory;
+use crate::pe;
 use crate::task::{self, IrqLock, UserImage};
 
 static BOOT_VOLUME: IrqLock<Option<Fat32Volume>> = IrqLock::new(None);
@@ -158,16 +159,26 @@ fn setup_args(space: &crate::vmm::AddressSpace, argv: &[&str]) -> Result<(u64, u
     Ok((rsp, argv_ptr, argv.len() as u64))
 }
 
-/// Loads `image` into a fresh address space, maps its user stack and writes argv.
+/// Loads `image` (ELF64 or PE32+) into a fresh address space, maps its user stack and writes argv.
 fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
     let Some(space) = crate::vmm::AddressSpace::new() else {
         return Err("out-of-memory");
     };
-    let info = match elf::load(image, &space) {
-        Ok(info) => info,
-        Err(e) => {
-            task::cleanup_space(space);
-            return Err(e.as_str());
+    let entry = if pe::is_pe(image) {
+        match pe::load(image, &space) {
+            Ok(info) => info.entry,
+            Err(e) => {
+                task::cleanup_space(space);
+                return Err(e.as_str());
+            }
+        }
+    } else {
+        match elf::load(image, &space) {
+            Ok(info) => info.entry,
+            Err(e) => {
+                task::cleanup_space(space);
+                return Err(e.as_str());
+            }
         }
     };
     if task::map_user_stack(&space).is_err() {
@@ -183,7 +194,7 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
     };
     Ok(UserImage {
         space,
-        entry: info.entry,
+        entry,
         user_rsp,
         argc,
         argv: argv_ptr,
@@ -198,6 +209,10 @@ pub fn spawn_path(path: &str, argv: &[&str], parent: Option<u32>) -> Result<u32,
 
 /// Like `spawn_path`, but records `name` for the new task (used by the smoke test so
 /// the root shell's summary can be told apart from its children).
+fn is_supported_exec(image: &[u8]) -> bool {
+    (image.len() >= 64 && &image[0..4] == b"\x7fELF") || pe::is_pe(image)
+}
+
 pub fn spawn_path_named(
     name: &'static str,
     path: &str,
@@ -205,8 +220,8 @@ pub fn spawn_path_named(
     parent: Option<u32>,
 ) -> Result<u32, &'static str> {
     let image = read_file(path)?;
-    if image.len() < 64 || &image[0..4] != b"\x7fELF" {
-        return Err("not-elf");
+    if !is_supported_exec(&image) {
+        return Err("not-elf-or-pe");
     }
     let prepared = prepare(&image, argv)?;
     task::spawn_image(name, prepared, parent)
@@ -216,8 +231,8 @@ pub fn spawn_path_named(
 /// On error the calling task is left untouched.
 pub fn exec_path(path: &str, argv: &[&str], frame: &mut InterruptFrame) -> Result<*mut InterruptFrame, &'static str> {
     let image = read_file(path)?;
-    if image.len() < 64 || &image[0..4] != b"\x7fELF" {
-        return Err("not-elf");
+    if !is_supported_exec(&image) {
+        return Err("not-elf-or-pe");
     }
     let prepared = prepare(&image, argv)?;
     Ok(task::exec_current(prepared, frame))

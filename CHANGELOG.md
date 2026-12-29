@@ -3,6 +3,11 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.19.0] - 2026-12-29
+### Added
+- **PE32+ (Windows x86_64 `.exe`) loader foundation (`src/pe.rs`, `src/program.rs`, `src/selftest.rs`):** validates DOS (`MZ`), PE (`PE\0\0`), COFF (`AMD64`), and Optional (`0x20B`) headers, maps sections with `R/W/X` permissions and zero-filled BSS tails, applies `IMAGE_REL_BASED_DIR64` base relocations, parses imported DLL names from the Import Directory, and adds a `SMOKE: pe PASS` check verifying bad-magic/wrong-arch rejection and zero leaked frames.
+- **Dynamic memory syscalls (`src/task.rs`, `src/syscall.rs`):** added `14 mmap(addr_hint, len, prot)` and `15 munmap(addr, len)` backed by per-task `mmap_cursor` in `[0x5000_0000, 0x6800_0000)`.
+
 ## [0.18.0] - 2026-12-29
 ### Added
 - **Non-blocking stepped OTA installer (`src/updater.rs`, `src/gui.rs`):** split SHA-256 verification, staging to `/boot/kernel.new`, read-back verification, `/boot/kernel.bak` backup, kernel installation, and `limine.conf` update across separate frames (`UpdateJob::Install`) so the UI stays responsive with a live percentage progress bar instead of freezing after download.

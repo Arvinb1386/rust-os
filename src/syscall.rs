@@ -18,6 +18,8 @@
 //!   11 close(fd)                           -> 0 or u64::MAX
 //!   12 readdir(path, len, buf, cap)        -> newline-separated listing bytes, u64::MAX on error
 //!   13 unlink(path, len)                   -> 0 or u64::MAX
+//!   14 mmap(addr_hint, len, prot)          -> mapped user address or u64::MAX
+//!   15 munmap(addr, len)                   -> 0 or u64::MAX
 //!
 //! `argv` is an array of `{ ptr: u64, len: u64 }` entries in user memory. Wait status is
 //! the exit code, or `WAIT_FAULT_BIT | vector` when the child was killed by a fault.
@@ -46,6 +48,8 @@ pub const SYS_READ: u64 = 10;
 pub const SYS_CLOSE: u64 = 11;
 pub const SYS_READDIR: u64 = 12;
 pub const SYS_UNLINK: u64 = 13;
+pub const SYS_MMAP: u64 = 14;
+pub const SYS_MUNMAP: u64 = 15;
 
 /// User RSP captured at `syscall` entry (single CPU, interrupts are off until it is saved).
 #[unsafe(no_mangle)]
@@ -189,6 +193,8 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
             }
             Err(_) => u64::MAX,
         },
+        SYS_MMAP => task::mmap_current(a0, a1, a2),
+        SYS_MUNMAP => task::munmap_current(a0, a1),
         _ => u64::MAX, // ENOSYS
     };
 

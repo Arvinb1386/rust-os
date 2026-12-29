@@ -24,6 +24,7 @@ mod net;
 mod nic;
 mod pci;
 mod pcnet;
+mod pe;
 mod pic;
 mod program;
 mod ramfs;
