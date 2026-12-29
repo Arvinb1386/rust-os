@@ -34,6 +34,45 @@ MANIFEST = json.dumps({
     "notes": f"Rust OS v{VERSION} real kernel update!",
 }, indent=2).encode("utf-8")
 
+# Browser JavaScript smoke pages: /js-test.html loads /js-lib.js, mutates the DOM,
+# handles a click and schedules a timer. The kernel's smoke_js check expects the
+# rendered page to contain "JS-OK" and "lib-42" with the title "JS Smoke OK".
+JS_LIB = """function libLabel(v) { return 'lib-' + (v * 2); }
+document.getElementById('ext').textContent = libLabel(21);
+""".encode("utf-8")
+
+JS_TEST = """<!DOCTYPE html>
+<html><head><title>JS Smoke</title>
+<style>body { background: #101820; color: #f0f0f0; } .ok { color: #00ff88; }</style>
+</head><body>
+<h1 id="hdr">pending</h1>
+<p id="ext">no-lib</p>
+<ul id="list"></ul>
+<a id="lnk" href="/other.html" onclick="return false">stay</a>
+<script src="/js-lib.js"></script>
+<script>
+var n = 0;
+for (var i = 1; i <= 4; i++) { n += i; }
+var arr = [5, 2, 9, 1].sort(function(a, b) { return a - b; });
+var obj = JSON.parse('{"a":[1,2,3],"b":{"c":"ok"}}');
+var ok = n === 10 && arr.join('') === '1259' && obj.b.c === 'ok' && /^\\d+$/.test('12345') && 'a-b-c'.split('-').reverse().join('') === 'c-b-a';
+var li = document.createElement('li');
+li.textContent = 'created';
+document.getElementById('list').appendChild(li);
+document.getElementById('hdr').className = ok ? 'ok' : 'bad';
+document.getElementById('hdr').textContent = 'JS-OK ' + n;
+var clicked = false;
+document.getElementById('lnk').addEventListener('click', function(e) {
+  e.preventDefault();
+  clicked = true;
+  document.title = 'JS Smoke OK';
+});
+document.getElementById('lnk').click();
+setTimeout(function() { if (clicked) { document.getElementById('ext').textContent += '!'; } }, 10);
+</script>
+</body></html>
+""".encode("utf-8")
+
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -43,6 +82,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(MANIFEST)))
             self.end_headers()
             self.wfile.write(MANIFEST)
+        elif self.path == "/js-test.html":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(JS_TEST)))
+            self.end_headers()
+            self.wfile.write(JS_TEST)
+        elif self.path == "/js-lib.js":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript")
+            self.send_header("Content-Length", str(len(JS_LIB)))
+            self.end_headers()
+            self.wfile.write(JS_LIB)
         elif self.path.endswith(".pkg") or self.path.endswith(".elf"):
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")

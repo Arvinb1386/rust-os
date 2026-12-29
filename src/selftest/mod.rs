@@ -42,6 +42,8 @@ pub struct SmokeConfig {
     pub ping_target: Option<[u8; 4]>,
     /// Optional URL fetched and parsed by the browser engine (smoke_browser=<url>).
     pub browser_url: Option<String>,
+    /// Optional URL whose scripts are executed by the browser engine (smoke_js=<url>).
+    pub js_url: Option<String>,
 }
 
 fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
@@ -63,10 +65,14 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
     let browser_url = cmdline_value(cmdline, "smoke_browser")
         .filter(|u| !u.is_empty())
         .map(String::from);
+    let js_url = cmdline_value(cmdline, "smoke_js")
+        .filter(|u| !u.is_empty())
+        .map(String::from);
     Some(SmokeConfig {
         manifest_url,
         ping_target,
         browser_url,
+        js_url,
     })
 }
 
@@ -350,6 +356,212 @@ fn run_browser(t: &mut Tally, url: &str) {
     }
 }
 
+/// Fetches one URL synchronously (polling the job and sleeping between ticks).
+fn fetch_http(url: &str, timeout: u64) -> Result<net::HttpResponse, String> {
+    let mut job = HttpJob::start(url, timeout).map_err(String::from)?;
+    let deadline = ticks() + timeout + TIMER_HZ * 30;
+    loop {
+        match job.step() {
+            JobPoll::Done(Ok(resp)) => return Ok(resp),
+            JobPoll::Done(Err(e)) => return Err(e),
+            JobPoll::Pending(_) => {}
+        }
+        if ticks() >= deadline {
+            return Err(String::from("timeout"));
+        }
+        wait_tick();
+    }
+}
+
+/// HTML of the built-in JavaScript engine check (no network needed).
+const JS_ENGINE_HTML: &str = r#"<html><head><title>Engine</title></head><body>
+<h1 id="h">raw</h1><ul id="l"></ul><p id="p">x</p>
+<script>
+var n = 0;
+function add(v) { n += v; return n; }
+document.getElementById('h').textContent = 'JS-' + add(2) + '-' + add(3);
+for (var i = 0; i < 3; i++) {
+  var li = document.createElement('li');
+  li.textContent = 'i' + i;
+  document.getElementById('l').appendChild(li);
+}
+var ok = [3, 1, 2].sort(function(a, b) { return a - b; }).join('') === '123'
+  && /^a.+z$/.test('abcz') && JSON.parse(JSON.stringify({ v: 7 })).v === 7
+  && 'a,b,c'.split(',').reverse().join('') === 'c,b,a';
+if (ok) { document.getElementById('h').className = 'ok'; }
+console.log('sum', add(10));
+document.getElementById('h').addEventListener('click', function() {
+  this.setAttribute('data-c', '1');
+});
+setTimeout(function() { document.title = 'Timed'; }, 50);
+</script></body></html>"#;
+
+/// CPU-side JavaScript engine check (always part of the smoke test): runs a script
+/// against a DOM without any network, then verifies DOM edits, regex/JSON/array
+/// built-ins, events and timers.
+fn run_js_engine(t: &mut Tally) {
+    use crate::browser::dom::{self, Dom};
+    use crate::browser::js::Interp;
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+
+    let dom_rc = Rc::new(RefCell::new(Dom::parse(JS_ENGINE_HTML)));
+    let mut it = Interp::new(dom_rc.clone(), "http://example.test/engine.html");
+    let scripts = {
+        let d = dom_rc.borrow();
+        dom::extract_scripts(&d)
+    };
+    let mut ran = 0usize;
+    for s in &scripts {
+        if let dom::ScriptItem::Inline(code) = s {
+            it.run_script(code);
+            ran += 1;
+        }
+    }
+    let h_node = dom_rc.borrow().find_by_id("h");
+    let text_ok = {
+        let d = dom_rc.borrow();
+        h_node.map(|id| d.text_content(id) == "JS-2-5").unwrap_or(false)
+    };
+    let (list_ok, class_ok, attr_before) = {
+        let d = dom_rc.borrow();
+        let items: Vec<String> = d
+            .by_tag(d.root, "li")
+            .into_iter()
+            .map(|id| d.text_content(id))
+            .collect();
+        let class_ok = h_node
+            .map(|id| d.class_list_has(id, "ok"))
+            .unwrap_or(false);
+        let attr_before = h_node.map(|id| d.has_attr(id, "data-c")).unwrap_or(true);
+        (
+            items.len() == 3 && items[0] == "i0" && items[1] == "i1" && items[2] == "i2",
+            class_ok,
+            attr_before,
+        )
+    };
+    let console_ok = it.output.contains("sum 15");
+    let allowed = h_node.map(|id| it.dispatch_click(id)).unwrap_or(false);
+    let attr_after = h_node
+        .map(|id| dom_rc.borrow().get_attr(id, "data-c").as_deref() == Some("1"))
+        .unwrap_or(false);
+    it.fire_timers(1000.0);
+    let title_ok = dom_rc.borrow().document_title() == "Timed";
+    let errs = it.take_errors();
+    let checks = [
+        ("script", ran == 1),
+        ("text", text_ok),
+        ("list", list_ok),
+        ("class", class_ok),
+        ("console", console_ok),
+        ("click", attr_before && allowed && attr_after),
+        ("timer", title_ok),
+        ("errors", errs.is_empty()),
+    ];
+    let failed: Vec<&str> = checks.iter().filter(|(_, ok)| !ok).map(|(n, _)| *n).collect();
+    if failed.is_empty() {
+        t.pass("js", &format!("checks={} console={}B", checks.len(), it.output.len()));
+    } else {
+        t.fail("js", &format!("failed={} errors={}", failed.join(","), one_line(&errs.join("; "))));
+    }
+}
+
+/// Networked JavaScript check (cmdline token smoke_js=<url>): fetches the page,
+/// runs its inline and external scripts against a DOM, then checks the rendered
+/// text and title.
+fn run_js_net(t: &mut Tally, url: &str) {
+    use crate::browser::dom::{self, Dom, ScriptItem};
+    use crate::browser::html::BlockKind;
+    use crate::browser::js::Interp;
+    use alloc::rc::Rc;
+    use core::cell::RefCell;
+
+    let timeout = TIMER_HZ * 30;
+    let resp = match fetch_http(url, timeout) {
+        Ok(r) => r,
+        Err(e) => {
+            t.fail("js_net", &format!("error={}", one_line(&e)));
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&resp.body);
+    let dom_rc = Rc::new(RefCell::new(Dom::parse(&text)));
+    let mut it = Interp::new(dom_rc.clone(), &resp.url);
+    let scripts = {
+        let d = dom_rc.borrow();
+        dom::extract_scripts(&d)
+    };
+    let mut ran = 0usize;
+    let mut ext_err = String::new();
+    for s in &scripts {
+        match s {
+            ScriptItem::Inline(code) => {
+                it.run_script(code);
+                ran += 1;
+            }
+            ScriptItem::External(src) => {
+                let full = crate::browser::resolve_url(&resp.url, src);
+                match fetch_http(&full, timeout) {
+                    Ok(r2) => {
+                        let body = String::from_utf8_lossy(&r2.body);
+                        it.run_script(&body);
+                        ran += 1;
+                    }
+                    Err(e) => ext_err = e,
+                }
+            }
+        }
+    }
+    it.fire_timers(2000.0);
+    let mut errs = it.take_errors();
+    if !ext_err.is_empty() {
+        errs.push(format!("external: {}", ext_err));
+    }
+    let doc = dom::render(&dom_rc.borrow(), None);
+    let mut rendered = String::new();
+    for b in &doc.blocks {
+        match &b.kind {
+            BlockKind::Heading(_, s) | BlockKind::Paragraph(s) | BlockKind::ListItem(s) | BlockKind::Code(s) => {
+                rendered.push_str(s)
+            }
+            BlockKind::Link { text, .. } => rendered.push_str(text),
+            BlockKind::Rule => {}
+        }
+        rendered.push('\n');
+    }
+    let checks = [
+        ("text", rendered.contains("JS-OK")),
+        ("extern", rendered.contains("lib-42")),
+        ("title", doc.title.contains("JS Smoke OK")),
+        ("errors", errs.is_empty()),
+    ];
+    let failed: Vec<&str> = checks.iter().filter(|(_, ok)| !ok).map(|(n, _)| *n).collect();
+    if failed.is_empty() {
+        t.pass(
+            "js_net",
+            &format!(
+                "status={} bytes={} blocks={} scripts={} title=\"{}\" url={}",
+                resp.status_code,
+                resp.body.len(),
+                doc.blocks.len(),
+                ran,
+                one_line(&doc.title),
+                one_line(&resp.url)
+            ),
+        );
+    } else {
+        t.fail(
+            "js_net",
+            &format!(
+                "failed={} errors=\"{}\" blocks={} title=\"{}\"",
+                failed.join(","),
+                one_line(&errs.join("; ")),
+                doc.blocks.len(),
+                one_line(&doc.title)
+            ),
+        );
+    }
+}
 /// Restores a saved CR3 when it goes out of scope, even on an early error return.
 struct Cr3Guard(u64);
 
@@ -1105,6 +1317,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     win32::run_win32(&mut t);
     run_task(&mut t);
     run_shell(&mut t);
+    run_js_engine(&mut t);
 
     if let Some(lease) = run_dhcp(&mut t) {
         let target = cfg.ping_target.unwrap_or(lease.gateway);
@@ -1117,11 +1330,17 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
         if let Some(url) = &cfg.browser_url {
             run_browser(&mut t, url);
         }
+        if let Some(url) = &cfg.js_url {
+            run_js_net(&mut t, url);
+        }
     } else {
         t.fail("ping", "error=skipped (no DHCP lease)");
         t.fail("update_check", "error=skipped (no DHCP lease)");
         if cfg.browser_url.is_some() {
             t.fail("browser", "error=skipped (no DHCP lease)");
+        }
+        if cfg.js_url.is_some() {
+            t.fail("js_net", "error=skipped (no DHCP lease)");
         }
     }
 

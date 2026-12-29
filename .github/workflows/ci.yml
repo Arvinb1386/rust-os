@@ -67,6 +67,12 @@ jobs:
           python3 scripts/smoke_test.py --mode uefi --timeout 300 --skip-build
           --browser-url https://www.google.com/
 
+      - name: Smoke test - Browser executes JavaScript (advisory)
+        continue-on-error: true
+        run: >
+          python3 scripts/smoke_test.py --mode uefi --timeout 240 --skip-build
+          --js-test
+
       - name: Upload smoke logs
         if: always()
         uses: actions/upload-artifact@v4

@@ -24,6 +24,9 @@ pub enum BlockKind {
 pub struct Block {
     pub kind: BlockKind,
     pub style: Style,
+    /// DOM node that produced this block (set by the DOM renderer so clicks can be
+    /// dispatched to JS event handlers). None for static/streaming parses.
+    pub node: Option<usize>,
 }
 
 impl Block {
@@ -31,11 +34,17 @@ impl Block {
         Self {
             kind,
             style: Style::default(),
+            node: None,
         }
     }
 
     pub fn styled(kind: BlockKind, style: Style) -> Self {
-        Self { kind, style }
+        Self { kind, style, node: None }
+    }
+
+    pub fn with_node(mut self, node: usize) -> Self {
+        self.node = Some(node);
+        self
     }
 }
 
@@ -80,7 +89,7 @@ fn named_entity(ent: &str) -> Option<&'static str> {
 /// Decodes the HTML entities commonly found on real-world pages, including numeric
 /// (`&#39;`, `&#x2F;`) forms. Non-ASCII code points are folded to readable ASCII so
 /// the built-in 8-bit bitmap font can draw them.
-fn decode_entities(raw: &str) -> String {
+pub(crate) fn decode_entities(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(pos) = rest.find('&') {
@@ -128,7 +137,7 @@ fn decode_entities(raw: &str) -> String {
     out
 }
 
-fn collapse_ws(s: &str) -> String {
+pub(crate) fn collapse_ws(s: &str) -> String {
     let mut out = String::new();
     let mut prev_ws = true;
     for ch in s.chars() {

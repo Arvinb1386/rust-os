@@ -502,7 +502,7 @@ pub fn run(
     let mut browser = crate::browser::Browser::new();
     let mut url_input = TextInput::new(160, false);
     url_input.set_text(&browser.url_input);
-    let mut browser_links: Vec<((i32, i32, i32, i32), String)> = Vec::new();
+    let mut browser_links: Vec<((i32, i32, i32, i32), String, Option<usize>)> = Vec::new();
     let mut url_selecting = false;
     let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
     let mut update_state = UpdateState::Idle;
@@ -1320,13 +1320,21 @@ pub fn run(
                                         url_input.set_caret_from_click(m.x, url_x + 8, false);
                                         url_selecting = true;
                                     } else {
-                                        for (rect, href) in browser_links.iter() {
+                                        for (rect, href, node) in browser_links.iter() {
                                             if hit_rect(m.x, m.y, *rect) {
-                                                let url = crate::browser::resolve_url(&browser.current_url, href);
-                                                if !url.is_empty() {
-                                                    browser.navigate(&url, true);
-                                                    url_input.set_text(&browser.url_input);
+                                                // Give page scripts the first chance to handle the
+                                                // click (preventDefault / JS navigation / DOM edits).
+                                                let mut handled = false;
+                                                if let Some(node) = node {
+                                                    handled = browser.click_node(*node);
                                                 }
+                                                if !handled {
+                                                    let url = crate::browser::resolve_url(&browser.current_url, href);
+                                                    if !url.is_empty() {
+                                                        browser.navigate(&url, true);
+                                                    }
+                                                }
+                                                url_input.set_text(&browser.url_input);
                                                 break;
                                             }
                                         }
@@ -2506,7 +2514,7 @@ pub fn run(
                                     if st.underline.unwrap_or(true) {
                                         comp.draw_hline(tx, ly + st.pad_y + 17, lw, col, 180);
                                     }
-                                    browser_links.push(((tx - 2, ly, lw + 4, bh), href.clone()));
+                                    browser_links.push(((tx - 2, ly, lw + 4, bh), href.clone(), block.node));
                                     ly += bh + 4 + st.margin_bottom;
                                 }
                                 crate::browser::BlockKind::ListItem(text) => {

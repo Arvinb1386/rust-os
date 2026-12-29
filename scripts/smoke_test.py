@@ -308,7 +308,9 @@ def run_qemu(cmd: list[str], qemu_log: Path, timeout: int) -> bool:
             return True
 
 
-def analyze(log_text: str, expect_download: bool, expect_browser: bool = False) -> tuple[list[str], list[str]]:
+def analyze(
+    log_text: str, expect_download: bool, expect_browser: bool = False, expect_js: bool = False
+) -> tuple[list[str], list[str]]:
     smoke_lines = [ln.strip() for ln in log_text.splitlines() if "SMOKE:" in ln]
     problems: list[str] = []
 
@@ -322,8 +324,12 @@ def analyze(log_text: str, expect_download: bool, expect_browser: bool = False) 
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
+    if not any("SMOKE: js PASS" in ln for ln in smoke_lines):
+        problems.append("missing 'SMOKE: js PASS' (built-in JavaScript engine check)")
     if expect_browser and not any("SMOKE: browser PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: browser PASS' (--browser-url was requested)")
+    if expect_js and not any("SMOKE: js_net PASS" in ln for ln in smoke_lines):
+        problems.append("missing 'SMOKE: js_net PASS' (--js-test was requested)")
 
     for ln in smoke_lines:
         if ln.startswith("SMOKE: DONE"):
@@ -338,7 +344,7 @@ def analyze(log_text: str, expect_download: bool, expect_browser: bool = False) 
         passed, failed = int(m.group(1)), int(m.group(2))
         if failed != 0:
             problems.append(f"kernel reported fail={failed}")
-        minimum = (7 if expect_download else 6) + (1 if expect_browser else 0)
+        minimum = (8 if expect_download else 7) + (1 if expect_browser else 0) + (1 if expect_js else 0)
         if passed < minimum:
             problems.append(f"kernel reported only pass={passed} (expected >= {minimum})")
 
@@ -353,6 +359,7 @@ def main() -> int:
     ap.add_argument("--nic", choices=sorted(NIC_DEVICES), default="e1000", help="emulated NIC (default: e1000)")
     ap.add_argument("--manifest-url", default=None, help="test this manifest URL instead of the local offline update server")
     ap.add_argument("--browser-url", default=None, help="also fetch and parse this URL with the browser engine (smoke_browser=)")
+    ap.add_argument("--js-test", action="store_true", help="also run the browser JavaScript page check against the local server (smoke_js=)")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to wait for the VM to power off (default: 240)")
     ap.add_argument("--skip-build", action="store_true", help="reuse the existing build/iso_root instead of running 'make iso'")
     ap.add_argument("--qemu", default=None, help="path to qemu-system-x86_64")
@@ -369,6 +376,8 @@ def main() -> int:
     server_proc: subprocess.Popen | None = None
     try:
         expect_download = args.manifest_url is None
+        if args.js_test and not expect_download:
+            ap.error("--js-test uses the local update server; do not pass --manifest-url")
         if expect_download:
             server_proc, port = start_update_server(KERNEL_ELF)
             manifest_url = f"http://10.0.2.2:{port}/latest.json"
@@ -378,6 +387,8 @@ def main() -> int:
         smoke_cmdline = f"smoke=1 smoke_manifest={manifest_url}"
         if args.browser_url:
             smoke_cmdline += f" smoke_browser={args.browser_url}"
+        if args.js_test:
+            smoke_cmdline += f" smoke_js=http://10.0.2.2:{port}/js-test.html"
         iso = make_smoke_iso(iso_root, smoke_cmdline, version)
 
         serial_rel = "build/smoke-serial.log"
@@ -392,13 +403,14 @@ def main() -> int:
         timed_out = run_qemu(cmd, qemu_log, args.timeout)
 
         text = serial_log.read_text(encoding="utf-8", errors="replace") if serial_log.exists() else ""
-        smoke_lines, problems = analyze(text, expect_download, args.browser_url is not None)
+        smoke_lines, problems = analyze(text, expect_download, args.browser_url is not None, args.js_test)
         if timed_out:
             problems.insert(0, f"QEMU did not power off within {args.timeout}s (killed)")
 
         print()
         browser_note = f" / browser={args.browser_url}" if args.browser_url else ""
-        print(f"=== {version} / {args.mode} / nic={args.nic} / manifest={manifest_url}{browser_note} ===")
+        js_note = " / js-test" if args.js_test else ""
+        print(f"=== {version} / {args.mode} / nic={args.nic} / manifest={manifest_url}{browser_note}{js_note} ===")
         for ln in smoke_lines:
             print("  " + ln)
         if problems:

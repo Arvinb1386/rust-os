@@ -5,19 +5,25 @@
 //! history navigation, entity decoding, and styled box rendering.
 
 pub mod css;
+pub mod dom;
 pub mod html;
+pub mod js;
 
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
-use crate::interrupts::TIMER_HZ;
+use crate::interrupts::{self, TIMER_HZ};
 use crate::net::{HttpJob, JobPoll};
 use crate::version;
 
 pub use css::{Style, TextAlign};
 pub use html::{Block, BlockKind};
+
+use dom::{DomRef, ScriptItem};
 
 pub const HOME_URL: &str = "about:home";
 
@@ -38,6 +44,13 @@ pub struct Browser {
     css_queue: Vec<String>,
     css_text: String,
     meta_refresh_left: u8,
+    dom: Option<DomRef>,
+    js: Option<js::Interp>,
+    script_queue: Vec<ScriptItem>,
+    script_job: Option<HttpJob>,
+    scripts_ran: usize,
+    http_code: u16,
+    http_len: usize,
 }
 
 /// Largest index <= max that lies on a UTF-8 character boundary of s.
@@ -118,6 +131,13 @@ impl Browser {
             css_queue: Vec::new(),
             css_text: String::new(),
             meta_refresh_left: 2,
+            dom: None,
+            js: None,
+            script_queue: Vec::new(),
+            script_job: None,
+            scripts_ran: 0,
+            http_code: 0,
+            http_len: 0,
         };
         b.load_home();
         b
@@ -255,6 +275,11 @@ impl Browser {
         self.last_html.clear();
         self.css_queue.clear();
         self.css_text.clear();
+        self.dom = None;
+        self.js = None;
+        self.script_queue.clear();
+        self.script_job = None;
+        self.scripts_ran = 0;
         if push_history {
             self.meta_refresh_left = 2;
         }
@@ -317,21 +342,165 @@ impl Browser {
     }
 
     fn reparse_with_css(&mut self) {
+        // Called once the HTML and every queued stylesheet have arrived: build the
+        // DOM, run page scripts (which may mutate the DOM), then render it.
         self.loading = false;
         if self.last_html.is_empty() {
             return;
         }
-        let doc = html::parse_html_with_css(&self.last_html, Some(&self.css_text));
+        let dom_rc: DomRef = Rc::new(RefCell::new(dom::Dom::parse(&self.last_html)));
+        let interp = js::Interp::new(dom_rc.clone(), &self.current_url);
+        let scripts = {
+            let d = dom_rc.borrow();
+            dom::extract_scripts(&d)
+        };
+        self.dom = Some(dom_rc);
+        self.js = Some(interp);
+        self.script_queue = scripts;
+        self.script_job = None;
+        self.scripts_ran = 0;
+        self.render_dom();
+        self.pump_scripts();
+    }
+
+    /// Re-renders the current DOM (after JS mutations) into browser blocks.
+    fn render_dom(&mut self) {
+        let Some(dom_rc) = self.dom.as_ref() else {
+            return;
+        };
+        let doc = {
+            let d = dom_rc.borrow();
+            let extra = if self.css_text.is_empty() {
+                None
+            } else {
+                Some(self.css_text.as_str())
+            };
+            dom::render(&d, extra)
+        };
         if doc.page_bg.is_some() {
             self.page_bg = doc.page_bg;
         }
         if doc.page_fg.is_some() {
             self.page_fg = doc.page_fg;
         }
-        if !doc.blocks.is_empty() {
-            self.blocks = doc.blocks;
+        if !doc.title.is_empty() {
+            self.title = doc.title;
         }
-        self.status = format!("Styled (+{}B CSS)", self.css_text.len());
+        self.blocks = if doc.blocks.is_empty() {
+            vec![Block::plain(BlockKind::Paragraph(String::from("(empty document)")))]
+        } else {
+            doc.blocks
+        };
+        if let Some(js) = self.js.as_mut() {
+            js.clear_mutated();
+        }
+    }
+
+    /// Runs queued scripts in document order; external scripts are fetched one at a
+    /// time. When everything has run the DOM is rendered for the last time.
+    fn pump_scripts(&mut self) {
+        loop {
+            if let Some(nav) = self.js.as_mut().and_then(|j| j.take_pending_nav()) {
+                self.script_queue.clear();
+                self.navigate(&nav, true);
+                return;
+            }
+            if self.script_job.is_some() {
+                return;
+            }
+            let Some(item) = (if self.script_queue.is_empty() {
+                None
+            } else {
+                Some(self.script_queue.remove(0))
+            }) else {
+                break;
+            };
+            match item {
+                ScriptItem::Inline(code) => {
+                    if let Some(js) = self.js.as_mut() {
+                        js.run_script(&code);
+                        self.scripts_ran += 1;
+                    }
+                }
+                ScriptItem::External(src) => {
+                    let resolved = resolve_url(&self.current_url, &src);
+                    if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                        match HttpJob::start(&resolved, TIMER_HZ * 20) {
+                            Ok(job) => {
+                                self.script_job = Some(job);
+                                self.loading = true;
+                                self.status = format!("Loading script...");
+                                return;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        self.loading = false;
+        self.render_dom();
+        let errs = self.js.as_mut().map(|j| j.take_errors().len()).unwrap_or(0);
+        self.status = if self.scripts_ran > 0 {
+            format!(
+                "HTTP {} ({}B, {} blk, {} js{})",
+                self.http_code,
+                self.http_len,
+                self.blocks.len(),
+                self.scripts_ran,
+                if errs > 0 { format!(", {} err", errs) } else { String::new() }
+            )
+        } else {
+            format!("HTTP {} ({}B, {} blk)", self.http_code, self.http_len, self.blocks.len())
+        };
+    }
+
+    /// Dispatches a click on a rendered block that is bound to a DOM node.
+    /// Returns true when the caller must not follow the block's href (JS called
+    /// preventDefault, or JS requested navigation which is started here).
+    pub fn click_node(&mut self, node: usize) -> bool {
+        let Some(js) = self.js.as_mut() else {
+            return false;
+        };
+        let allowed = js.dispatch_click(node);
+        let pending = js.take_pending_nav();
+        let mutated = js.mutated();
+        let handled = !allowed || pending.is_some();
+        if let Some(target) = pending {
+            self.navigate(&target, true);
+            return true;
+        }
+        if mutated {
+            self.render_dom();
+        }
+        handled
+    }
+
+    /// Advances JS timers and re-renders when the DOM was modified.
+    fn pump_timers(&mut self) -> bool {
+        let now_ms = interrupts::ticks() as f64 * 1000.0 / TIMER_HZ as f64;
+        let Some(js) = self.js.as_mut() else {
+            return false;
+        };
+        js.set_now(now_ms);
+        if !js.has_pending_timers() {
+            let mutated = js.mutated();
+            if mutated {
+                self.render_dom();
+            }
+            return mutated;
+        }
+        js.fire_timers(now_ms);
+        let pending = js.take_pending_nav();
+        let mutated = js.mutated();
+        if let Some(target) = pending {
+            self.navigate(&target, true);
+            return true;
+        }
+        if mutated {
+            self.render_dom();
+        }
+        mutated
     }
 
     pub fn step(&mut self) -> bool {
@@ -357,10 +526,29 @@ impl Browser {
             }
         }
 
+        if let Some(job) = self.script_job.as_mut() {
+            match job.step() {
+                JobPoll::Pending(_) => return false,
+                JobPoll::Done(res) => {
+                    self.script_job = None;
+                    if let Ok(resp) = res {
+                        let body = String::from_utf8_lossy(&resp.body);
+                        let end = floor_char_boundary(&body, 512 * 1024);
+                        if let Some(js) = self.js.as_mut() {
+                            js.run_script(&body[..end]);
+                            self.scripts_ran += 1;
+                        }
+                    }
+                    self.pump_scripts();
+                    return true;
+                }
+            }
+        }
+
         let Some(job) = self.http.as_mut() else {
-            return false;
+            return self.pump_timers();
         };
-        match job.step() {
+        let _ = match job.step() {
             JobPoll::Pending(stage) => {
                 if self.status != stage {
                     self.status = stage;
@@ -379,63 +567,58 @@ impl Browser {
                         self.url_input = resp.url.clone();
                         let text = String::from_utf8_lossy(&resp.body);
                         if text.contains('<') && text.contains('>') {
-                            let doc = html::parse_html(&text);
-                            self.title = if doc.title.is_empty() {
-                                self.current_url.clone()
-                            } else {
-                                doc.title
-                            };
-                            self.page_bg = doc.page_bg;
-                            self.page_fg = doc.page_fg;
-                            self.blocks = if doc.blocks.is_empty() {
-                                vec![Block::plain(BlockKind::Paragraph(String::from("(empty document)")))]
-                            } else {
-                                doc.blocks
-                            };
-                            self.scroll = 0;
-                            self.status = format!(
-                                "HTTP {} ({}B, {} blk)",
-                                resp.status_code,
-                                resp.body.len(),
-                                self.blocks.len()
-                            );
+                            self.http_code = resp.status_code;
+                            self.http_len = resp.body.len();
+                            self.title = self.current_url.clone();
+                            self.page_bg = None;
+                            self.page_fg = None;
+                            self.blocks = vec![Block::plain(BlockKind::Paragraph(String::from("Loading...")))];
 
                             // Meta refresh (consent / moved pages), with a small loop budget.
-                            if let Some(target) = doc.redirect {
-                                if self.meta_refresh_left > 0 {
-                                    let next = resolve_url(&self.current_url, &target);
-                                    if (next.starts_with("http://") || next.starts_with("https://"))
-                                        && next != self.current_url
-                                    {
-                                        self.meta_refresh_left -= 1;
-                                        self.navigate(&next, false);
-                                        return true;
+                            if text.to_ascii_lowercase().contains("refresh") {
+                                let doc = html::parse_html(&text);
+                                if let Some(target) = doc.redirect {
+                                    if self.meta_refresh_left > 0 {
+                                        let next = resolve_url(&self.current_url, &target);
+                                        if (next.starts_with("http://") || next.starts_with("https://"))
+                                            && next != self.current_url
+                                        {
+                                            self.meta_refresh_left -= 1;
+                                            self.navigate(&next, false);
+                                            return true;
+                                        }
                                     }
                                 }
                             }
 
-                            // Queue external stylesheets; each one is fetched in turn and
-                            // the page is re-rendered once all of them have arrived.
-                            let css_urls = html::extract_stylesheet_urls(&text);
-                            if !css_urls.is_empty() {
-                                self.css_queue = css_urls;
-                                self.css_text.clear();
-                                let end = floor_char_boundary(&text, 1024 * 1024);
-                                self.last_html = String::from(&text[..end]);
-                                self.start_next_css();
-                                if self.loading {
-                                    self.status = format!(
-                                        "HTTP {} ({}B) - loading CSS...",
-                                        resp.status_code,
-                                        resp.body.len()
-                                    );
-                                }
-                            }
+                            // Keep the HTML for the DOM/script phase and queue external
+                            // stylesheets; DOM creation, script execution and rendering
+                            // happen once all stylesheets have arrived.
+                            let end = floor_char_boundary(&text, 1024 * 1024);
+                            self.last_html = String::from(&text[..end]);
+                            self.css_queue = html::extract_stylesheet_urls(&text);
+                            self.css_text.clear();
+                            self.dom = None;
+                            self.js = None;
+                            self.script_queue.clear();
+                            self.script_job = None;
+                            self.scripts_ran = 0;
+                            self.scroll = 0;
+                            self.status = format!(
+                                "HTTP {} ({}B) - loading page...",
+                                resp.status_code,
+                                resp.body.len()
+                            );
+                            self.start_next_css();
                             return true;
                         }
                         self.title = self.current_url.clone();
                         self.page_bg = None;
                         self.page_fg = None;
+                        self.dom = None;
+                        self.js = None;
+                        self.script_queue.clear();
+                        self.script_job = None;
                         let limit = floor_char_boundary(&text, 4096);
                         self.blocks = vec![Block::plain(BlockKind::Code(String::from(&text[..limit])))];
                         self.scroll = 0;
@@ -450,6 +633,10 @@ impl Browser {
                         self.title = String::from("Load Failed");
                         self.page_bg = None;
                         self.page_fg = None;
+                        self.dom = None;
+                        self.js = None;
+                        self.script_queue.clear();
+                        self.script_job = None;
                         self.blocks = vec![
                             Block::plain(BlockKind::Heading(1, String::from("Could not load page"))),
                             Block::plain(BlockKind::Paragraph(e.clone())),
@@ -463,6 +650,7 @@ impl Browser {
                 }
                 true
             }
-        }
+        };
+        self.pump_timers()
     }
 }
