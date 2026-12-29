@@ -3,6 +3,15 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.33.0] - 2026-12-29
+### Added
+- **google.com-ready browser engine (`src/net.rs`, `src/tls.rs`, `src/browser/html.rs`, `src/browser/mod.rs`, `src/selftest/mod.rs`, `scripts/smoke_test.py`, `.github/workflows/ci.yml`):**
+  - HTTP: up to 8 redirects with absolute, protocol-relative, root-relative, query-only and relative `Location` resolution; a persistent cookie jar (`Set-Cookie` stored across redirects and sent back via `Cookie:`); the final post-redirect URL in `HttpResponse.url`; chunked decoding that tolerates a missing terminator; browser-like `User-Agent`, `Accept` and `Accept-Language` headers; URL parsing that strips fragments, trims input and accepts query-only URLs.
+  - TLS: incoming record buffer raised from 256 KiB to 1 MiB and 16 state-machine steps per call, so large TLS 1.3 responses (like Google's homepage) arrive intact.
+  - HTML: `<noscript>` fallback content is rendered, `<input>`/`<textarea>` placeholders and submit buttons become visible blocks, `aria-label`/`title` text labels links and images, numeric and more named entities are decoded (including inside `href`, stylesheet URLs and meta refresh targets), `<meta http-equiv="refresh">` is honored, attribute matching no longer confuses `data-href` with `href`, and more block-level tags are recognized.
+  - Browser: follows meta refresh with a 2-hop loop budget, fetches up to 4 external stylesheets sequentially and re-renders with the merged CSS, keeps up to 1 MiB of HTML, uses longer fetch timeouts (30 s page, 20 s CSS), and adds a Google (HTTPS) link to the home page.
+  - Self-test & CI: new optional `smoke_browser=<url>` cmdline check (`SMOKE: browser PASS status=.. bytes=.. blocks=.. title=.. url=..`), `smoke_test.py --browser-url`, and an advisory CI step that loads `https://www.google.com/` in QEMU's UEFI smoke test.
+  - Verified in CI: `SMOKE: browser PASS status=200 bytes=232493 blocks=21 title="Google" url=https://www.google.com/`.
 ## [0.32.0] - 2026-12-29
 ### Added
 - **Full-site loading upgrades for Allin OS Browser (`src/net.rs`, `src/browser/html.rs`, `src/browser/mod.rs`, `src/gui/mod.rs`):**
