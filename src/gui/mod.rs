@@ -1230,10 +1230,7 @@ pub fn run(
                                         }
                                     }
                                 }
-                                WIN_SETTINGS => {
-                        settings::draw(&mut comp, &settings, win.x, win.y, win.w, win.h);
-                    }
-                    WIN_INSTALLER => {
+                                WIN_INSTALLER => {
                                     let wx = windows[idx].x;
                                     let wy = windows[idx].y;
                                     let wh = windows[idx].h;
