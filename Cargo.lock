@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "getrandom 0.4.4",
  "rustls",

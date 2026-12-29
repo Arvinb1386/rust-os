@@ -3,6 +3,16 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.16.0] - 2026-12-29
+### Added
+- **Atomic OTA updates with rollback (`src/updater.rs`):** stage new kernel to `/boot/kernel.new`, verify size + `SHA-256` on read-back, preserve the existing kernel as `/boot/kernel.bak`, replace and re-verify `/boot/kernel` (restoring from backup on failure), and add a `Rust OS (Previous)` entry to `limine.conf`.
+- **Visible early-boot stage logging (`src/main.rs`):** report key boot milestones through `console::log_status` before `gui::run()` starts so any pre-GUI hang is visible without a serial port.
+- **PCI reset fallback (`src/sysinfo.rs`):** fall back to `outb(0xCF9, 0x06)` after the 8042 reset pulse for UEFI/modern chipsets.
+- **Automated release workflow (`.github/workflows/release.yml`):** pushing a `v*` tag builds, smoke-tests, and publishes the kernel ELF, ISO, and `latest.json` as a GitHub Release.
+### Changed
+- **FAT32 cluster allocation speed (`src/fat32.rs`):** added `alloc_cluster_from(hint)` and tracked a local `alloc_hint` in `write_file` to avoid rescanning the FAT from cluster 2 on every cluster.
+- **More resilient network timeouts (`src/net.rs`):** increased ARP timeout (`2s` → `4s`) and DNS timeout (`4s` → `8s`) for slower NAT links.
+
 ## [0.15.1] - 2026-12-29
 ### Fixed
 - **VirtualBox / headless boot hang (black screen) when COM1 is absent (`src/serial.rs`):**
