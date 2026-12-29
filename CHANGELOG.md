@@ -3,6 +3,12 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.20.0] - 2026-12-29
+### Added
+- **Phase 2 Windows x64 ABI foundation (`src/win_abi.rs`, `src/task/mod.rs`, `src/program.rs`, `src/selftest/win_abi.rs`):** `IA32_GS_BASE` MSR helpers, minimal `TEB`/`PEB` mapping (`0x6F00_0000` / `0x6F00_1000`) with `StackBase`, `StackLimit`, `Self`, `UniqueProcess`, `PEB` pointer, `LastErrorValue`, and `ImageBaseAddress`, automatic `GS_BASE` switching per task, and `SMOKE: win_abi PASS` check.
+### Changed
+- **Modularized `src/task/` and `src/selftest/`:** split file descriptors (`src/task/fd.rs`), anonymous memory mapping (`src/task/mmap.rs`), PE32+ checks (`src/selftest/pe.rs`), and Win64 ABI checks (`src/selftest/win_abi.rs`) into dedicated submodules.
+
 ## [0.19.0] - 2026-12-29
 ### Added
 - **PE32+ (Windows x86_64 `.exe`) loader foundation (`src/pe.rs`, `src/program.rs`, `src/selftest.rs`):** validates DOS (`MZ`), PE (`PE\0\0`), COFF (`AMD64`), and Optional (`0x20B`) headers, maps sections with `R/W/X` permissions and zero-filled BSS tails, applies `IMAGE_REL_BASED_DIR64` base relocations, parses imported DLL names from the Import Directory, and adds a `SMOKE: pe PASS` check verifying bad-magic/wrong-arch rejection and zero leaked frames.

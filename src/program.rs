@@ -164,9 +164,9 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
     let Some(space) = crate::vmm::AddressSpace::new() else {
         return Err("out-of-memory");
     };
-    let entry = if pe::is_pe(image) {
+    let (entry, pe_base) = if pe::is_pe(image) {
         match pe::load(image, &space) {
-            Ok(info) => info.entry,
+            Ok(info) => (info.entry, Some(info.image_base)),
             Err(e) => {
                 task::cleanup_space(space);
                 return Err(e.as_str());
@@ -174,7 +174,7 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
         }
     } else {
         match elf::load(image, &space) {
-            Ok(info) => info.entry,
+            Ok(info) => (info.entry, None),
             Err(e) => {
                 task::cleanup_space(space);
                 return Err(e.as_str());
@@ -185,6 +185,23 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
         task::cleanup_space(space);
         return Err("stack-map-failed");
     }
+    let teb_addr = if let Some(image_base) = pe_base {
+        match crate::win_abi::setup_teb_peb(
+            &space,
+            image_base,
+            0,
+            task::USER_STACK_BOTTOM,
+            task::USER_STACK_TOP,
+        ) {
+            Ok(addr) => addr,
+            Err(e) => {
+                task::cleanup_space(space);
+                return Err(e);
+            }
+        }
+    } else {
+        0
+    };
     let (user_rsp, argv_ptr, argc) = match setup_args(&space, argv) {
         Ok(v) => v,
         Err(e) => {
@@ -198,6 +215,7 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
         user_rsp,
         argc,
         argv: argv_ptr,
+        teb_addr,
     })
 }
 

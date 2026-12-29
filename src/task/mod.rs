@@ -31,6 +31,12 @@ use crate::interrupts::{InterruptFrame, exception_name};
 use crate::memory;
 use crate::serial;
 use crate::syscall;
+mod fd;
+mod mmap;
+
+pub use fd::*;
+pub use mmap::*;
+
 use crate::vmm::{self, AddressSpace, VmmError};
 
 pub const KSTACK_SIZE: usize = 16 * 1024;
@@ -57,7 +63,7 @@ pub const PROT_EXEC: u64 = 4;
 pub const OPEN_WRITE: u64 = 1;
 pub const OPEN_CREATE: u64 = 2;
 pub const OPEN_TRUNC: u64 = 4;
-const MAX_WRITE_FILE_SIZE: usize = 256 * 1024;
+pub(super) const MAX_WRITE_FILE_SIZE: usize = 256 * 1024;
 
 // --- IRQ-safe spinlock (interrupts are restored to their previous state on unlock) ---
 pub(crate) struct IrqLock<T> {
@@ -111,12 +117,12 @@ enum TaskState {
     Exited,
 }
 
-struct OpenFile {
-    path: String,
-    data: Vec<u8>,
-    pos: usize,
-    writable: bool,
-    dirty: bool,
+pub(super) struct OpenFile {
+    pub(super) path: String,
+    pub(super) data: Vec<u8>,
+    pub(super) pos: usize,
+    pub(super) writable: bool,
+    pub(super) dirty: bool,
 }
 
 struct Task {
@@ -138,6 +144,7 @@ struct Task {
     /// It is freed by `reap_collected` once the CPU is no longer on its kernel stack.
     collected: bool,
     mmap_cursor: u64,
+    teb_addr: u64,
     files: [Option<OpenFile>; MAX_FILES],
 }
 
@@ -159,6 +166,7 @@ pub struct UserImage {
     pub user_rsp: u64,
     pub argc: u64,
     pub argv: u64,
+    pub teb_addr: u64,
 }
 
 struct Sched {
@@ -224,12 +232,14 @@ impl Sched {
         }
         gdt::set_kernel_stack(t.kstack_top);
         syscall::set_kernel_rsp(t.kstack_top);
+        crate::win_abi::write_gs_base(t.teb_addr);
         t.saved_rsp as *mut InterruptFrame
     }
 
     /// Resumes the parked kernel context, or halts if there is none.
     fn resume_kernel(&mut self) -> *mut InterruptFrame {
         self.current = None;
+        crate::win_abi::write_gs_base(0);
         if let Some(kf) = self.kernel_frame.take() {
             unsafe {
                 vmm::write_cr3(self.kernel_cr3);
@@ -341,7 +351,7 @@ fn init_user_frame(kstack_top: u64, entry: u64, user_rsp: u64, argc: u64, argv: 
 /// Creates a ring-3 task from a prepared image. The stack must already be mapped and
 /// arguments placed by the caller (`program::prepare`).
 pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) -> Result<u32, &'static str> {
-    let UserImage { space, entry, user_rsp, argc, argv } = image;
+    let UserImage { space, entry, user_rsp, argc, argv, teb_addr } = image;
     if entry >= vmm::USER_LIMIT || entry == 0 {
         cleanup_space(space);
         return Err("bad-entry");
@@ -370,12 +380,16 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
         let id = s.next_id;
         s.next_id += 1;
         let saved_rsp = init_user_frame(kstack_top, entry, user_rsp, argc, argv);
+        let sp = space.take().expect("checked above");
+        if teb_addr != 0 {
+            crate::win_abi::set_teb_pid(&sp, id as u64);
+        }
         s.tasks[slot] = Some(Task {
             id,
             name,
             state: TaskState::Ready,
             parent,
-            space: space.take().expect("checked above"),
+            space: sp,
             kstack,
             kstack_top,
             saved_rsp,
@@ -384,6 +398,7 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
             waiting_for: None,
             collected: false,
             mmap_cursor: MMAP_BASE,
+            teb_addr,
             files: [const { None }; MAX_FILES],
         });
         s.active = true;
@@ -431,7 +446,7 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
 /// switched to the new address space before the old one is torn down.
 pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
-    let UserImage { space, entry, user_rsp, argc, argv } = image;
+    let UserImage { space, entry, user_rsp, argc, argv, teb_addr } = image;
     let new_cr3 = space.pml4_phys();
     let new_frame = make_user_frame(entry, user_rsp, argc, argv);
 
@@ -449,6 +464,10 @@ pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut Interr
             for f in t.files.iter_mut() {
                 *f = None;
             }
+            if teb_addr != 0 {
+                crate::win_abi::set_teb_pid(&space, t.id as u64);
+            }
+            t.teb_addr = teb_addr;
             core::mem::replace(&mut t.space, space)
         };
         // Switch to the new address space first: its kernel half is shared, and the
@@ -456,6 +475,7 @@ pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut Interr
         unsafe {
             vmm::write_cr3(new_cr3);
         }
+        crate::win_abi::write_gs_base(teb_addr);
         cleanup_space(old);
         unsafe {
             ptr::write(fp, new_frame);
@@ -884,225 +904,7 @@ pub fn copy_to_current(dst: u64, src: &[u8]) -> bool {
 
 // --- Per-task file descriptors (fds 3..=6; 0/1/2 are handled by the syscall layer) ---
 
-/// `open` syscall: loads `path` from the boot FAT32 volume into a new file descriptor.
-/// Supports `OPEN_WRITE` (1), `OPEN_CREATE` (2), and `OPEN_TRUNC` (4).
-pub fn open_current(path: &str, flags: u64) -> u64 {
-    let writable = (flags & OPEN_WRITE) != 0;
-    let create = (flags & OPEN_CREATE) != 0;
-    let trunc = (flags & OPEN_TRUNC) != 0;
-    let data = if trunc {
-        Vec::new()
-    } else {
-        match crate::program::read_file(path) {
-            Ok(d) => d,
-            Err(_) if create => Vec::new(),
-            Err(_) => return u64::MAX,
-        }
-    };
-    SCHED.with(|s| {
-        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
-            return u64::MAX;
-        };
-        let Some(slot) = t.files.iter().position(|f| f.is_none()) else {
-            return u64::MAX;
-        };
-        t.files[slot] = Some(OpenFile {
-            path: String::from(path),
-            data,
-            pos: 0,
-            writable,
-            dirty: trunc && writable,
-        });
-        FIRST_FILE_FD + slot as u64
-    })
-}
 
-/// `write` syscall for writable file descriptors: appends/overwrites bytes in memory
-/// and flushes the buffer to FAT32 on `close`.
-pub fn write_file_current(fd: u64, buf: u64, len: u64) -> u64 {
-    if fd < FIRST_FILE_FD || len == 0 {
-        return if fd < FIRST_FILE_FD { u64::MAX } else { 0 };
-    }
-    let idx = (fd - FIRST_FILE_FD) as usize;
-    if idx >= MAX_FILES {
-        return u64::MAX;
-    }
-    let want = (len as usize).min(1024);
-    let mut tmp = [0u8; 1024];
-    if !copy_from_current(buf, &mut tmp[..want]) {
-        return u64::MAX;
-    }
-    SCHED.with(|s| {
-        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
-            return u64::MAX;
-        };
-        let Some(f) = t.files[idx].as_mut() else {
-            return u64::MAX;
-        };
-        if !f.writable {
-            return u64::MAX;
-        }
-        let end = match f.pos.checked_add(want) {
-            Some(e) if e <= MAX_WRITE_FILE_SIZE => e,
-            _ => return u64::MAX,
-        };
-        if end > f.data.len() {
-            f.data.resize(end, 0);
-        }
-        f.data[f.pos..end].copy_from_slice(&tmp[..want]);
-        f.pos = end;
-        f.dirty = true;
-        want as u64
-    })
-}
-
-/// `read` syscall for file descriptors: copies up to 1024 bytes from `fd` into the
-/// calling task's buffer. Returns 0 at end of file and `u64::MAX` on a bad descriptor.
-pub fn read_current(fd: u64, buf: u64, len: u64) -> u64 {
-    if fd < FIRST_FILE_FD || len == 0 {
-        return if fd < FIRST_FILE_FD { u64::MAX } else { 0 };
-    }
-    let idx = (fd - FIRST_FILE_FD) as usize;
-    if idx >= MAX_FILES {
-        return u64::MAX;
-    }
-    let want = (len as usize).min(1024);
-    let chunk = SCHED.with(|s| {
-        let t = s.current.and_then(|i| s.tasks[i].as_mut())?;
-        let f = t.files[idx].as_mut()?;
-        if f.pos >= f.data.len() {
-            return Some(Vec::new());
-        }
-        let n = want.min(f.data.len() - f.pos);
-        let v = f.data[f.pos..f.pos + n].to_vec();
-        f.pos += n;
-        Some(v)
-    });
-    match chunk {
-        None => u64::MAX,
-        Some(v) => {
-            if copy_to_current(buf, &v) {
-                v.len() as u64
-            } else {
-                u64::MAX
-            }
-        }
-    }
-}
-
-/// `close` syscall for file descriptors. Dirty writable files are flushed to FAT32.
-pub fn close_current(fd: u64) -> u64 {
-    if fd < FIRST_FILE_FD {
-        return u64::MAX;
-    }
-    let idx = (fd - FIRST_FILE_FD) as usize;
-    if idx >= MAX_FILES {
-        return u64::MAX;
-    }
-    let removed = SCHED.with(|s| {
-        let t = s.current.and_then(|i| s.tasks[i].as_mut())?;
-        t.files[idx].take()
-    });
-    match removed {
-        Some(f) => {
-            if f.writable && f.dirty {
-                if crate::program::write_file(&f.path, &f.data).is_err() {
-                    return u64::MAX;
-                }
-            }
-            0
-        }
-        None => u64::MAX,
-    }
-}
-
-/// `mmap` syscall: maps anonymous zeroed user pages in the caller's address space.
-/// `prot` bits: 1 = read (always on), 2 = write, 4 = exec.
-pub fn mmap_current(addr_hint: u64, len: u64, prot: u64) -> u64 {
-    if len == 0 {
-        return u64::MAX;
-    }
-    let Some(aligned_len) = len.checked_next_multiple_of(vmm::PAGE) else {
-        return u64::MAX;
-    };
-    let pages = aligned_len / vmm::PAGE;
-    if pages > 1024 {
-        return u64::MAX;
-    }
-    let mut flags = 0u64;
-    if (prot & PROT_WRITE) != 0 {
-        flags |= vmm::WRITABLE;
-    }
-    if (prot & PROT_EXEC) == 0 {
-        flags |= vmm::NO_EXECUTE;
-    }
-    let hhdm = memory::hhdm_offset();
-    SCHED.with(|s| {
-        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
-            return u64::MAX;
-        };
-        let base = if addr_hint != 0
-            && addr_hint & (vmm::PAGE - 1) == 0
-            && addr_hint.checked_add(aligned_len).is_some_and(|e| e <= vmm::USER_LIMIT)
-        {
-            addr_hint
-        } else {
-            let next = match t.mmap_cursor.checked_add(aligned_len) {
-                Some(e) if e <= MMAP_LIMIT => e,
-                _ => return u64::MAX,
-            };
-            let b = t.mmap_cursor;
-            t.mmap_cursor = next;
-            b
-        };
-        for p in 0..pages {
-            let va = base + p * vmm::PAGE;
-            if t.space.translate(va).is_some() {
-                return u64::MAX;
-            }
-            let Some(frame) = memory::alloc_frame() else {
-                return u64::MAX;
-            };
-            unsafe {
-                ptr::write_bytes((hhdm + frame) as *mut u8, 0, vmm::PAGE as usize);
-            }
-            if t.space.map(va, frame, flags).is_err() {
-                memory::free_frame(frame);
-                return u64::MAX;
-            }
-        }
-        base
-    })
-}
-
-/// `munmap` syscall: unmaps and frees user pages in `[addr, addr + len)`.
-pub fn munmap_current(addr: u64, len: u64) -> u64 {
-    if len == 0 || addr & (vmm::PAGE - 1) != 0 {
-        return u64::MAX;
-    }
-    let Some(aligned_len) = len.checked_next_multiple_of(vmm::PAGE) else {
-        return u64::MAX;
-    };
-    let Some(end) = addr.checked_add(aligned_len) else {
-        return u64::MAX;
-    };
-    if end > vmm::USER_LIMIT {
-        return u64::MAX;
-    }
-    SCHED.with(|s| {
-        let Some(t) = s.current.and_then(|i| s.tasks[i].as_ref()) else {
-            return u64::MAX;
-        };
-        let mut va = addr;
-        while va < end {
-            if let Ok(frame) = t.space.unmap(va) {
-                memory::free_frame(frame);
-            }
-            va += vmm::PAGE;
-        }
-        0
-    })
-}
 
 /// Appends syscall `write` output to the kernel capture buffer.
 pub fn capture_output(bytes: &[u8]) {
