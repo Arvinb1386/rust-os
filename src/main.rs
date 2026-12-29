@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod acpi_info;
 mod boot_splash;
 mod browser;
 mod console;
@@ -54,7 +55,7 @@ use core::panic::PanicInfo;
 use limine::{
     BaseRevision, BootloaderInfoRequest, ExecutableFileRequest, FIRMWARE_EFI32, FIRMWARE_EFI64,
     FIRMWARE_X86_BIOS, FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest,
-    ModuleRequest, RequestsEndMarker, RequestsStartMarker,
+    ModuleRequest, RequestsEndMarker, RequestsStartMarker, RsdpRequest,
 };
 
 #[used]
@@ -76,6 +77,10 @@ static FIRMWARE_TYPE_REQUEST: FirmwareTypeRequest = FirmwareTypeRequest::default
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static HHDM_REQUEST: HhdmRequest = HhdmRequest::default();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static RSDP_REQUEST: RsdpRequest = RsdpRequest::default();
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
@@ -180,6 +185,19 @@ pub extern "C" fn _start() -> ! {
             ));
         }
         None => panic!("Failed to initialize PMM or kernel heap!"),
+    }
+
+    if let Some(rsdp_resp) = RSDP_REQUEST.response() {
+        match acpi_info::init(rsdp_resp.data.address, hhdm_offset) {
+            Some(info) => log::info!(
+                "ACPI rev={} RSDP=0x{:x} CPUs={} APIC={}",
+                info.revision,
+                info.rsdp_phys,
+                info.cpu_count,
+                info.has_apic
+            ),
+            None => log::warn!("ACPI tables unavailable"),
+        }
     }
     task::init();
 

@@ -367,3 +367,17 @@ impl ModuleRequest {
         Self::new([0x3e7e279702be32af, 0xca1c4f3bd1280cee], 0)
     }
 }
+
+// --- RSDP (ACPI) ---
+#[repr(C)]
+pub struct RsdpData {
+    pub address: u64,
+}
+
+pub type RsdpRequest = Request<RsdpData>;
+
+impl RsdpRequest {
+    pub const fn default() -> Self {
+        Self::new([0xc5e77b6b397e7b43, 0x27637845accdcf3c], 0)
+    }
+}

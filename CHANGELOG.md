@@ -3,6 +3,13 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.36.0] - 2026-12-29
+### Added
+- **Phase 2 hardware & ACPI foundation (`Cargo.toml`, `src/limine.rs`, `src/acpi_info.rs`, `src/main.rs`):**
+  - Integrated `acpi = "5"` (`default-features = false`) for `no_std` ACPI table parsing.
+  - Added Limine `RsdpRequest` to `src/limine.rs`.
+  - Added `src/acpi_info.rs`: HHDM-backed `AcpiHandler` that parses RSDP/MADT/platform info and records ACPI revision, CPU count, and APIC availability via `spin::Once` (foundation for future SMP & ACPI power management).
+
 ## [0.35.0] - 2026-12-29
 ### Added
 - **Phase 1 open-source core infrastructure (`Cargo.toml`, `src/logger.rs`, `src/main.rs`):**
