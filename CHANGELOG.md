@@ -3,6 +3,15 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.29.0] - 2026-12-29
+### Added
+- **Modern Consolas typography (`src/font.rs`):** regenerated the OS bitmap font from **Consolas** (`9×18`, 4× supersampled anti-aliasing with gamma boost) for sharper, cleaner, more modern text across all apps while preserving exact monospace alignment for Terminal, Editor, and text selection.
+- **Smooth UI motions & transitions (`src/gui/motion.rs`, `src/gui/mod.rs`):**
+  - Pure-integer cubic ease-out `RectAnim` & `progress()` primitives with zero floating point.
+  - Smooth window open glide-in (`+18px` + subtle scale) and maximize/restore morph transitions (`~180ms` at adaptive `60 Hz`).
+  - Smooth slide/fade pop-in animations for the **Apps** popover menu and **Right-click** context menu.
+  - Dock pill hover lift (`-4px` smooth bounce with brighter specular rim).
+
 ## [0.28.0] - 2026-12-29
 ### Added
 - **Global screen-space text selection (`src/gui/selection.rs`, `src/gui/widgets.rs`, `src/gui/mod.rs`):**

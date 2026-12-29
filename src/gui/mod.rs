@@ -24,12 +24,14 @@ use crate::updater::{self, UpdateJob, UpdateState};
 use crate::{console, disk, memory, mouse, net, nic, serial, sysinfo, version};
 
 
+mod motion;
 mod selection;
 mod settings;
 mod text_input;
 mod theme;
 mod widgets;
 
+use motion::RectAnim;
 use selection::GlobalSelection;
 use settings::{SettingsAction, SettingsState};
 use text_input::TextInput;
@@ -530,8 +532,12 @@ pub fn run(
     };
 
     let mut settings = SettingsState::new();
+    let mut win_anims: [RectAnim; WIN_COUNT] = [RectAnim::idle(); WIN_COUNT];
     let mut menu_open = false;
+    let mut menu_open_tick: u64 = 0;
     let mut ctx_menu: Option<(i32, i32, Option<usize>)> = None;
+    let mut ctx_open_tick: u64 = 0;
+    let mut dock_lifts: [i32; 8] = [0; 8];
     let mut dragging: Option<(usize, i32, i32)> = None;
     let mut resizing: Option<(usize, ResizeEdge, i32, i32, i32, i32, i32, i32)> = None;
     let mut prev_buttons: u8 = 0;
@@ -761,6 +767,7 @@ pub fn run(
             let cx = m.x.clamp(8, (sw_i - 144).max(8));
             let cy = m.y.clamp(TOPBAR_H + 4, (dock_y - 124).max(TOPBAR_H + 4));
             ctx_menu = Some((cx, cy, hit_idx));
+            ctx_open_tick = ticks();
             dirty = true;
         }
 
@@ -921,31 +928,50 @@ pub fn run(
             if !handled {
                 if hit_rect(m.x, m.y, top_power_btn) {
                     menu_open = !menu_open;
+                    if menu_open {
+                        menu_open_tick = ticks();
+                    }
                     dirty = true;
                 } else if hit_rect(m.x, m.y, (dock_x, dock_y, dock_w, DOCK_H)) {
+                    let prev_open: [bool; WIN_COUNT] = core::array::from_fn(|i| windows[i].open);
+                    let mut opened_id: Option<usize> = None;
                     if hit_rect(m.x, m.y, dock_apps) {
                         menu_open = !menu_open;
+                        if menu_open {
+                            menu_open_tick = ticks();
+                        }
                     } else if hit_rect(m.x, m.y, dock_web) {
                         windows[WIN_BROWSER].open = true;
                         bring_to_front(&mut order, WIN_BROWSER);
+                        opened_id = Some(WIN_BROWSER);
                     } else if hit_rect(m.x, m.y, dock_term) {
                         windows[WIN_TERMINAL].open = true;
                         bring_to_front(&mut order, WIN_TERMINAL);
+                        opened_id = Some(WIN_TERMINAL);
                     } else if hit_rect(m.x, m.y, dock_sys) {
                         windows[WIN_SYS].open = true;
                         bring_to_front(&mut order, WIN_SYS);
+                        opened_id = Some(WIN_SYS);
                     } else if hit_rect(m.x, m.y, dock_files) {
                         windows[WIN_FILES].open = true;
                         bring_to_front(&mut order, WIN_FILES);
+                        opened_id = Some(WIN_FILES);
                     } else if hit_rect(m.x, m.y, dock_edit) {
                         windows[WIN_EDITOR].open = true;
                         bring_to_front(&mut order, WIN_EDITOR);
+                        opened_id = Some(WIN_EDITOR);
                     } else if hit_rect(m.x, m.y, dock_calc) {
                         windows[WIN_CALC].open = true;
                         bring_to_front(&mut order, WIN_CALC);
+                        opened_id = Some(WIN_CALC);
                     } else if hit_rect(m.x, m.y, dock_upd) {
                         windows[WIN_UPDATER].open = true;
                         bring_to_front(&mut order, WIN_UPDATER);
+                        opened_id = Some(WIN_UPDATER);
+                    }
+                    if let Some(oid) = opened_id && !prev_open[oid] {
+                        let w = &windows[oid];
+                        win_anims[oid].start((w.x + 12, w.y + 18, w.w - 24, w.h - 18), (w.x, w.y, w.w, w.h), ticks(), 16);
                     }
                     dirty = true;
                 } else {
@@ -965,7 +991,10 @@ pub fn run(
                             dragging = None;
                             resizing = None;
                         } else if Window::hit_circle(m.x, m.y, max_c, 10) {
+                            let from = (windows[idx].x, windows[idx].y, windows[idx].w, windows[idx].h);
                             windows[idx].toggle_maximize(sw_i, dock_y);
+                            let to = (windows[idx].x, windows[idx].y, windows[idx].w, windows[idx].h);
+                            win_anims[idx].start(from, to, ticks(), 18);
                             dragging = None;
                             resizing = None;
                         } else if let Some(edge) = windows[idx].resize_hit(m.x, m.y) {
@@ -1558,6 +1587,28 @@ pub fn run(
             net::poll();
         }
 
+        let mut animating = false;
+        for idx in 0..WIN_COUNT {
+            if let Some((ax, ay, aw, ah)) = win_anims[idx].step(now) {
+                windows[idx].x = ax;
+                windows[idx].y = ay;
+                windows[idx].w = aw;
+                windows[idx].h = ah;
+                dirty = true;
+                if win_anims[idx].is_active() {
+                    animating = true;
+                }
+            }
+        }
+        if menu_open && motion::progress(now, menu_open_tick, 14) < 256 {
+            animating = true;
+            dirty = true;
+        }
+        if ctx_menu.is_some() && motion::progress(now, ctx_open_tick, 10) < 256 {
+            animating = true;
+            dirty = true;
+        }
+
         let busy_net = dhcp_job.is_some()
             || ping_job.is_some()
             || update_job.is_some()
@@ -1566,7 +1617,13 @@ pub fn run(
                 update_state,
                 UpdateState::Checking(_) | UpdateState::Downloading(_) | UpdateState::Installing { .. }
             );
-        let refresh_interval = if busy_net { TIMER_HZ / 20 } else { TIMER_HZ / 2 };
+        let refresh_interval = if animating {
+            TIMER_HZ / 60
+        } else if busy_net {
+            TIMER_HZ / 20
+        } else {
+            TIMER_HZ / 2
+        };
         if now.saturating_sub(last_tick) >= refresh_interval {
             last_tick = now;
             dirty = true;
@@ -2496,19 +2553,26 @@ pub fn run(
                 (dock_calc, "Calc", windows[WIN_CALC].open),
                 (dock_upd, "Update", windows[WIN_UPDATER].open),
             ];
-            for (rect, label, is_open) in dock_specs {
+            for (di, (rect, label, is_open)) in dock_specs.into_iter().enumerate() {
+                let hovered = hit_rect(m.x, m.y, rect);
+                let target_lift = if hovered { -4 } else { 0 };
+                if dock_lifts[di] != target_lift {
+                    dock_lifts[di] += if target_lift < dock_lifts[di] { -1 } else { 1 };
+                    dirty = true;
+                }
+                let lift_rect = (rect.0, rect.1 + dock_lifts[di], rect.2, rect.3);
                 let (top_c, bot_c, fg) = if is_open && label == "Apps" {
                     (PEARL_TOP, PEARL_BOT, TEXT_DARK)
-                } else if is_open {
+                } else if hovered || is_open {
                     (CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, TEXT_PRIMARY)
                 } else {
                     (CLAY_TOP, CLAY_BOTTOM, TEXT_MUTED)
                 };
-                comp.draw_clay_rect(rect.0, rect.1, rect.2, rect.3, 13, top_c, bot_c, if is_open { 52 } else { 28 }, true);
-                comp.draw_text_centered(rect, label, fg);
+                comp.draw_clay_rect(lift_rect.0, lift_rect.1, lift_rect.2, lift_rect.3, 13, top_c, bot_c, if hovered { 68 } else if is_open { 52 } else { 28 }, true);
+                comp.draw_text_centered(lift_rect, label, fg);
                 if is_open && label != "Apps" {
                     comp.fill_rounded_rect(
-                        rect.0 + rect.2 / 2 - 7,
+                        lift_rect.0 + lift_rect.2 / 2 - 7,
                         dock_y + DOCK_H - 7,
                         14,
                         3,
@@ -2525,13 +2589,17 @@ pub fn run(
                 comp.fill_rounded_rect(hx, hy, hw, hh, 2, SEL_BG, 128);
             }
 
-            // --- Frosted Popover Menu ---
+            // --- Frosted Popover Menu (animated slide-up + fade) ---
             if menu_open {
-                comp.draw_glass_panel(menu_x, menu_y, menu_w, menu_h, 18, GLASS_TINT, 218, true);
-                comp.draw_text(menu_x + 18, menu_y + 12, version::OS_TITLE, TEXT_PRIMARY, menu_x + menu_w - 14);
-                comp.draw_hline(menu_x + 14, menu_y + 36, menu_w - 28, GLASS_TOP_RIM, 24);
+                let p = motion::progress(now, menu_open_tick, 14);
+                let slide_y = ((256 - p) as i32 * 14) / 256;
+                let my_anim = menu_y + slide_y;
+                let m_alpha = ((218 * p) / 256) as u8;
+                comp.draw_glass_panel(menu_x, my_anim, menu_w, menu_h, 18, GLASS_TINT, m_alpha, true);
+                comp.draw_text(menu_x + 18, my_anim + 12, version::OS_TITLE, TEXT_PRIMARY, menu_x + menu_w - 14);
+                comp.draw_hline(menu_x + 14, my_anim + 36, menu_w - 28, GLASS_TOP_RIM, 24);
                 for (i, &(label, _)) in menu_items.iter().enumerate() {
-                    let iy = menu_y + 42 + (i as i32) * menu_item_h;
+                    let iy = my_anim + 42 + (i as i32) * menu_item_h;
                     let item_rect = (menu_x + 10, iy, menu_w - 20, menu_item_h - 4);
                     if i == 7 {
                         comp.draw_hline(menu_x + 18, iy - 2, menu_w - 36, DIVIDER, 130);
@@ -2549,8 +2617,11 @@ pub fn run(
                 }
             }
 
-            // --- Right-Click Context Menu (Cut / Copy / Paste / Select All) ---
+            // --- Right-Click Context Menu (animated pop-in + fade) ---
             if let Some((cx, cy, target_win)) = ctx_menu {
+                let p = motion::progress(now, ctx_open_tick, 10);
+                let cy_anim = cy - ((256 - p) as i32 * 8) / 256;
+                let c_alpha = ((224 * p) / 256) as u8;
                 let eff_win = target_win.or(active_id);
                 let has_input_sel = match eff_win {
                     Some(WIN_BROWSER) => url_input.selected_range().is_some(),
@@ -2576,11 +2647,11 @@ pub fn run(
                 let cw = 136;
                 let item_h = 26;
                 let ch = 8 + 4 * item_h;
-                comp.draw_glass_panel(cx, cy, cw, ch, 10, GLASS_TINT, 224, true);
+                comp.draw_glass_panel(cx, cy_anim, cw, ch, 10, GLASS_TINT, c_alpha, true);
                 let labels = ["Cut", "Copy", "Paste", "Select All"];
                 let hints = ["^X", "^C", "^V", "^A"];
                 for i in 0..4 {
-                    let iy = cy + 4 + (i as i32) * item_h;
+                    let iy = cy_anim + 4 + (i as i32) * item_h;
                     let rect = (cx + 4, iy, cw - 8, item_h - 2);
                     if enabled[i] && hit_rect(m.x, m.y, rect) {
                         comp.draw_clay_rect(rect.0, rect.1, rect.2, rect.3, 6, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 42, false);
