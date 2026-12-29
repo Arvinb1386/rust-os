@@ -13,6 +13,7 @@
 //! followed by `SMOKE: DONE pass=N fail=M` and an ACPI power-off so QEMU exits.
 
 use core::arch::asm;
+mod ipc_sec;
 mod mem_stress;
 mod pe;
 mod sync_smp;
@@ -1326,6 +1327,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     run_vmm(&mut t);
     mem_stress::run_mem_stress(&mut t);
     sync_smp::run_sync_smp(&mut t);
+    ipc_sec::run_ipc_sec(&mut t);
     pe::run_pe(&mut t);
     win_abi::run_win_abi(&mut t);
     win32::run_win32(&mut t);
