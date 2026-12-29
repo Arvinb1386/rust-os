@@ -423,7 +423,7 @@ fn run_js_engine(t: &mut Tally) {
         let d = dom_rc.borrow();
         h_node.map(|id| d.text_content(id) == "JS-2-5").unwrap_or(false)
     };
-    let (list_ok, class_ok, attr_before) = {
+    let (list_ok, class_ok, attr_absent) = {
         let d = dom_rc.borrow();
         let items: Vec<String> = d
             .by_tag(d.root, "li")
@@ -433,11 +433,11 @@ fn run_js_engine(t: &mut Tally) {
         let class_ok = h_node
             .map(|id| d.class_list_has(id, "ok"))
             .unwrap_or(false);
-        let attr_before = h_node.map(|id| d.has_attr(id, "data-c")).unwrap_or(true);
+        let attr_absent = h_node.map(|id| !d.has_attr(id, "data-c")).unwrap_or(false);
         (
             items.len() == 3 && items[0] == "i0" && items[1] == "i1" && items[2] == "i2",
             class_ok,
-            attr_before,
+            attr_absent,
         )
     };
     let console_ok = it.output.contains("sum 15");
@@ -454,7 +454,7 @@ fn run_js_engine(t: &mut Tally) {
         ("list", list_ok),
         ("class", class_ok),
         ("console", console_ok),
-        ("click", attr_before && allowed && attr_after),
+        ("click", attr_absent && allowed && attr_after),
         ("timer", title_ok),
         ("errors", errs.is_empty()),
     ];
@@ -465,10 +465,10 @@ fn run_js_engine(t: &mut Tally) {
         t.fail(
             "js",
             &format!(
-                "failed={} errors={} click(before={} allowed={} after={})",
+                "failed={} errors={} click(absent={} allowed={} after={})",
                 failed.join(","),
                 one_line(&errs.join("; ")),
-                attr_before,
+                attr_absent,
                 allowed,
                 attr_after
             ),
