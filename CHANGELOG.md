@@ -3,6 +3,15 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.23.0] - 2026-12-29
+### Added
+- **Arke-inspired File Manager (`src/file_manager.rs`, `WIN_FILES` in `src/gui.rs`):**
+  - Quick Access sidebar (`Root`, `Apps`, `Boot`, `EFI`).
+  - Real FAT32 directory navigation (`Up`, click/re-click folder to enter) with RamFS fallback.
+  - `List` (details) and `Grid` (icon cards) view toggle.
+  - Color-coded file-type badges (folder, text/config, Windows PE32+, ELF/binary, generic).
+  - Path breadcrumb bar with live keyboard search filter and right-hand quick preview pane.
+
 ## [0.22.0] - 2026-12-29
 ### Added
 - **WezTerm-inspired native Terminal (`src/terminal/` + Dock `Term` app in `src/gui.rs`):**

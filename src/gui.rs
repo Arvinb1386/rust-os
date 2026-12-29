@@ -981,6 +981,8 @@ pub fn run(
         crate::terminal::DEFAULT_COLS,
         crate::terminal::DEFAULT_ROWS,
     );
+    let mut fm = crate::file_manager::FileManager::new();
+    fm.refresh(mounted_vol.as_ref(), ramfs);
     let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
     let mut update_state = UpdateState::Idle;
     let mut dhcp_job: Option<DhcpJob> = if !net::config().dhcp_ok && nic::info().present {
@@ -1128,6 +1130,22 @@ pub fn run(
                         terminal.handle_key(ev);
                         dirty = true;
                     }
+                    Some(WIN_FILES) => match ev {
+                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+                            if fm.search.len() < 32 {
+                                fm.search.push(ch);
+                                fm.selected = 0;
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Backspace => {
+                            if fm.search.pop().is_some() {
+                                fm.selected = 0;
+                                dirty = true;
+                            }
+                        }
+                        _ => {}
+                    },
                     Some(WIN_UPDATER) => match ev {
                         KeyEvent::Enter => {
                             if !matches!(
@@ -1289,11 +1307,18 @@ pub fn run(
                                     let wx = windows[idx].x;
                                     let wy = windows[idx].y;
                                     let ww = windows[idx].w;
+                                    let wh = windows[idx].h;
                                     let tb_y = wy + TITLEBAR_H + 10;
-                                    let btn_new = (wx + 16, tb_y, 64, 26);
-                                    let btn_ed = (wx + 88, tb_y, 64, 26);
-                                    let btn_del = (wx + 160, tb_y, 64, 26);
-                                    if hit_rect(m.x, m.y, btn_new) {
+                                    let btn_up = (wx + 16, tb_y, 44, 26);
+                                    let btn_new = (wx + 66, tb_y, 52, 26);
+                                    let btn_open = (wx + 124, tb_y, 58, 26);
+                                    let btn_del = (wx + 188, tb_y, 48, 26);
+                                    let btn_view = (wx + 242, tb_y, 56, 26);
+                                    if hit_rect(m.x, m.y, btn_up) {
+                                        fm.go_up(mounted_vol.as_ref(), ramfs);
+                                    } else if hit_rect(m.x, m.y, btn_view) {
+                                        fm.toggle_view();
+                                    } else if hit_rect(m.x, m.y, btn_new) {
                                         let mut name = format!("note{}.txt", new_file_counter);
                                         while ramfs.read(&name).is_some() {
                                             new_file_counter += 1;
@@ -1301,44 +1326,95 @@ pub fn run(
                                         }
                                         new_file_counter += 1;
                                         let init_text = "New note.\n";
-                                        ramfs.write(&name, init_text);
+                                        let full = fm.join_path(&name);
                                         if let Some(ref vol) = mounted_vol {
-                                            let _ = vol.write_file(&format!("/{}", name), init_text.as_bytes());
+                                            let _ = vol.write_file(&full, init_text.as_bytes());
                                             let _ = disk::flush(vol.disk_id);
                                         }
-                                        selected_file = ramfs.files().len().saturating_sub(1);
+                                        ramfs.write(&name, init_text);
+                                        fm.refresh(mounted_vol.as_ref(), ramfs);
                                         editor.open_file(ramfs, &name);
                                         windows[WIN_EDITOR].open = true;
                                         bring_to_front(&mut order, WIN_EDITOR);
-                                    } else if hit_rect(m.x, m.y, btn_ed) {
-                                        if let Some(f) = ramfs.files().get(selected_file) {
-                                            let name = f.name.clone();
-                                            editor.open_file(ramfs, &name);
-                                            windows[WIN_EDITOR].open = true;
-                                            bring_to_front(&mut order, WIN_EDITOR);
+                                    } else if hit_rect(m.x, m.y, btn_open) {
+                                        if let Some(item) = fm.selected_item().cloned() {
+                                            if item.is_dir {
+                                                let target = fm.join_path(&item.name);
+                                                fm.navigate(&target, mounted_vol.as_ref(), ramfs);
+                                            } else {
+                                                let full = fm.join_path(&item.name);
+                                                if let Some(ref vol) = mounted_vol {
+                                                    if let Ok(bytes) = vol.read_file(&full) {
+                                                        if let Ok(text) = core::str::from_utf8(&bytes) {
+                                                            ramfs.write(&item.name, text);
+                                                        }
+                                                    }
+                                                }
+                                                editor.open_file(ramfs, &item.name);
+                                                windows[WIN_EDITOR].open = true;
+                                                bring_to_front(&mut order, WIN_EDITOR);
+                                            }
                                         }
                                     } else if hit_rect(m.x, m.y, btn_del) {
-                                        if let Some(f) = ramfs.files().get(selected_file) {
-                                            let name = f.name.clone();
-                                            ramfs.remove(&name);
-                                            if let Some(ref vol) = mounted_vol {
-                                                let _ = vol.delete_file(&format!("/{}", name));
-                                                let _ = disk::flush(vol.disk_id);
-                                            }
-                                            if selected_file >= ramfs.files().len()
-                                                && selected_file > 0
-                                            {
-                                                selected_file -= 1;
+                                        if let Some(item) = fm.selected_item().cloned() {
+                                            if !item.is_dir {
+                                                let full = fm.join_path(&item.name);
+                                                ramfs.remove(&item.name);
+                                                if let Some(ref vol) = mounted_vol {
+                                                    let _ = vol.delete_file(&full);
+                                                    let _ = disk::flush(vol.disk_id);
+                                                }
+                                                fm.refresh(mounted_vol.as_ref(), ramfs);
                                             }
                                         }
                                     } else {
-                                        let list_x = wx + 16;
-                                        let list_y = wy + TITLEBAR_H + 52;
-                                        let list_w = ((ww * 34) / 100).clamp(145, 200);
-                                        if m.x >= list_x && m.x < list_x + list_w && m.y >= list_y {
-                                            let row = ((m.y - list_y) / 30) as usize;
-                                            if row < ramfs.files().len() {
-                                                selected_file = row;
+                                        let body_y = wy + TITLEBAR_H + 74;
+                                        let body_h = (wy + wh - 14 - body_y).max(60);
+                                        let sb_x = wx + 16;
+                                        let sb_w = 82;
+                                        let list_x = sb_x + sb_w + 8;
+                                        let list_w = ((ww - sb_w - 48) * 52 / 100).max(150);
+                                        if m.x >= sb_x && m.x < sb_x + sb_w && m.y >= body_y {
+                                            let row = ((m.y - body_y - 6) / 28) as usize;
+                                            if let Some(&(_, path)) = crate::file_manager::QUICK_ACCESS.get(row) {
+                                                fm.navigate(path, mounted_vol.as_ref(), ramfs);
+                                            }
+                                        } else if m.x >= list_x && m.x < list_x + list_w && m.y >= body_y && m.y < body_y + body_h {
+                                            let count = fm.filtered_len();
+                                            match fm.view {
+                                                crate::file_manager::ViewMode::List => {
+                                                    let row = ((m.y - body_y - 6) / 28) as usize;
+                                                    if row < count {
+                                                        if row == fm.selected {
+                                                            if let Some(item) = fm.selected_item().cloned() {
+                                                                if item.is_dir {
+                                                                    let target = fm.join_path(&item.name);
+                                                                    fm.navigate(&target, mounted_vol.as_ref(), ramfs);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            fm.selected = row;
+                                                        }
+                                                    }
+                                                }
+                                                crate::file_manager::ViewMode::Grid => {
+                                                    let cols = ((list_w - 12) / 76).max(2) as usize;
+                                                    let col = ((m.x - list_x - 6) / 76).max(0) as usize;
+                                                    let row = ((m.y - body_y - 6) / 58).max(0) as usize;
+                                                    let idx_hit = row * cols + col;
+                                                    if col < cols && idx_hit < count {
+                                                        if idx_hit == fm.selected {
+                                                            if let Some(item) = fm.selected_item().cloned() {
+                                                                if item.is_dir {
+                                                                    let target = fm.join_path(&item.name);
+                                                                    fm.navigate(&target, mounted_vol.as_ref(), ramfs);
+                                                                }
+                                                            }
+                                                        } else {
+                                                            fm.selected = idx_hit;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -1862,97 +1938,158 @@ pub fn run(
                     }
                     WIN_FILES => {
                         let tb_y = win.y + TITLEBAR_H + 10;
-                        let btn_new = (win.x + 16, tb_y, 64, 26);
-                        let btn_ed = (win.x + 88, tb_y, 64, 26);
-                        let btn_del = (win.x + 160, tb_y, 64, 26);
-                        comp.draw_clay_rect(btn_new.0, btn_new.1, btn_new.2, btn_new.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
+                        let btn_up = (win.x + 16, tb_y, 44, 26);
+                        let btn_new = (win.x + 66, tb_y, 52, 26);
+                        let btn_open = (win.x + 124, tb_y, 58, 26);
+                        let btn_del = (win.x + 188, tb_y, 48, 26);
+                        let btn_view = (win.x + 242, tb_y, 56, 26);
+                        comp.draw_clay_rect(btn_up.0, btn_up.1, btn_up.2, btn_up.3, 9, CLAY_TOP, CLAY_BOTTOM, 30, true);
+                        comp.draw_text_centered(btn_up, "Up", if fm.cwd == "/" { TEXT_DIM } else { TEXT_PRIMARY });
+                        comp.draw_clay_rect(btn_new.0, btn_new.1, btn_new.2, btn_new.3, 9, CLAY_TOP, CLAY_BOTTOM, 34, true);
                         comp.draw_text_centered(btn_new, "New", TEXT_PRIMARY);
-                        comp.draw_clay_rect(btn_ed.0, btn_ed.1, btn_ed.2, btn_ed.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
-                        comp.draw_text_centered(btn_ed, "Edit", TEXT_PRIMARY);
-                        comp.draw_clay_rect(btn_del.0, btn_del.1, btn_del.2, btn_del.3, 10, CLAY_TOP, CLAY_BOTTOM, 28, true);
+                        comp.draw_clay_rect(btn_open.0, btn_open.1, btn_open.2, btn_open.3, 9, CLAY_TOP, CLAY_BOTTOM, 34, true);
+                        comp.draw_text_centered(btn_open, "Open", TEXT_PRIMARY);
+                        comp.draw_clay_rect(btn_del.0, btn_del.1, btn_del.2, btn_del.3, 9, CLAY_TOP, CLAY_BOTTOM, 26, true);
                         comp.draw_text_centered(btn_del, "Del", TEXT_MUTED);
-                        let storage_lbl = if mounted_vol.is_some() { "FAT32 Disk" } else { "RamFS (Live)" };
+                        let view_lbl = match fm.view {
+                            crate::file_manager::ViewMode::List => "Grid",
+                            crate::file_manager::ViewMode::Grid => "List",
+                        };
+                        comp.draw_clay_rect(btn_view.0, btn_view.1, btn_view.2, btn_view.3, 9, CLAY_TOP, CLAY_BOTTOM, 30, true);
+                        comp.draw_text_centered(btn_view, view_lbl, TEXT_PRIMARY);
+
+                        let storage_lbl = if mounted_vol.is_some() { "FAT32" } else { "RamFS" };
                         let storage_dot = if mounted_vol.is_some() { STATUS_SAGE } else { TEXT_DIM };
-                        comp.fill_circle(win.x + win.w - 134, tb_y + 13, 4, storage_dot, 230);
-                        comp.draw_text(
-                            win.x + win.w - 124,
-                            tb_y + 3,
-                            storage_lbl,
-                            if mounted_vol.is_some() { TEXT_PRIMARY } else { TEXT_MUTED },
-                            win.x + win.w - 16,
-                        );
+                        comp.fill_circle(win.x + win.w - 78, tb_y + 13, 4, storage_dot, 230);
+                        comp.draw_text(win.x + win.w - 68, tb_y + 4, storage_lbl, TEXT_MUTED, win.x + win.w - 14);
 
-                        let list_top = win.y + TITLEBAR_H + 48;
-                        let content_h = (win.y + win.h - 16 - list_top).max(60);
-                        let list_w = ((win.w * 34) / 100).clamp(145, 200);
-
-                        comp.draw_recessed_well(win.x + 16, list_top, list_w, content_h, 14);
-
-                        let files = ramfs.files();
-                        if selected_file >= files.len() && !files.is_empty() {
-                            selected_file = 0;
+                        let bar_y = win.y + TITLEBAR_H + 42;
+                        let bar_w = win.w - 32;
+                        comp.draw_recessed_well(win.x + 16, bar_y, bar_w, 24, 8);
+                        comp.draw_text(win.x + 26, bar_y + 3, &fm.cwd, TEXT_PRIMARY, win.x + bar_w - 120);
+                        if !fm.search.is_empty() {
+                            comp.draw_text(
+                                win.x + bar_w - 110,
+                                bar_y + 3,
+                                &format!("filter:{}", fm.search),
+                                STATUS_SAGE,
+                                win.x + bar_w + 6,
+                            );
+                        } else {
+                            comp.draw_text(win.x + bar_w - 104, bar_y + 3, "type to filter", TEXT_DIM, win.x + bar_w + 6);
                         }
-                        for (i, f) in files.iter().enumerate() {
-                            let ry = list_top + 6 + (i as i32) * 30;
-                            if ry + 26 > list_top + content_h - 4 {
+
+                        let body_y = win.y + TITLEBAR_H + 74;
+                        let body_h = (win.y + win.h - 14 - body_y).max(60);
+                        let sb_x = win.x + 16;
+                        let sb_w = 82;
+                        comp.draw_recessed_well(sb_x, body_y, sb_w, body_h, 11);
+                        for (i, &(label, path)) in crate::file_manager::QUICK_ACCESS.iter().enumerate() {
+                            let ry = body_y + 6 + (i as i32) * 28;
+                            if ry + 24 > body_y + body_h {
                                 break;
                             }
-                            if i == selected_file {
-                                comp.draw_clay_rect(win.x + 22, ry, list_w - 12, 26, 9, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 44, false);
+                            let is_cur = fm.cwd.eq_ignore_ascii_case(path);
+                            if is_cur {
+                                comp.draw_clay_rect(sb_x + 4, ry, sb_w - 8, 24, 7, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 44, false);
                             }
-                            comp.draw_text(
-                                win.x + 30,
-                                ry + 3,
-                                &f.name,
-                                if i == selected_file { TEXT_PRIMARY } else { TEXT_MUTED },
-                                win.x + 16 + list_w - 10,
-                            );
+                            comp.draw_text(sb_x + 12, ry + 3, label, if is_cur { TEXT_PRIMARY } else { TEXT_MUTED }, sb_x + sb_w - 6);
                         }
 
-                        let px = win.x + 16 + list_w + 12;
-                        let pw = (win.x + win.w - 16 - px).max(90);
-                        comp.draw_recessed_well(px, list_top, pw, content_h, 14);
+                        let list_x = sb_x + sb_w + 8;
+                        let list_w = ((win.w - sb_w - 48) * 52 / 100).max(150);
+                        comp.draw_recessed_well(list_x, body_y, list_w, body_h, 12);
 
-                        if let Some(file) = files.get(selected_file) {
+                        let items = fm.filtered();
+                        match fm.view {
+                            crate::file_manager::ViewMode::List => {
+                                for (i, item) in items.iter().enumerate() {
+                                    let ry = body_y + 6 + (i as i32) * 28;
+                                    if ry + 24 > body_y + body_h - 4 {
+                                        break;
+                                    }
+                                    if i == fm.selected {
+                                        comp.draw_clay_rect(list_x + 4, ry, list_w - 8, 24, 7, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 46, false);
+                                    }
+                                    let (glyph_ch, badge_col) = item.badge();
+                                    comp.fill_rounded_rect(list_x + 10, ry + 3, 18, 18, 5, badge_col, 210);
+                                    comp.draw_text(list_x + 15, ry + 3, glyph_ch, TEXT_DARK, list_x + 28);
+                                    let sz = item.size_label();
+                                    let sz_x = list_x + list_w - 46;
+                                    comp.draw_text(
+                                        list_x + 34,
+                                        ry + 3,
+                                        &item.name,
+                                        if i == fm.selected { TEXT_PRIMARY } else { TEXT_MUTED },
+                                        sz_x - 4,
+                                    );
+                                    comp.draw_text(sz_x, ry + 3, &sz, TEXT_DIM, list_x + list_w - 6);
+                                }
+                            }
+                            crate::file_manager::ViewMode::Grid => {
+                                let cols = ((list_w - 12) / 76).max(2) as usize;
+                                for (i, item) in items.iter().enumerate() {
+                                    let col = i % cols;
+                                    let row = i / cols;
+                                    let cx = list_x + 6 + (col as i32) * 76;
+                                    let cy = body_y + 6 + (row as i32) * 58;
+                                    if cy + 52 > body_y + body_h - 4 {
+                                        break;
+                                    }
+                                    if i == fm.selected {
+                                        comp.draw_clay_rect(cx, cy, 70, 52, 9, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 48, true);
+                                    } else {
+                                        comp.fill_rounded_rect(cx, cy, 70, 52, 9, CLAY_BOTTOM, 140);
+                                    }
+                                    let (glyph_ch, badge_col) = item.badge();
+                                    comp.fill_rounded_rect(cx + 23, cy + 6, 24, 22, 6, badge_col, 220);
+                                    comp.draw_text(cx + 31, cy + 8, glyph_ch, TEXT_DARK, cx + 48);
+                                    comp.draw_text(cx + 6, cy + 31, &item.name, TEXT_PRIMARY, cx + 64);
+                                }
+                            }
+                        }
+
+                        let px = list_x + list_w + 8;
+                        let pw = (win.x + win.w - 16 - px).max(90);
+                        comp.draw_recessed_well(px, body_y, pw, body_h, 12);
+                        if let Some(sel) = fm.selected_item() {
                             comp.draw_text(
-                                px + 14,
-                                list_top + 10,
-                                &format!("{}  ({}B)", file.name, file.data.len()),
+                                px + 12,
+                                body_y + 10,
+                                &format!("{} ({})", sel.name, sel.size_label()),
                                 TEXT_PRIMARY,
-                                px + pw - 12,
+                                px + pw - 10,
                             );
-                            comp.draw_hline(px + 12, list_top + 36, pw - 24, DIVIDER, 130);
-                            let content = core::str::from_utf8(&file.data).unwrap_or("(binary)");
-                            let max_cols = ((pw - 28).max(10) as usize) / GLYPH_WIDTH;
-                            let mut ly = list_top + 46;
-                            for raw_line in content.lines() {
+                            comp.draw_hline(px + 10, body_y + 34, pw - 20, DIVIDER, 130);
+                            let preview = fm.preview_text(mounted_vol.as_ref(), ramfs);
+                            let max_cols = ((pw - 24).max(10) as usize) / GLYPH_WIDTH;
+                            let mut ly = body_y + 42;
+                            for raw_line in preview.lines() {
                                 if raw_line.is_empty() {
                                     ly += 14;
                                     continue;
                                 }
                                 let mut remaining = raw_line;
                                 loop {
-                                    if ly + (GLYPH_HEIGHT as i32) > list_top + content_h - 10 {
+                                    if ly + (GLYPH_HEIGHT as i32) > body_y + body_h - 8 {
                                         break;
                                     }
-                                    // Split on a character boundary: byte indexing would panic
-                                    // on multi-byte UTF-8 lines.
                                     let Some((split, _)) = remaining.char_indices().nth(max_cols) else {
-                                        comp.draw_text(px + 14, ly, remaining, TEXT_MUTED, px + pw - 14);
-                                        ly += 22;
+                                        comp.draw_text(px + 12, ly, remaining, TEXT_MUTED, px + pw - 10);
+                                        ly += 18;
                                         break;
                                     };
                                     let cut = remaining[..split]
                                         .rfind(' ')
                                         .filter(|&pos| pos > 0)
                                         .unwrap_or(split);
-                                    comp.draw_text(px + 14, ly, &remaining[..cut], TEXT_MUTED, px + pw - 14);
+                                    comp.draw_text(px + 12, ly, &remaining[..cut], TEXT_MUTED, px + pw - 10);
                                     remaining = remaining[cut..].trim_start();
-                                    ly += 22;
+                                    ly += 18;
                                 }
                             }
                         } else {
-                            comp.draw_text(px + 14, list_top + 14, "No files.", TEXT_DIM, px + pw - 12);
+                            comp.draw_text(px + 12, body_y + 14, "No files found.", TEXT_DIM, px + pw - 10);
                         }
                     }
                     WIN_EDITOR => {

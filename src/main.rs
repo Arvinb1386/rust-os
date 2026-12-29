@@ -9,6 +9,7 @@ mod disk;
 mod e1000;
 mod elf;
 mod fat32;
+mod file_manager;
 mod font;
 mod framebuffer;
 mod gdt;
