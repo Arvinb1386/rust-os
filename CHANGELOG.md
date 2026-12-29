@@ -3,6 +3,20 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.38.0] - 2026-12-29
+### Added
+- **Local APIC, IOAPIC & APIC Timer driver (`src/apic.rs`, `src/acpi_info.rs`, `src/main.rs`):**
+  - Uncacheable MMIO mapping via `memory::map_mmio`, LAPIC software enable (`SVR`, `TPR`), IOAPIC version/redirection entry probing, and PIT-calibrated APIC timer (`ticks / 10ms`).
+  - Added `apic::send_ipi` via ICR (`0x300`/`0x310`) and `ap_lapic_ids` extraction from ACPI MADT.
+- **Memory stress self-test (`src/selftest/mem_stress.rs`, `src/selftest/mod.rs`):**
+  - 256-frame PMM aliasing & leak test, 80-round `Vec`/`Box` heap fragmentation/coalescing & leak test, and 4 MiB contiguous page-stride verification.
+- **Priority preemptive scheduler & thread fields (`src/task/mod.rs`):**
+  - Added `priority` (`0..=3`), `tgid`, `is_thread`, `set_priority`, `priority`, and priority-aware round-robin `Sched::pick_next`.
+- **Synchronization primitives (`src/sync.rs`):**
+  - Added IRQ-safe `Mutex<T>` (with `MutexGuard`, `try_lock`, `lock`, `waiters`) and counting `Semaphore` (`new`, `try_acquire`, `acquire`, `release`, `available`).
+- **SMP foundation (`src/smp.rs`, `src/selftest/sync_smp.rs`):**
+  - Added BSP/AP topology discovery and Intel `INIT`/`SIPI` IPI helpers, verified by `SMOKE: sync_smp PASS`.
+
 ## [0.37.0] - 2026-12-29
 ### Added
 - **Phase 3 Unicode BiDi & Persian shaping foundation (`Cargo.toml`, `src/text_bidi.rs`, `src/main.rs`):**
