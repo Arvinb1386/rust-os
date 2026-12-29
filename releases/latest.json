@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.15.1",
-  "name": "Rust OS v0.15.1 (Fix VirtualBox / No-COM1 Boot Hang)",
-  "body": "Fix black-screen hang on boot in VirtualBox and headless VMs when COM1 serial port is disabled/absent. Probe COM1 during init (LSR == 0xFF check and 16550 loopback test), guard poll_rx/write_byte on COM1_PRESENT, and bound both loops.",
-  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.1-kernel.elf",
+  "tag_name": "v0.16.0",
+  "name": "Rust OS v0.16.0",
+  "body": "Automated release v0.16.0",
+  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.16.0-kernel.elf",
   "assets": [
     {
-      "name": "rust-os-v0.15.1-kernel.elf",
-      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.15.1-kernel.elf",
-      "sha256": "28bf9de8b57c56bcd4be6e7334b20a0d550d923057a324552a54126cecb69662",
-      "size": 2227288
+      "name": "rust-os-v0.16.0-kernel.elf",
+      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.16.0-kernel.elf",
+      "sha256": "40f3b365bacda3b94941cb4dfab4d66185e8dd5ce5de009078f11fc3d37e4943",
+      "size": 2227424
     }
   ]
 }
