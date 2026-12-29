@@ -231,6 +231,7 @@ pub fn extract_stylesheet_urls(input: &str) -> Vec<String> {
         let tag_low = tag.to_ascii_lowercase();
         if tag_low.contains("stylesheet") {
             if let Some(href) = extract_attr(tag, "href") {
+                let href = decode_entities(&href);
                 let href = href.trim();
                 if !href.is_empty() && urls.len() < 4 && !urls.iter().any(|u| u == href) {
                     urls.push(String::from(href));
@@ -499,9 +500,10 @@ pub fn parse_html_with_css(input: &str, extra_css: Option<&str>) -> Document {
                         if let Some(content) = extract_attr(attrs, "content") {
                             let lower = content.to_ascii_lowercase();
                             if let Some(pos) = lower.find("url=") {
-                                let target = content[pos + 4..]
-                                    .trim()
-                                    .trim_matches(|c| c == '"' || c == '\'');
+                                let target = decode_entities(
+                                    content[pos + 4..].trim().trim_matches(|c| c == '"' || c == '\''),
+                                );
+                                let target = target.trim();
                                 if !target.is_empty() {
                                     doc.redirect = Some(String::from(target));
                                 }
@@ -582,10 +584,14 @@ pub fn parse_html_with_css(input: &str, extra_css: Option<&str>) -> Document {
                         cur_aria = None;
                         cur_style = Style::default();
                     } else if let Some(href) = extract_attr(attrs, "href") {
-                        flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, None);
-                        cur_href = Some(href);
-                        cur_aria = extract_attr(attrs, "aria-label").or_else(|| extract_attr(attrs, "title"));
-                        cur_style = sheet.compute("a", class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
+                        let href = decode_entities(&href);
+                        let href = href.trim();
+                        if !href.is_empty() {
+                            flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, None);
+                            cur_href = Some(String::from(href));
+                            cur_aria = extract_attr(attrs, "aria-label").or_else(|| extract_attr(attrs, "title"));
+                            cur_style = sheet.compute("a", class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
+                        }
                     }
                 }
                 _ => {}
