@@ -95,7 +95,8 @@ const WIN_CALC: usize = 3;
 const WIN_UPDATER: usize = 4;
 const WIN_INSTALLER: usize = 5;
 const WIN_TERMINAL: usize = 6;
-const WIN_COUNT: usize = 7;
+const WIN_BROWSER: usize = 7;
+const WIN_COUNT: usize = 8;
 
 const CURSOR_H: usize = 18;
 const CURSOR_SPRITE: [&str; CURSOR_H] = [
@@ -827,7 +828,7 @@ pub fn run(
     let sw_i = sw as i32;
     let sh_i = sh as i32;
     let dock_y = sh_i - DOCK_H - DOCK_BOTTOM_MARGIN;
-    let dock_w = 688.min(sw_i - 32);
+    let dock_w = 760.min(sw_i - 28);
     let dock_x = (sw_i - dock_w) / 2;
     let work_top = TOPBAR_H + 18;
     let work_bottom = dock_y - 18;
@@ -937,11 +938,21 @@ pub fn run(
             saved_rect: None,
             open: false,
         },
+        Window {
+            id: WIN_BROWSER,
+            title: "Browser",
+            x: (sw_i - 720.min(sw_i - 40)) / 2,
+            y: (work_top + (work_h - 480.min(work_h - 24)) / 2).max(work_top),
+            w: 720.min(sw_i - 40),
+            h: 480.min(work_h - 24),
+            saved_rect: None,
+            open: false,
+        },
     ];
     let mut order: [usize; WIN_COUNT] = if setup_payload.is_setup_iso {
-        [WIN_TERMINAL, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES, WIN_INSTALLER]
+        [WIN_BROWSER, WIN_TERMINAL, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES, WIN_INSTALLER]
     } else {
-        [WIN_TERMINAL, WIN_INSTALLER, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES]
+        [WIN_BROWSER, WIN_TERMINAL, WIN_INSTALLER, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES]
     };
 
     if let Some(ref vol) = mounted_vol {
@@ -983,6 +994,8 @@ pub fn run(
     );
     let mut fm = crate::file_manager::FileManager::new();
     fm.refresh(mounted_vol.as_ref(), ramfs);
+    let mut browser = crate::browser::Browser::new();
+    let mut browser_links: Vec<((i32, i32, i32, i32), String)> = Vec::new();
     let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
     let mut update_state = UpdateState::Idle;
     let mut dhcp_job: Option<DhcpJob> = if !net::config().dhcp_ok && nic::info().present {
@@ -1017,21 +1030,22 @@ pub fn run(
     let mut last_tick = ticks();
     let mut dirty = true;
 
-    // Dock pill geometry (centered 7 tactile buttons inside floating dock).
+    // Dock pill geometry (centered 8 tactile buttons inside floating dock).
     // Pills shrink on narrow screens so the row never overflows the dock background.
-    let pill_gap = 8;
+    let pill_gap = 6;
     let pill_h = 34;
-    let pill_w = ((dock_w - 16 - 6 * pill_gap) / 7).clamp(24, 86);
-    let total_pills = 7 * pill_w + 6 * pill_gap;
+    let pill_w = ((dock_w - 16 - 7 * pill_gap) / 8).clamp(24, 86);
+    let total_pills = 8 * pill_w + 7 * pill_gap;
     let pills_x0 = dock_x + (dock_w - total_pills) / 2;
     let pill_y = dock_y + (DOCK_H - pill_h) / 2 - 2;
     let dock_apps = (pills_x0, pill_y, pill_w, pill_h);
-    let dock_term = (pills_x0 + (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_sys = (pills_x0 + 2 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_files = (pills_x0 + 3 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_edit = (pills_x0 + 4 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_calc = (pills_x0 + 5 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_upd = (pills_x0 + 6 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_web = (pills_x0 + (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_term = (pills_x0 + 2 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_sys = (pills_x0 + 3 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_files = (pills_x0 + 4 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_edit = (pills_x0 + 5 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_calc = (pills_x0 + 6 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_upd = (pills_x0 + 7 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
 
     // Top-right power/control button
     let top_power_btn = (sw_i - 84, 5, 70, 24);
@@ -1130,6 +1144,37 @@ pub fn run(
                         terminal.handle_key(ev);
                         dirty = true;
                     }
+                    Some(WIN_BROWSER) => match ev {
+                        KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+                            if browser.url_input.len() < 160 {
+                                browser.url_input.push(ch);
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Backspace => {
+                            if browser.url_input.pop().is_some() {
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::Enter => {
+                            let target = browser.url_input.clone();
+                            browser.navigate(&target, true);
+                            dirty = true;
+                        }
+                        KeyEvent::ArrowDown => {
+                            if browser.scroll + 1 < browser.blocks.len() {
+                                browser.scroll += 1;
+                                dirty = true;
+                            }
+                        }
+                        KeyEvent::ArrowUp => {
+                            if browser.scroll > 0 {
+                                browser.scroll -= 1;
+                                dirty = true;
+                            }
+                        }
+                        _ => {}
+                    },
                     Some(WIN_FILES) => match ev {
                         KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
                             if fm.search.len() < 32 {
@@ -1259,6 +1304,9 @@ pub fn run(
                 } else if hit_rect(m.x, m.y, (dock_x, dock_y, dock_w, DOCK_H)) {
                     if hit_rect(m.x, m.y, dock_apps) {
                         menu_open = !menu_open;
+                    } else if hit_rect(m.x, m.y, dock_web) {
+                        windows[WIN_BROWSER].open = true;
+                        bring_to_front(&mut order, WIN_BROWSER);
                     } else if hit_rect(m.x, m.y, dock_term) {
                         windows[WIN_TERMINAL].open = true;
                         bring_to_front(&mut order, WIN_TERMINAL);
@@ -1585,6 +1633,31 @@ pub fn run(
                                         update_state = UpdateState::Idle;
                                     }
                                 }
+                                WIN_BROWSER => {
+                                    let wx = windows[idx].x;
+                                    let wy = windows[idx].y;
+                                    let ww = windows[idx].w;
+                                    let tb_y = wy + TITLEBAR_H + 8;
+                                    let btn_back = (wx + 12, tb_y, 50, 26);
+                                    let btn_home = (wx + 68, tb_y, 50, 26);
+                                    let btn_go = (wx + ww - 58, tb_y, 46, 26);
+                                    if hit_rect(m.x, m.y, btn_back) {
+                                        browser.go_back();
+                                    } else if hit_rect(m.x, m.y, btn_home) {
+                                        browser.navigate(crate::browser::HOME_URL, true);
+                                    } else if hit_rect(m.x, m.y, btn_go) {
+                                        let target = browser.url_input.clone();
+                                        browser.navigate(&target, true);
+                                    } else {
+                                        for (rect, href) in browser_links.iter() {
+                                            if hit_rect(m.x, m.y, *rect) {
+                                                let url = href.clone();
+                                                browser.navigate(&url, true);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
                                 WIN_INSTALLER => {
                                     let wx = windows[idx].x;
                                     let wy = windows[idx].y;
@@ -1727,6 +1800,9 @@ pub fn run(
         }
 
         if terminal.poll_output() {
+            dirty = true;
+        }
+        if browser.step() {
             dirty = true;
         }
 
@@ -2485,6 +2561,82 @@ pub fn run(
                             comp.fill_rounded_rect(cx, cy + 1, GLYPH_WIDTH as i32, GLYPH_HEIGHT as i32 - 2, 1, PEARL_TOP, 210);
                         }
                     }
+                    WIN_BROWSER => {
+                        browser_links.clear();
+                        let tb_y = win.y + TITLEBAR_H + 8;
+                        let btn_back = (win.x + 12, tb_y, 50, 26);
+                        let btn_home = (win.x + 68, tb_y, 50, 26);
+                        let btn_go = (win.x + win.w - 58, tb_y, 46, 26);
+                        let url_x = win.x + 124;
+                        let url_w = (btn_go.0 - url_x - 6).max(80);
+                        comp.draw_clay_rect(btn_back.0, btn_back.1, btn_back.2, btn_back.3, 8, CLAY_TOP, CLAY_BOTTOM, 30, true);
+                        comp.draw_text_centered(btn_back, "Back", if browser.history.is_empty() { TEXT_DIM } else { TEXT_PRIMARY });
+                        comp.draw_clay_rect(btn_home.0, btn_home.1, btn_home.2, btn_home.3, 8, CLAY_TOP, CLAY_BOTTOM, 30, true);
+                        comp.draw_text_centered(btn_home, "Home", TEXT_PRIMARY);
+                        comp.draw_recessed_well(url_x, tb_y, url_w, 26, 8);
+                        comp.draw_text(url_x + 10, tb_y + 4, &browser.url_input, TEXT_PRIMARY, url_x + url_w - 8);
+                        comp.draw_clay_rect(btn_go.0, btn_go.1, btn_go.2, btn_go.3, 8, PEARL_TOP, PEARL_BOT, 88, true);
+                        comp.draw_text_centered(btn_go, "Go", TEXT_DARK);
+
+                        let view_y = win.y + TITLEBAR_H + 42;
+                        let view_h = (win.y + win.h - 26 - view_y).max(60);
+                        let view_x = win.x + 12;
+                        let view_w = win.w - 24;
+                        comp.fill_rounded_rect(view_x, view_y, view_w, view_h, 10, crate::terminal::DEFAULT_BG, 248);
+                        if browser.loading {
+                            comp.draw_indeterminate_bar(view_x + 8, view_y + 6, view_w - 16, 6, now);
+                        }
+                        let max_cols = ((view_w - 28).max(10) as usize) / GLYPH_WIDTH;
+                        let mut ly = view_y + 16;
+                        for block in browser.blocks.iter().skip(browser.scroll) {
+                            if ly + (GLYPH_HEIGHT as i32) > view_y + view_h - 8 {
+                                break;
+                            }
+                            match block {
+                                crate::browser::Block::Heading(lvl, text) => {
+                                    let col = if *lvl <= 1 { PEARL_TOP } else { STATUS_SAGE };
+                                    comp.draw_text(view_x + 14, ly, text, col, view_x + view_w - 12);
+                                    ly += 22;
+                                }
+                                crate::browser::Block::Paragraph(text) => {
+                                    let mut rem = text.as_str();
+                                    while !rem.is_empty() && ly + (GLYPH_HEIGHT as i32) <= view_y + view_h - 8 {
+                                        let Some((split, _)) = rem.char_indices().nth(max_cols) else {
+                                            comp.draw_text(view_x + 14, ly, rem, TEXT_MUTED, view_x + view_w - 12);
+                                            ly += 18;
+                                            break;
+                                        };
+                                        let cut = rem[..split].rfind(' ').filter(|&p| p > 0).unwrap_or(split);
+                                        comp.draw_text(view_x + 14, ly, &rem[..cut], TEXT_MUTED, view_x + view_w - 12);
+                                        rem = rem[cut..].trim_start();
+                                        ly += 18;
+                                    }
+                                    ly += 4;
+                                }
+                                crate::browser::Block::Link { text, href } => {
+                                    let lw = (text.chars().count() * GLYPH_WIDTH).min((view_w - 28) as usize) as i32;
+                                    comp.draw_text(view_x + 14, ly, text, 0x9B_B7_D4, view_x + view_w - 12);
+                                    comp.draw_hline(view_x + 14, ly + 17, lw, 0x7F_9B_B8, 180);
+                                    browser_links.push(((view_x + 12, ly, lw + 4, 20), href.clone()));
+                                    ly += 22;
+                                }
+                                crate::browser::Block::ListItem(text) => {
+                                    comp.draw_text(view_x + 14, ly, &format!("- {}", text), TEXT_MUTED, view_x + view_w - 12);
+                                    ly += 18;
+                                }
+                                crate::browser::Block::Code(text) => {
+                                    comp.fill_rounded_rect(view_x + 12, ly - 2, view_w - 24, 20, 4, CLAY_WELL, 230);
+                                    comp.draw_text(view_x + 18, ly, text, TEXT_PRIMARY, view_x + view_w - 18);
+                                    ly += 22;
+                                }
+                                crate::browser::Block::Rule => {
+                                    comp.draw_hline(view_x + 14, ly + 6, view_w - 28, DIVIDER, 140);
+                                    ly += 14;
+                                }
+                            }
+                        }
+                        comp.draw_text(win.x + 16, win.y + win.h - 22, &format!("{}  |  {}", browser.title, browser.status), TEXT_DIM, win.x + win.w - 16);
+                    }
                     WIN_INSTALLER => {
                         let card_w = win.w - 40;
                         let mode_str = if mounted_vol.is_some() && !setup_payload.is_setup_iso {
@@ -2562,8 +2714,9 @@ pub fn run(
 
             // --- Centered Floating Glass-Clay Dock ---
             comp.draw_glass_panel(dock_x, dock_y, dock_w, DOCK_H, 22, GLASS_BAR_TINT, 196, true);
-            let dock_specs: [((i32, i32, i32, i32), &str, bool); 7] = [
+            let dock_specs: [((i32, i32, i32, i32), &str, bool); 8] = [
                 (dock_apps, "Apps", menu_open),
+                (dock_web, "Web", windows[WIN_BROWSER].open),
                 (dock_term, "Term", windows[WIN_TERMINAL].open),
                 (dock_sys, "System", windows[WIN_SYS].open),
                 (dock_files, "Files", windows[WIN_FILES].open),

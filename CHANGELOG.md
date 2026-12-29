@@ -3,6 +3,13 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.24.0] - 2026-12-29
+### Added
+- **Southstar-inspired native Web Browser (`src/browser/`, Dock `Web` app in `src/gui.rs`):**
+  - `src/browser/html.rs`: pure safe-Rust HTML tokenizer & block parser (`Heading`, `Paragraph`, `Link`, `ListItem`, `Code`, `Rule`), entity decoding, skipping `<script>`/`<style>`/`<noscript>`/`<svg>`/comments.
+  - `src/browser/mod.rs`: non-blocking HTTP/TLS navigation via `crate::net::HttpJob`, history (`Back`), `Home` (`about:home`), `about:help`, plain-text fallback, and Up/Down scrolling.
+  - Added the `Web` window with address bar, clickable links, loading progress bar, and status footer to the floating glass dock.
+
 ## [0.23.0] - 2026-12-29
 ### Added
 - **Arke-inspired File Manager (`src/file_manager.rs`, `WIN_FILES` in `src/gui.rs`):**

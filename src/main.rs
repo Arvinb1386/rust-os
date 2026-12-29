@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod boot_splash;
+mod browser;
 mod console;
 mod disk;
 mod e1000;
