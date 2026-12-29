@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod boot_splash;
 mod console;
 mod disk;
 mod e1000;
@@ -134,11 +135,14 @@ pub extern "C" fn _start() -> ! {
         .and_then(console::init)
         .unwrap_or((1280, 800));
 
-    console::log_status(
-        "OK",
-        console::AMBER,
-        format_args!("{} ({}, {}x{})", version::OS_TITLE, fw, fb_width, fb_height),
-    );
+    boot_splash::show("Initializing core systems...");
+    serial::_print(format_args!(
+        "[ OK ] {} ({}, {}x{})\n",
+        version::OS_TITLE,
+        fw,
+        fb_width,
+        fb_height
+    ));
 
     gdt::init();
     pic::init();
@@ -147,14 +151,11 @@ pub extern "C" fn _start() -> ! {
     interrupts::init_syscall();
     rng::seed();
     let dt = rtc::read_datetime();
-    console::log_status(
-        "OK",
-        console::AMBER,
-        format_args!(
-            "GDT/TSS, PIC, PIT, IDT, RTC ({:04}-{:02}-{:02} {:02}:{:02}:{:02}Z) ready",
-            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-        ),
-    );
+    boot_splash::set_progress(20, "Initializing memory...");
+    serial::_print(format_args!(
+        "[ OK ] GDT/TSS, PIC, PIT, IDT, RTC ({:04}-{:02}-{:02} {:02}:{:02}:{:02}Z) ready\n",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    ));
 
     let hhdm_offset = HHDM_REQUEST.response().map(|r| r.data.offset).unwrap_or(0);
     let memmap = MEMMAP_REQUEST
@@ -164,15 +165,11 @@ pub extern "C" fn _start() -> ! {
 
     match memory::init(memmap, hhdm_offset) {
         Some((frames, heap_bytes)) => {
-            console::log_status(
-                "OK",
-                console::AMBER,
-                format_args!(
-                    "PMM & Heap ready ({} frames @ 4 KiB, {} MiB heap)",
-                    frames,
-                    heap_bytes / (1024 * 1024)
-                ),
-            );
+            serial::_print(format_args!(
+                "[ OK ] PMM & Heap ready ({} frames @ 4 KiB, {} MiB heap)\n",
+                frames,
+                heap_bytes / (1024 * 1024)
+            ));
         }
         None => panic!("Failed to initialize PMM or kernel heap!"),
     }
@@ -188,7 +185,8 @@ pub extern "C" fn _start() -> ! {
     keyboard::init();
     mouse::init(fb_width, fb_height);
     interrupts::enable();
-    console::log_status("OK", console::AMBER, format_args!("PS/2 keyboard & mouse enabled"));
+    boot_splash::set_progress(45, "Detecting network adapter...");
+    serial::_print(format_args!("[ OK ] PS/2 keyboard & mouse enabled\n"));
 
     // Auto-detect any supported Ethernet NIC across all PCI buses and acquire DHCP.
     let nic = nic::init_auto(hhdm_offset);
@@ -212,6 +210,7 @@ pub extern "C" fn _start() -> ! {
     }
 
     // Probe writable hard disks (AHCI SATA + ATA IDE) and mount FAT32 if installed.
+    boot_splash::set_progress(70, "Mounting storage...");
     let disks = disk::init(hhdm_offset);
     let mut setup_payload = installer::SetupPayload::empty();
     let mut smoke_cfg: Option<selftest::SmokeConfig> = None;
@@ -249,11 +248,10 @@ pub extern "C" fn _start() -> ! {
     let mut mounted_vol = None;
     for d in &disks {
         if let Ok(vol) = fat32::mount(d.id) {
-            console::log_status(
-                "OK",
-                console::AMBER,
-                format_args!("FAT32 mounted on Disk {} ({} MiB)", d.id, d.size_mib),
-            );
+            serial::_print(format_args!(
+                "[ OK ] FAT32 mounted on Disk {} ({} MiB)\n",
+                d.id, d.size_mib
+            ));
             program::set_boot_volume(vol.clone());
             mounted_vol = Some(vol);
             break;
@@ -262,6 +260,7 @@ pub extern "C" fn _start() -> ! {
 
     let cpu_vendor = sysinfo::cpu_vendor_string();
     let cpu_brand = sysinfo::cpu_brand_string();
+    boot_splash::set_progress(100, "Launching desktop...");
 
     // Headless diagnostic mode (`smoke=1` on the kernel cmdline): runs DHCP, ping and
     // OTA checks, prints `SMOKE:` markers to COM1 and powers off without opening the GUI.

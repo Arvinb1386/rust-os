@@ -148,6 +148,15 @@ pub fn blit_frame(buf: &[u32]) {
     });
 }
 
+/// Gives temporary access to the raw framebuffer canvas (used by `boot_splash`).
+pub fn with_canvas(f: impl FnOnce(&mut Canvas)) {
+    CONSOLE.with(|slot| {
+        if let Some(console) = slot.as_mut() {
+            f(&mut console.canvas);
+        }
+    });
+}
+
 pub fn _print_colored(color: Color, args: fmt::Arguments<'_>) {
     serial::_print(args);
     CONSOLE.with(|slot| {
