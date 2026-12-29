@@ -135,9 +135,41 @@ fn collect_stylesheets(input: &str) -> Stylesheet {
     sheet
 }
 
-/// Parses an HTML document with embedded CSS into styled display blocks using safe Rust only.
+/// Extracts `<link rel="stylesheet" href="...">` URLs from an HTML document.
+pub fn extract_stylesheet_urls(input: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let lower = input.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<link") {
+        let start = pos + rel;
+        let Some(gt_rel) = input[start..].find('>') else {
+            break;
+        };
+        let tag = &input[start..start + gt_rel + 1];
+        let tag_low = tag.to_ascii_lowercase();
+        if tag_low.contains("stylesheet") {
+            if let Some(href) = extract_attr(tag, "href") {
+                if !href.is_empty() && urls.len() < 3 {
+                    urls.push(href);
+                }
+            }
+        }
+        pos = start + gt_rel + 1;
+    }
+    urls
+}
+
+/// Parses an HTML document with embedded CSS (plus optional external CSS) into styled blocks.
 pub fn parse_html(input: &str) -> Document {
-    let sheet = collect_stylesheets(input);
+    parse_html_with_css(input, None)
+}
+
+/// Parses an HTML document with embedded `<style>` rules and an optional external stylesheet.
+pub fn parse_html_with_css(input: &str, extra_css: Option<&str>) -> Document {
+    let mut sheet = collect_stylesheets(input);
+    if let Some(css) = extra_css {
+        sheet.parse(css);
+    }
     let mut doc = Document {
         title: String::new(),
         page_bg: None,
@@ -202,7 +234,7 @@ pub fn parse_html(input: &str) -> Document {
         doc.blocks.push(Block::styled(kind, *style));
     };
 
-    while i < bytes.len() && doc.blocks.len() < 200 {
+    while i < bytes.len() && doc.blocks.len() < 400 {
         if bytes[i] == b'<' {
             if input[i..].starts_with("<!--") {
                 if let Some(end) = input[i + 4..].find("-->") {
@@ -293,7 +325,7 @@ pub fn parse_html(input: &str) -> Document {
                         in_title = true;
                     }
                 }
-                "h1" | "h2" | "h3" | "h4" => {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     if is_close {
                         flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, false, false, None);
                         heading_level = None;
@@ -304,12 +336,26 @@ pub fn parse_html(input: &str) -> Document {
                         cur_style = sheet.compute(&tag, class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
                     }
                 }
-                "p" | "div" | "section" | "article" | "header" | "footer" | "tr" => {
+                "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "nav"
+                | "aside" | "blockquote" | "table" | "tr" | "td" | "th" | "button" => {
                     flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
                     if is_close {
                         cur_style = Style::default();
                     } else {
                         cur_style = sheet.compute(&tag, class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
+                    }
+                }
+                "img" if !is_close => {
+                    flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
+                    if let Some(alt) = extract_attr(attrs, "alt") {
+                        let clean_alt = collapse_ws(&decode_entities(&alt));
+                        if !clean_alt.is_empty() {
+                            let st = sheet.compute("img", class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
+                            doc.blocks.push(Block::styled(
+                                BlockKind::Paragraph(alloc::format!("[IMG: {}]", clean_alt)),
+                                st,
+                            ));
+                        }
                     }
                 }
                 "br" => {

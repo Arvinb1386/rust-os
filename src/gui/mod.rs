@@ -1322,9 +1322,11 @@ pub fn run(
                                     } else {
                                         for (rect, href) in browser_links.iter() {
                                             if hit_rect(m.x, m.y, *rect) {
-                                                let url = href.clone();
-                                                browser.navigate(&url, true);
-                                                url_input.set_text(&browser.url_input);
+                                                let url = crate::browser::resolve_url(&browser.current_url, href);
+                                                if !url.is_empty() {
+                                                    browser.navigate(&url, true);
+                                                    url_input.set_text(&browser.url_input);
+                                                }
                                                 break;
                                             }
                                         }

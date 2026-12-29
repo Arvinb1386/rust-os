@@ -3,6 +3,15 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.32.0] - 2026-12-29
+### Added
+- **Full-site loading upgrades for Allin OS Browser (`src/net.rs`, `src/browser/html.rs`, `src/browser/mod.rs`, `src/gui/mod.rs`):**
+  - Sends `Accept-Encoding: identity` & HTML `Accept` header so servers return uncompressed HTML/CSS instead of gzip/brotli.
+  - Handles protocol-relative (`//host/path`) HTTP redirects in `src/net.rs`.
+  - Automatically fetches external `<link rel="stylesheet" href="...">` stylesheets non-blockingly and re-renders the page with full merged CSS styles.
+  - Adds `resolve_url()` for relative `<a href="...">` links and smart search query detection (plain text searches route to `html.duckduckgo.com/html/?q=...`).
+  - Expands HTML tag support (`main`, `nav`, `aside`, `blockquote`, `table`, `td`, `th`, `button`, `h5`/`h6`, `[IMG: alt]`) and doubles document block limit from `200` to `400`.
+
 ## [0.31.0] - 2026-12-29
 ### Added
 - **Pure safe-Rust CSS engine for Allin OS Browser (`src/browser/css.rs`, `src/browser/html.rs`, `src/browser/mod.rs`, `src/gui/mod.rs`):**

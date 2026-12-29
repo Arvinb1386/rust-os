@@ -33,6 +33,58 @@ pub struct Browser {
     pub status: String,
     pub loading: bool,
     http: Option<HttpJob>,
+    css_job: Option<HttpJob>,
+    last_html: String,
+}
+
+fn url_encode_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn origin_of(url: &str) -> &str {
+    let Some(after_scheme) = url.find("://").map(|i| i + 3) else {
+        return url;
+    };
+    match url[after_scheme..].find('/') {
+        Some(slash) => &url[..after_scheme + slash],
+        None => url,
+    }
+}
+
+pub fn resolve_url(base: &str, href: &str) -> String {
+    let h = href.trim();
+    if h.is_empty() || h.starts_with('#') || h.starts_with("javascript:") || h.starts_with("mailto:") {
+        return String::new();
+    }
+    if h.starts_with("http://") || h.starts_with("https://") || h.starts_with("about:") {
+        return String::from(h);
+    }
+    if h.starts_with("//") {
+        let scheme = if base.starts_with("http://") { "http" } else { "https" };
+        return format!("{}:{}", scheme, h);
+    }
+    if h.starts_with('/') {
+        return format!("{}{}", origin_of(base), h);
+    }
+    // Relative path against directory of `base`.
+    let base_no_q = base.split(['?', '#']).next().unwrap_or(base);
+    let dir = match base_no_q.rfind('/') {
+        Some(p) if p > base_no_q.find("://").map(|i| i + 2).unwrap_or(0) => &base_no_q[..p + 1],
+        _ => {
+            return format!("{}/{}", origin_of(base), h);
+        }
+    };
+    format!("{}{}", dir, h)
 }
 
 impl Browser {
@@ -49,6 +101,8 @@ impl Browser {
             status: String::from("Ready"),
             loading: false,
             http: None,
+            css_job: None,
+            last_html: String::new(),
         };
         b.load_home();
         b
@@ -157,9 +211,17 @@ impl Browser {
             || trimmed.starts_with("about:")
         {
             String::from(trimmed)
+        } else if trimmed.starts_with('/') && self.current_url.starts_with("http") {
+            resolve_url(&self.current_url, trimmed)
+        } else if trimmed.contains(' ') || !trimmed.contains('.') {
+            format!("https://html.duckduckgo.com/html/?q={}", url_encode_query(trimmed))
         } else {
             format!("https://{}", trimmed)
         };
+
+        if target.is_empty() {
+            return;
+        }
 
         if push_history && !self.current_url.is_empty() && self.current_url != target {
             self.history.push(self.current_url.clone());
@@ -170,6 +232,8 @@ impl Browser {
         self.current_url = target.clone();
         self.url_input = target.clone();
         self.scroll = 0;
+        self.css_job = None;
+        self.last_html.clear();
 
         if target == HOME_URL {
             self.load_home();
@@ -211,6 +275,28 @@ impl Browser {
     }
 
     pub fn step(&mut self) -> bool {
+        if let Some(job) = self.css_job.as_mut() {
+            match job.step() {
+                JobPoll::Pending(_) => return false,
+                JobPoll::Done(res) => {
+                    self.css_job = None;
+                    self.loading = false;
+                    if let Ok(resp) = res {
+                        if let Ok(css_text) = core::str::from_utf8(&resp.body) {
+                            let doc = html::parse_html_with_css(&self.last_html, Some(css_text));
+                            self.page_bg = doc.page_bg;
+                            self.page_fg = doc.page_fg;
+                            if !doc.blocks.is_empty() {
+                                self.blocks = doc.blocks;
+                            }
+                            self.status = format!("Styled (+{}B CSS)", resp.body.len());
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
         let Some(job) = self.http.as_mut() else {
             return false;
         };
@@ -242,6 +328,18 @@ impl Browser {
                             } else {
                                 doc.blocks
                             };
+                            // Automatically fetch the first external <link rel="stylesheet"> if present.
+                            let css_urls = html::extract_stylesheet_urls(text);
+                            if let Some(first_href) = css_urls.first() {
+                                let resolved = resolve_url(&self.current_url, first_href);
+                                if resolved.starts_with("http://") || resolved.starts_with("https://") {
+                                    if let Ok(job) = HttpJob::start(&resolved, TIMER_HZ * 10) {
+                                        self.last_html = String::from(&text[..text.len().min(64 * 1024)]);
+                                        self.css_job = Some(job);
+                                        self.loading = true;
+                                    }
+                                }
+                            }
                         } else {
                             self.title = self.current_url.clone();
                             self.page_bg = None;
@@ -250,7 +348,7 @@ impl Browser {
                             self.blocks = vec![Block::plain(BlockKind::Code(String::from(&text[..limit])))];
                         }
                         self.scroll = 0;
-                        self.status = format!("HTTP {} ({}B)", resp.status_code, resp.body.len());
+                        self.status = format!("HTTP {} ({}B, {} blk)", resp.status_code, resp.body.len(), self.blocks.len());
                     }
                     Err(e) => {
                         self.title = String::from("Load Failed");

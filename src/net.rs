@@ -896,7 +896,7 @@ fn build_http_request(host: &str, port: u16, use_tls: bool, path: &str) -> Vec<u
         format!("{}:{}", host, port)
     };
     format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: RustOS/{}\r\nAccept: application/vnd.github+json, application/json, */*\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: AllinOS/{} (Mozilla/5.0 compatible)\r\nAccept: text/html, application/vnd.github+json, application/json, */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
         path, host_hdr, version::VERSION
     )
     .into_bytes()
@@ -988,6 +988,9 @@ fn parse_http_response(raw: &[u8], use_tls: bool, host: &str, port: u16) -> Resu
     {
         let next_url = if loc.starts_with("http://") || loc.starts_with("https://") {
             String::from(loc)
+        } else if loc.starts_with("//") {
+            let scheme = if use_tls { "https" } else { "http" };
+            format!("{}:{}", scheme, loc)
         } else if loc.starts_with('/') {
             let scheme = if use_tls { "https" } else { "http" };
             let default_port = if use_tls { 443 } else { 80 };
