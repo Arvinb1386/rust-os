@@ -3,6 +3,17 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.34.0] - 2026-12-29
+### Added
+- **Browser DOM engine and JavaScript interpreter (`src/browser/dom.rs`, `src/browser/js.rs`, `src/browser/mod.rs`, `src/gui/mod.rs`):**
+  - New DOM tree with HTML parsing, serializer, selectors (`getElementById`, `querySelector`/`querySelectorAll` with tag/class/id/attribute/descendant/comma), `classList`, `innerHTML`/`textContent`, script extraction and a DOM-to-block renderer that keeps CSS styling.
+  - New safe-Rust ES-like interpreter: lexer/parser/evaluator with closures, prototypes, `this`, `new`, `instanceof`, exceptions, regex engine, JSON, `Math`/`Date`/`Number`/`String`/`Array`/`Object` built-ins, plus `libm` for `f64` math in `no_std`.
+  - DOM bindings: `document` (title, write, createElement, getElementById/querySelector, cookie, location), element properties (`className`, `style`, `innerHTML`, `textContent`, `value`, `href`, …), event listeners with bubbling and `preventDefault`/`return false`, `setTimeout`/`setInterval`, `history`, `localStorage`/`sessionStorage` placeholders, `Image`.
+  - Browser now parses each HTML page into a DOM, runs inline and external `<script>`s in order, re-renders after script mutations and timers, and routes link/button clicks through page handlers before following `href`.
+- **Self-test & CI:** always-on CPU-side check `SMOKE: js PASS checks=8` and networked `SMOKE: js_net PASS` (`smoke_js=<url>`, `smoke_test.py --js-test`) against `/js-test.html` + `/js-lib.js` on the local update server; the JavaScript smoke step in CI is now required.
+  - Verified in CI: `SMOKE: js PASS checks=8 console=7B`, `SMOKE: js_net PASS status=200 bytes=1212 blocks=4 scripts=2 title="JS Smoke OK" url=http://10.0.2.2:.../js-test.html`.
+### Known limitations
+- ES `class` syntax is not parsed yet (such scripts are skipped with a SyntaxError); some real-site helpers are missing (`google`, `uic_prov_pre`, `MyLearning`), `localStorage` is a no-op stub and `Date` only reports the current epoch time.
 ## [0.33.0] - 2026-12-29
 ### Added
 - **google.com-ready browser engine (`src/net.rs`, `src/tls.rs`, `src/browser/html.rs`, `src/browser/mod.rs`, `src/selftest/mod.rs`, `scripts/smoke_test.py`, `.github/workflows/ci.yml`):**
