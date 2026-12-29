@@ -3,6 +3,14 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.28.0] - 2026-12-29
+### Added
+- **Global screen-space text selection (`src/gui/selection.rs`, `src/gui/widgets.rs`, `src/gui/mod.rs`):**
+  - `Compositor::draw_text` records visible `TextSpan`s across every app (System, Files, Editor, Calculator, Updater, Installer, Terminal, Browser, Settings).
+  - Dragging over any text selects characters in reading order with live highlight rectangles (`SEL_BG`); `Ctrl+C` and `Ctrl+A` now work globally on non-input windows too.
+- **Smart context menu enable/disable states (`src/gui/mod.rs`):**
+  - Right-click `Cut`, `Copy`, `Paste`, and `Select All` items are now dynamically enabled/disabled based on whether there is an active selection, editable target, clipboard content, or selectable text. Disabled items are dimmed and ignore clicks.
+
 ## [0.27.0] - 2026-12-29
 ### Added
 - **8-direction window resizing (`src/gui/theme.rs`, `src/gui/widgets.rs`, `src/gui/mod.rs`):** grab any edge (`Left`, `Right`, `Top`, `Bottom`) or corner (`TL`, `TR`, `BL`, `BR`) of a non-maximized window to resize smoothly with matching cursor shapes (`ResizeEw`, `ResizeNs`, `ResizeNwSe`, `ResizeNeSw`).

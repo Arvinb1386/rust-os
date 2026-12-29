@@ -1,9 +1,10 @@
 //! Region-scoped blur compositor, SDF rounded rectangles, clay widgets & text rendering.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
-use crate::console;
+use super::selection::TextSpan;
 use super::theme::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub(super) struct Compositor {
     wallpaper: Vec<u32>,
     pub(super) pixels: Vec<u32>,
     blur_tmp: Vec<u32>,
+    pub(super) text_spans: Vec<TextSpan>,
+    pub(super) record_text: bool,
 }
 
 impl Compositor {
@@ -32,6 +35,8 @@ impl Compositor {
             wallpaper: vec![WALL_TOP; w * h],
             pixels: vec![WALL_TOP; w * h],
             blur_tmp: Vec::new(),
+            text_spans: Vec::new(),
+            record_text: true,
         };
         comp.generate_wallpaper();
         comp
@@ -123,6 +128,8 @@ impl Compositor {
 
     pub(super) fn reset_frame(&mut self) {
         self.pixels.copy_from_slice(&self.wallpaper);
+        self.text_spans.clear();
+        self.record_text = true;
     }
 
     #[inline]
@@ -426,6 +433,8 @@ impl Compositor {
     }
 
     pub(super) fn draw_text(&mut self, mut x: i32, y: i32, text: &str, color: u32, max_x: i32) {
+        let start_x = x;
+        let mut drawn_bytes = 0usize;
         for ch in text.chars() {
             if x + (GLYPH_WIDTH as i32) > max_x {
                 break;
@@ -442,6 +451,19 @@ impl Compositor {
                 }
             }
             x += GLYPH_WIDTH as i32;
+            drawn_bytes += ch.len_utf8();
+        }
+        if self.record_text && drawn_bytes > 0 {
+            let sliced = &text[..drawn_bytes];
+            if !sliced.trim().is_empty() {
+                self.text_spans.push(TextSpan {
+                    x: start_x,
+                    y,
+                    w: x - start_x,
+                    h: GLYPH_HEIGHT as i32,
+                    text: String::from(sliced),
+                });
+            }
         }
     }
 

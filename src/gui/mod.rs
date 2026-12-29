@@ -10,12 +10,11 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 
 use crate::fat32::Fat32Volume;
-use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
+use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::installer::{InstallJob, InstallState, SetupPayload};
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::keyboard::{self, KeyEvent};
@@ -25,11 +24,13 @@ use crate::updater::{self, UpdateJob, UpdateState};
 use crate::{console, disk, memory, mouse, net, nic, serial, sysinfo, version};
 
 
+mod selection;
 mod settings;
 mod text_input;
 mod theme;
 mod widgets;
 
+use selection::GlobalSelection;
 use settings::{SettingsAction, SettingsState};
 use text_input::TextInput;
 use theme::*;
@@ -487,6 +488,7 @@ pub fn run(
         editor.open_file(ramfs, &name);
     }
     let mut clipboard = String::new();
+    let mut global_sel = GlobalSelection::new();
     let mut calc = CalcState::new();
     let mut terminal = crate::terminal::Terminal::new(
         crate::terminal::DEFAULT_COLS,
@@ -589,15 +591,30 @@ pub fn run(
         while let Some(ev) = keyboard::pop_event() {
             match ev {
                 KeyEvent::Esc => {
-                    if menu_open || ctx_menu.is_some() {
+                    if menu_open || ctx_menu.is_some() || global_sel.has_selection() {
                         menu_open = false;
                         ctx_menu = None;
+                        global_sel.clear();
                         dirty = true;
                     }
                 }
                 KeyEvent::CtrlS if top_open == Some(WIN_EDITOR) => {
                     editor.save(ramfs, mounted_vol.as_ref());
                     dirty = true;
+                }
+                KeyEvent::CtrlC if global_sel.has_selection() => {
+                    clipboard.clear();
+                    clipboard.push_str(&global_sel.selected_text);
+                    dirty = true;
+                }
+                KeyEvent::CtrlA
+                    if !matches!(top_open, Some(WIN_EDITOR) | Some(WIN_BROWSER) | Some(WIN_FILES)) =>
+                {
+                    if let Some(id) = top_open {
+                        let w = &windows[id];
+                        global_sel.select_rect((w.x, w.y, w.w, w.h), &comp.text_spans);
+                        dirty = true;
+                    }
                 }
                 _ => match top_open {
                     Some(WIN_EDITOR) => {
@@ -757,48 +774,102 @@ pub fn run(
                     handled = true;
                     let rel_y = m.y - (cy + 4);
                     if rel_y >= 0 {
-                        let key_ev = match rel_y / item_h {
-                            0 => Some(KeyEvent::CtrlX),
-                            1 => Some(KeyEvent::CtrlC),
-                            2 => Some(KeyEvent::CtrlV),
-                            3 => Some(KeyEvent::CtrlA),
-                            _ => None,
+                        let eff_win = target_win.or(top_open);
+                        let has_input_sel = match eff_win {
+                            Some(WIN_BROWSER) => url_input.selected_range().is_some(),
+                            Some(WIN_FILES) => filter_input.selected_range().is_some(),
+                            Some(WIN_EDITOR) => editor.input.selected_range().is_some(),
+                            _ => false,
                         };
-                        if let Some(ev) = key_ev {
-                            match target_win.or(top_open) {
+                        let has_input_text = match eff_win {
+                            Some(WIN_BROWSER) => !url_input.text.is_empty(),
+                            Some(WIN_FILES) => !filter_input.text.is_empty(),
+                            Some(WIN_EDITOR) => !editor.input.text.is_empty(),
+                            _ => false,
+                        };
+                        let can_cut = has_input_sel;
+                        let can_copy = has_input_sel || global_sel.has_selection();
+                        let can_paste = matches!(
+                            eff_win,
+                            Some(WIN_BROWSER) | Some(WIN_FILES) | Some(WIN_EDITOR) | Some(WIN_TERMINAL)
+                        ) && !clipboard.is_empty();
+                        let can_sel_all = has_input_text || !comp.text_spans.is_empty();
+
+                        match rel_y / item_h {
+                            0 if can_cut => match eff_win {
                                 Some(WIN_BROWSER) => {
-                                    let (_, modified) = url_input.handle_key(ev, &mut clipboard);
-                                    if modified {
+                                    if url_input.cut(&mut clipboard) {
                                         browser.url_input = url_input.text.clone();
                                     }
                                 }
                                 Some(WIN_FILES) => {
-                                    let (_, modified) = filter_input.handle_key(ev, &mut clipboard);
-                                    if modified {
+                                    if filter_input.cut(&mut clipboard) {
                                         fm.search = filter_input.text.clone();
                                         fm.selected = 0;
                                     }
                                 }
                                 Some(WIN_EDITOR) => {
-                                    let (_, modified) = editor.input.handle_key(ev, &mut clipboard);
-                                    if modified {
+                                    if editor.input.cut(&mut clipboard) {
                                         editor.modified = true;
                                         editor.status = String::from("Unsaved");
                                     }
                                 }
-                                Some(WIN_TERMINAL) => {
-                                    if ev == KeyEvent::CtrlV {
-                                        terminal.paste_str(&clipboard);
-                                    } else {
-                                        terminal.handle_key(ev);
+                                _ => {}
+                            },
+                            1 if can_copy => {
+                                let copied = match eff_win {
+                                    Some(WIN_BROWSER) if url_input.selected_range().is_some() => url_input.copy(&mut clipboard),
+                                    Some(WIN_FILES) if filter_input.selected_range().is_some() => filter_input.copy(&mut clipboard),
+                                    Some(WIN_EDITOR) if editor.input.selected_range().is_some() => editor.input.copy(&mut clipboard),
+                                    _ => false,
+                                };
+                                if !copied && global_sel.has_selection() {
+                                    clipboard.clear();
+                                    clipboard.push_str(&global_sel.selected_text);
+                                }
+                            }
+                            2 if can_paste => match eff_win {
+                                Some(WIN_BROWSER) => {
+                                    if url_input.paste(&clipboard) {
+                                        browser.url_input = url_input.text.clone();
                                     }
                                 }
+                                Some(WIN_FILES) => {
+                                    if filter_input.paste(&clipboard) {
+                                        fm.search = filter_input.text.clone();
+                                        fm.selected = 0;
+                                    }
+                                }
+                                Some(WIN_EDITOR) => {
+                                    if editor.input.paste(&clipboard) {
+                                        editor.modified = true;
+                                        editor.status = String::from("Unsaved");
+                                    }
+                                }
+                                Some(WIN_TERMINAL) => terminal.paste_str(&clipboard),
                                 _ => {}
-                            }
+                            },
+                            3 if can_sel_all => match eff_win {
+                                Some(WIN_BROWSER) if !url_input.text.is_empty() => url_input.select_all(),
+                                Some(WIN_FILES) if !filter_input.text.is_empty() => filter_input.select_all(),
+                                Some(WIN_EDITOR) if !editor.input.text.is_empty() => editor.input.select_all(),
+                                Some(id) => {
+                                    let w = &windows[id];
+                                    global_sel.select_rect((w.x, w.y, w.w, w.h), &comp.text_spans);
+                                }
+                                None => {
+                                    global_sel.select_rect((0, 0, sw_i, sh_i), &comp.text_spans);
+                                }
+                            },
+                            _ => {}
                         }
                     }
                 }
                 dirty = true;
+            }
+            if !handled {
+                global_sel.clear();
+                global_sel.pending_anchor = Some((m.x, m.y));
             }
             if !handled && menu_open {
                 if hit_rect(m.x, m.y, (menu_x, menu_y, menu_w, menu_h)) {
@@ -1352,10 +1423,31 @@ pub fn run(
                 dirty = true;
             }
         }
+        if left_down && dragging.is_none() && resizing.is_none() && !url_selecting {
+            if let Some((px, py)) = global_sel.pending_anchor {
+                if (m.x - px).abs() > 3 || (m.y - py).abs() > 3 {
+                    global_sel.anchor = Some((px, py));
+                    global_sel.focus = Some((m.x, m.y));
+                    global_sel.dragging = true;
+                    global_sel.pending_anchor = None;
+                    global_sel.recompute(&comp.text_spans);
+                    dirty = true;
+                }
+            } else if global_sel.dragging {
+                let next = Some((m.x, m.y));
+                if global_sel.focus != next {
+                    global_sel.focus = next;
+                    global_sel.recompute(&comp.text_spans);
+                    dirty = true;
+                }
+            }
+        }
         if !left_down {
             dragging = None;
             resizing = None;
             url_selecting = false;
+            global_sel.dragging = false;
+            global_sel.pending_anchor = None;
         }
         prev_buttons = m.buttons;
 
@@ -2427,6 +2519,12 @@ pub fn run(
                 }
             }
 
+            // --- Global Text Selection Highlights ---
+            comp.record_text = false;
+            for &(hx, hy, hw, hh) in &global_sel.highlights {
+                comp.fill_rounded_rect(hx, hy, hw, hh, 2, SEL_BG, 128);
+            }
+
             // --- Frosted Popover Menu ---
             if menu_open {
                 comp.draw_glass_panel(menu_x, menu_y, menu_w, menu_h, 18, GLASS_TINT, 218, true);
@@ -2452,7 +2550,29 @@ pub fn run(
             }
 
             // --- Right-Click Context Menu (Cut / Copy / Paste / Select All) ---
-            if let Some((cx, cy, _)) = ctx_menu {
+            if let Some((cx, cy, target_win)) = ctx_menu {
+                let eff_win = target_win.or(active_id);
+                let has_input_sel = match eff_win {
+                    Some(WIN_BROWSER) => url_input.selected_range().is_some(),
+                    Some(WIN_FILES) => filter_input.selected_range().is_some(),
+                    Some(WIN_EDITOR) => editor.input.selected_range().is_some(),
+                    _ => false,
+                };
+                let has_input_text = match eff_win {
+                    Some(WIN_BROWSER) => !url_input.text.is_empty(),
+                    Some(WIN_FILES) => !filter_input.text.is_empty(),
+                    Some(WIN_EDITOR) => !editor.input.text.is_empty(),
+                    _ => false,
+                };
+                let enabled = [
+                    has_input_sel,
+                    has_input_sel || global_sel.has_selection(),
+                    matches!(
+                        eff_win,
+                        Some(WIN_BROWSER) | Some(WIN_FILES) | Some(WIN_EDITOR) | Some(WIN_TERMINAL)
+                    ) && !clipboard.is_empty(),
+                    has_input_text || !comp.text_spans.is_empty(),
+                ];
                 let cw = 136;
                 let item_h = 26;
                 let ch = 8 + 4 * item_h;
@@ -2462,10 +2582,11 @@ pub fn run(
                 for i in 0..4 {
                     let iy = cy + 4 + (i as i32) * item_h;
                     let rect = (cx + 4, iy, cw - 8, item_h - 2);
-                    if hit_rect(m.x, m.y, rect) {
+                    if enabled[i] && hit_rect(m.x, m.y, rect) {
                         comp.draw_clay_rect(rect.0, rect.1, rect.2, rect.3, 6, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 42, false);
                     }
-                    comp.draw_text(cx + 12, iy + 4, labels[i], TEXT_PRIMARY, cx + cw - 34);
+                    let fg = if enabled[i] { TEXT_PRIMARY } else { TEXT_DIM };
+                    comp.draw_text(cx + 12, iy + 4, labels[i], fg, cx + cw - 34);
                     comp.draw_text(cx + cw - 28, iy + 4, hints[i], TEXT_DIM, cx + cw - 6);
                 }
             }
