@@ -2411,56 +2411,123 @@ pub fn run(
                         let view_h = (win.y + win.h - 26 - view_y).max(60);
                         let view_x = win.x + 12;
                         let view_w = win.w - 24;
-                        comp.fill_rounded_rect(view_x, view_y, view_w, view_h, 10, crate::terminal::DEFAULT_BG, 248);
+                        let page_bg = browser.page_bg.unwrap_or(crate::terminal::DEFAULT_BG);
+                        let page_fg = browser.page_fg.unwrap_or(TEXT_MUTED);
+                        comp.fill_rounded_rect(view_x, view_y, view_w, view_h, 10, page_bg, 252);
                         if browser.loading {
                             comp.draw_indeterminate_bar(view_x + 8, view_y + 6, view_w - 16, 6, now);
                         }
-                        let max_cols = ((view_w - 28).max(10) as usize) / GLYPH_WIDTH;
-                        let mut ly = view_y + 16;
+                        let mut ly = view_y + 14;
                         for block in browser.blocks.iter().skip(browser.scroll) {
+                            let st = &block.style;
+                            if st.hidden {
+                                continue;
+                            }
+                            ly += st.margin_top;
                             if ly + (GLYPH_HEIGHT as i32) > view_y + view_h - 8 {
                                 break;
                             }
-                            match block {
-                                crate::browser::Block::Heading(lvl, text) => {
-                                    let col = if *lvl <= 1 { PEARL_TOP } else { STATUS_SAGE };
-                                    comp.draw_text(view_x + 14, ly, text, col, view_x + view_w - 12);
-                                    ly += 22;
+                            let bx = view_x + 12;
+                            let bw = (view_w - 24).max(40);
+                            let px = bx + st.pad_x;
+                            let inner_w = (bw - st.pad_x * 2).max(GLYPH_WIDTH as i32);
+                            let max_cols = (inner_w as usize) / GLYPH_WIDTH;
+                            let has_box = st.bg.is_some() || st.border_color.is_some();
+
+                            let draw_aligned = |comp: &mut Compositor, y: i32, text: &str, col: u32| -> i32 {
+                                let tw = (text.chars().count() * GLYPH_WIDTH).min(inner_w as usize) as i32;
+                                let tx = match st.align {
+                                    crate::browser::TextAlign::Center => px + ((inner_w - tw).max(0)) / 2,
+                                    crate::browser::TextAlign::Right => px + (inner_w - tw).max(0),
+                                    crate::browser::TextAlign::Left => px,
+                                };
+                                comp.draw_text(tx, y, text, col, px + inner_w);
+                                tx
+                            };
+
+                            match &block.kind {
+                                crate::browser::BlockKind::Heading(lvl, text) => {
+                                    let col = st.fg.unwrap_or(if *lvl <= 1 { PEARL_TOP } else { STATUS_SAGE });
+                                    let bh = (GLYPH_HEIGHT as i32) + st.pad_y * 2;
+                                    if let Some(bg) = st.bg {
+                                        comp.fill_rounded_rect(bx, ly, bw, bh, st.border_radius, bg, 255);
+                                    }
+                                    if let Some(bc) = st.border_color {
+                                        comp.draw_rounded_border(bx, ly, bw, bh, st.border_radius, bc, 220, 220);
+                                    }
+                                    draw_aligned(&mut comp, ly + st.pad_y, text, col);
+                                    ly += bh + 4 + st.margin_bottom;
                                 }
-                                crate::browser::Block::Paragraph(text) => {
+                                crate::browser::BlockKind::Paragraph(text) => {
+                                    let col = st.fg.unwrap_or(page_fg);
+                                    let mut lines: Vec<&str> = Vec::new();
                                     let mut rem = text.as_str();
-                                    while !rem.is_empty() && ly + (GLYPH_HEIGHT as i32) <= view_y + view_h - 8 {
+                                    while !rem.is_empty() {
                                         let Some((split, _)) = rem.char_indices().nth(max_cols) else {
-                                            comp.draw_text(view_x + 14, ly, rem, TEXT_MUTED, view_x + view_w - 12);
-                                            ly += 18;
+                                            lines.push(rem);
                                             break;
                                         };
                                         let cut = rem[..split].rfind(' ').filter(|&p| p > 0).unwrap_or(split);
-                                        comp.draw_text(view_x + 14, ly, &rem[..cut], TEXT_MUTED, view_x + view_w - 12);
+                                        lines.push(&rem[..cut]);
                                         rem = rem[cut..].trim_start();
-                                        ly += 18;
                                     }
-                                    ly += 4;
+                                    let bh = (lines.len() as i32) * 18 + st.pad_y * 2;
+                                    if has_box {
+                                        if let Some(bg) = st.bg {
+                                            comp.fill_rounded_rect(bx, ly, bw, bh, st.border_radius, bg, 255);
+                                        }
+                                        if let Some(bc) = st.border_color {
+                                            comp.draw_rounded_border(bx, ly, bw, bh, st.border_radius, bc, 220, 220);
+                                        }
+                                    }
+                                    let mut ty = ly + st.pad_y;
+                                    for ln in lines {
+                                        if ty + (GLYPH_HEIGHT as i32) > view_y + view_h - 8 {
+                                            break;
+                                        }
+                                        draw_aligned(&mut comp, ty, ln, col);
+                                        ty += 18;
+                                    }
+                                    ly += bh + 4 + st.margin_bottom;
                                 }
-                                crate::browser::Block::Link { text, href } => {
-                                    let lw = (text.chars().count() * GLYPH_WIDTH).min((view_w - 28) as usize) as i32;
-                                    comp.draw_text(view_x + 14, ly, text, 0x9B_B7_D4, view_x + view_w - 12);
-                                    comp.draw_hline(view_x + 14, ly + 17, lw, 0x7F_9B_B8, 180);
-                                    browser_links.push(((view_x + 12, ly, lw + 4, 20), href.clone()));
-                                    ly += 22;
+                                crate::browser::BlockKind::Link { text, href } => {
+                                    let col = st.fg.unwrap_or(0x9B_B7_D4);
+                                    let lw = (text.chars().count() * GLYPH_WIDTH).min(inner_w as usize) as i32;
+                                    let bh = (GLYPH_HEIGHT as i32) + st.pad_y * 2;
+                                    if let Some(bg) = st.bg {
+                                        comp.fill_rounded_rect(bx, ly, lw + st.pad_x * 2 + 4, bh, st.border_radius, bg, 255);
+                                    }
+                                    if let Some(bc) = st.border_color {
+                                        comp.draw_rounded_border(bx, ly, lw + st.pad_x * 2 + 4, bh, st.border_radius, bc, 220, 220);
+                                    }
+                                    let tx = draw_aligned(&mut comp, ly + st.pad_y, text, col);
+                                    if st.underline.unwrap_or(true) {
+                                        comp.draw_hline(tx, ly + st.pad_y + 17, lw, col, 180);
+                                    }
+                                    browser_links.push(((tx - 2, ly, lw + 4, bh), href.clone()));
+                                    ly += bh + 4 + st.margin_bottom;
                                 }
-                                crate::browser::Block::ListItem(text) => {
-                                    comp.draw_text(view_x + 14, ly, &format!("- {}", text), TEXT_MUTED, view_x + view_w - 12);
-                                    ly += 18;
+                                crate::browser::BlockKind::ListItem(text) => {
+                                    let col = st.fg.unwrap_or(page_fg);
+                                    let item_txt = format!("- {}", text);
+                                    draw_aligned(&mut comp, ly + st.pad_y, &item_txt, col);
+                                    ly += 18 + st.pad_y * 2 + st.margin_bottom;
                                 }
-                                crate::browser::Block::Code(text) => {
-                                    comp.fill_rounded_rect(view_x + 12, ly - 2, view_w - 24, 20, 4, CLAY_WELL, 230);
-                                    comp.draw_text(view_x + 18, ly, text, TEXT_PRIMARY, view_x + view_w - 18);
-                                    ly += 22;
+                                crate::browser::BlockKind::Code(text) => {
+                                    let bg = st.bg.unwrap_or(CLAY_WELL);
+                                    let col = st.fg.unwrap_or(TEXT_PRIMARY);
+                                    let bh = 20 + st.pad_y * 2;
+                                    comp.fill_rounded_rect(bx, ly, bw, bh, st.border_radius.max(4), bg, 240);
+                                    if let Some(bc) = st.border_color {
+                                        comp.draw_rounded_border(bx, ly, bw, bh, st.border_radius.max(4), bc, 220, 220);
+                                    }
+                                    draw_aligned(&mut comp, ly + st.pad_y + 1, text, col);
+                                    ly += bh + 4 + st.margin_bottom;
                                 }
-                                crate::browser::Block::Rule => {
-                                    comp.draw_hline(view_x + 14, ly + 6, view_w - 28, DIVIDER, 140);
-                                    ly += 14;
+                                crate::browser::BlockKind::Rule => {
+                                    let col = st.fg.or(st.border_color).unwrap_or(DIVIDER);
+                                    comp.draw_hline(bx, ly + 6, bw, col, 150);
+                                    ly += 14 + st.margin_bottom;
                                 }
                             }
                         }

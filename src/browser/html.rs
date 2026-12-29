@@ -1,14 +1,16 @@
-//! Pure safe-Rust HTML tokenizer & block-document parser (inspired by Southstar Browser).
+//! Pure safe-Rust HTML + CSS tokenizer & block-document parser (inspired by Southstar Browser).
 //!
-//! Produces a compact sequence of display blocks (`Heading`, `Paragraph`, `Link`,
-//! `ListItem`, `Code`, `Rule`) with zero `unsafe`, skipping `<script>`, `<style>`,
-//! `<head>` metadata (except `<title>`), and HTML comments.
+//! Collects `<style>` blocks, matches selectors (`*`, `tag`, `.class`, `#id`, inline `style`),
+//! and produces styled display blocks (`Heading`, `Paragraph`, `Link`, `ListItem`, `Code`, `Rule`)
+//! with zero `unsafe`.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::css::{Style, Stylesheet};
+
 #[derive(Clone, Debug)]
-pub enum Block {
+pub enum BlockKind {
     Heading(u8, String),
     Paragraph(String),
     Link { text: String, href: String },
@@ -18,8 +20,29 @@ pub enum Block {
 }
 
 #[derive(Clone, Debug)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub style: Style,
+}
+
+impl Block {
+    pub fn plain(kind: BlockKind) -> Self {
+        Self {
+            kind,
+            style: Style::default(),
+        }
+    }
+
+    pub fn styled(kind: BlockKind, style: Style) -> Self {
+        Self { kind, style }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Document {
     pub title: String,
+    pub page_bg: Option<u32>,
+    pub page_fg: Option<u32>,
     pub blocks: Vec<Block>,
 }
 
@@ -86,20 +109,52 @@ fn extract_attr(attrs: &str, key: &str) -> Option<String> {
             return Some(String::from(&inner[..end]));
         }
     }
-    let end = val.find(|c: char| c.is_ascii_whitespace() || c == '>').unwrap_or(val.len());
+    let end = val
+        .find(|c: char| c.is_ascii_whitespace() || c == '>')
+        .unwrap_or(val.len());
     Some(String::from(&val[..end]))
 }
 
-/// Parses an HTML document into displayable blocks using safe Rust only.
+/// First pass: collect all `<style>...</style>` CSS rules into a `Stylesheet`.
+fn collect_stylesheets(input: &str) -> Stylesheet {
+    let mut sheet = Stylesheet::default();
+    let lower = input.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<style") {
+        let tag_start = pos + rel;
+        let Some(gt_rel) = input[tag_start..].find('>') else {
+            break;
+        };
+        let css_start = tag_start + gt_rel + 1;
+        let Some(end_rel) = lower[css_start..].find("</style") else {
+            break;
+        };
+        sheet.parse(&input[css_start..css_start + end_rel]);
+        pos = css_start + end_rel + 8;
+    }
+    sheet
+}
+
+/// Parses an HTML document with embedded CSS into styled display blocks using safe Rust only.
 pub fn parse_html(input: &str) -> Document {
+    let sheet = collect_stylesheets(input);
     let mut doc = Document {
         title: String::new(),
+        page_bg: None,
+        page_fg: None,
         blocks: Vec::new(),
     };
+
+    // Seed page-level colors from `html` / `body` rules if present.
+    let html_st = sheet.compute("html", None, None, None);
+    let body_st = sheet.compute("body", None, None, None);
+    doc.page_bg = body_st.bg.or(html_st.bg);
+    doc.page_fg = body_st.fg.or(html_st.fg);
 
     let bytes = input.as_bytes();
     let mut i = 0usize;
     let mut cur_text = String::new();
+    let mut cur_style = Style::default();
     let mut skip_tag: Option<&'static str> = None;
     let mut in_title = false;
     let mut in_code = false;
@@ -109,6 +164,7 @@ pub fn parse_html(input: &str) -> Document {
 
     let flush_text = |doc: &mut Document,
                       buf: &mut String,
+                      style: &Style,
                       heading: Option<u8>,
                       is_li: bool,
                       is_code: bool,
@@ -118,6 +174,9 @@ pub fn parse_html(input: &str) -> Document {
         }
         let decoded = decode_entities(buf);
         buf.clear();
+        if style.hidden {
+            return;
+        }
         let clean = if is_code {
             decoded.trim_matches('\n').trim_matches('\r').into()
         } else {
@@ -126,25 +185,25 @@ pub fn parse_html(input: &str) -> Document {
         if clean.is_empty() {
             return;
         }
-        if let Some(url) = href {
-            doc.blocks.push(Block::Link {
+        let kind = if let Some(url) = href {
+            BlockKind::Link {
                 text: clean,
                 href: String::from(url),
-            });
+            }
         } else if let Some(lvl) = heading {
-            doc.blocks.push(Block::Heading(lvl, clean));
+            BlockKind::Heading(lvl, clean)
         } else if is_li {
-            doc.blocks.push(Block::ListItem(clean));
+            BlockKind::ListItem(clean)
         } else if is_code {
-            doc.blocks.push(Block::Code(clean));
+            BlockKind::Code(clean)
         } else {
-            doc.blocks.push(Block::Paragraph(clean));
-        }
+            BlockKind::Paragraph(clean)
+        };
+        doc.blocks.push(Block::styled(kind, *style));
     };
 
     while i < bytes.len() && doc.blocks.len() < 200 {
         if bytes[i] == b'<' {
-            // Skip HTML comments
             if input[i..].starts_with("<!--") {
                 if let Some(end) = input[i + 4..].find("-->") {
                     i += 4 + end + 3;
@@ -165,10 +224,11 @@ pub fn parse_html(input: &str) -> Document {
 
             let is_close = raw_tag.starts_with('/');
             let tag_body = if is_close { &raw_tag[1..] } else { raw_tag };
-            let (tag_name_raw, attrs) = match tag_body.find(|c: char| c.is_ascii_whitespace() || c == '/') {
-                Some(p) => (&tag_body[..p], &tag_body[p..]),
-                None => (tag_body, ""),
-            };
+            let (tag_name_raw, attrs) =
+                match tag_body.find(|c: char| c.is_ascii_whitespace() || c == '/') {
+                    Some(p) => (&tag_body[..p], &tag_body[p..]),
+                    None => (tag_body, ""),
+                };
             let tag = tag_name_raw.to_ascii_lowercase();
 
             if let Some(st) = skip_tag {
@@ -188,6 +248,38 @@ pub fn parse_html(input: &str) -> Document {
                 continue;
             }
 
+            let class_attr = if !is_close {
+                extract_attr(attrs, "class")
+            } else {
+                None
+            };
+            let id_attr = if !is_close {
+                extract_attr(attrs, "id")
+            } else {
+                None
+            };
+            let inline_attr = if !is_close {
+                extract_attr(attrs, "style")
+            } else {
+                None
+            };
+
+            if !is_close && tag == "body" {
+                let st = sheet.compute(
+                    "body",
+                    class_attr.as_deref(),
+                    id_attr.as_deref(),
+                    inline_attr.as_deref(),
+                );
+                if st.bg.is_some() {
+                    doc.page_bg = st.bg;
+                }
+                if st.fg.is_some() {
+                    doc.page_fg = st.fg;
+                }
+                continue;
+            }
+
             match tag.as_str() {
                 "title" => {
                     if is_close {
@@ -203,48 +295,62 @@ pub fn parse_html(input: &str) -> Document {
                 }
                 "h1" | "h2" | "h3" | "h4" => {
                     if is_close {
-                        flush_text(&mut doc, &mut cur_text, heading_level, false, false, None);
+                        flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, false, false, None);
                         heading_level = None;
+                        cur_style = Style::default();
                     } else {
-                        flush_text(&mut doc, &mut cur_text, None, in_li, in_code, cur_href.as_deref());
+                        flush_text(&mut doc, &mut cur_text, &cur_style, None, in_li, in_code, cur_href.as_deref());
                         heading_level = Some(tag.as_bytes()[1].saturating_sub(b'0'));
+                        cur_style = sheet.compute(&tag, class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
                     }
                 }
                 "p" | "div" | "section" | "article" | "header" | "footer" | "tr" => {
-                    flush_text(&mut doc, &mut cur_text, heading_level, in_li, in_code, cur_href.as_deref());
+                    flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
+                    if is_close {
+                        cur_style = Style::default();
+                    } else {
+                        cur_style = sheet.compute(&tag, class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
+                    }
                 }
                 "br" => {
-                    flush_text(&mut doc, &mut cur_text, heading_level, in_li, in_code, cur_href.as_deref());
+                    flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
                 }
                 "hr" => {
-                    flush_text(&mut doc, &mut cur_text, heading_level, in_li, in_code, cur_href.as_deref());
-                    doc.blocks.push(Block::Rule);
+                    flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
+                    let st = sheet.compute("hr", class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
+                    doc.blocks.push(Block::styled(BlockKind::Rule, st));
                 }
                 "li" => {
                     if is_close {
-                        flush_text(&mut doc, &mut cur_text, None, true, false, None);
+                        flush_text(&mut doc, &mut cur_text, &cur_style, None, true, false, None);
                         in_li = false;
+                        cur_style = Style::default();
                     } else {
-                        flush_text(&mut doc, &mut cur_text, heading_level, in_li, in_code, cur_href.as_deref());
+                        flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
                         in_li = true;
+                        cur_style = sheet.compute("li", class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
                     }
                 }
                 "pre" | "code" => {
                     if is_close {
-                        flush_text(&mut doc, &mut cur_text, None, false, true, None);
+                        flush_text(&mut doc, &mut cur_text, &cur_style, None, false, true, None);
                         in_code = false;
+                        cur_style = Style::default();
                     } else {
-                        flush_text(&mut doc, &mut cur_text, heading_level, in_li, false, cur_href.as_deref());
+                        flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, false, cur_href.as_deref());
                         in_code = true;
+                        cur_style = sheet.compute(&tag, class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
                     }
                 }
                 "a" => {
                     if is_close {
-                        flush_text(&mut doc, &mut cur_text, heading_level, in_li, in_code, cur_href.as_deref());
+                        flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
                         cur_href = None;
+                        cur_style = Style::default();
                     } else if let Some(href) = extract_attr(attrs, "href") {
-                        flush_text(&mut doc, &mut cur_text, heading_level, in_li, in_code, None);
+                        flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, None);
                         cur_href = Some(href);
+                        cur_style = sheet.compute("a", class_attr.as_deref(), id_attr.as_deref(), inline_attr.as_deref());
                     }
                 }
                 _ => {}
@@ -261,7 +367,7 @@ pub fn parse_html(input: &str) -> Document {
     }
 
     if !in_title {
-        flush_text(&mut doc, &mut cur_text, heading_level, in_li, in_code, cur_href.as_deref());
+        flush_text(&mut doc, &mut cur_text, &cur_style, heading_level, in_li, in_code, cur_href.as_deref());
     }
     doc
 }

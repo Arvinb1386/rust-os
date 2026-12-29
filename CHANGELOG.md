@@ -3,6 +3,14 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.31.0] - 2026-12-29
+### Added
+- **Pure safe-Rust CSS engine for Allin OS Browser (`src/browser/css.rs`, `src/browser/html.rs`, `src/browser/mod.rs`, `src/gui/mod.rs`):**
+  - Parses `<style>` blocks and inline `style="..."` declarations with CSS specificity cascade (`inline` > `#id` > `.class` > `tag` > `*`).
+  - Supports `color`, `background`/`background-color`, `border`/`border-color`, `border-radius`, `padding`, `margin`, `text-align` (`left`/`center`/`right`), `text-decoration` (`underline`/`none`), and `display: none`.
+  - Resolves `#rgb`, `#rrggbb`, `rgb(r,g,b)`, and common CSS named colors, plus `html`/`body` page-level background/foreground colors.
+  - Added built-in **`about:css`** demo page linked from `about:home`.
+
 ## [0.30.0] - 2026-12-29
 ### Changed
 - **Rebranded to Allin OS (`src/version.rs`, `src/boot_splash.rs`, `src/browser/mod.rs`, `src/terminal/mod.rs`, `src/ramfs.rs`, `src/installer.rs`, `src/updater.rs`, `src/gui/mod.rs`):** updated boot splash title (`ALLIN OS`), desktop top bar, window titles, Limine menu entries, browser/terminal banners, and setup/updater text (while keeping the GitHub OTA URL & repo compatibility intact).
