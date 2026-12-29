@@ -94,7 +94,8 @@ const WIN_EDITOR: usize = 2;
 const WIN_CALC: usize = 3;
 const WIN_UPDATER: usize = 4;
 const WIN_INSTALLER: usize = 5;
-const WIN_COUNT: usize = 6;
+const WIN_TERMINAL: usize = 6;
+const WIN_COUNT: usize = 7;
 
 const CURSOR_H: usize = 18;
 const CURSOR_SPRITE: [&str; CURSOR_H] = [
@@ -826,7 +827,7 @@ pub fn run(
     let sw_i = sw as i32;
     let sh_i = sh as i32;
     let dock_y = sh_i - DOCK_H - DOCK_BOTTOM_MARGIN;
-    let dock_w = 604.min(sw_i - 32);
+    let dock_w = 688.min(sw_i - 32);
     let dock_x = (sw_i - dock_w) / 2;
     let work_top = TOPBAR_H + 18;
     let work_bottom = dock_y - 18;
@@ -926,11 +927,21 @@ pub fn run(
             saved_rect: None,
             open: setup_payload.is_setup_iso,
         },
+        Window {
+            id: WIN_TERMINAL,
+            title: "Terminal",
+            x: (sw_i - 676.min(sw_i - 40)) / 2,
+            y: (work_top + (work_h - 460.min(work_h - 24)) / 2).max(work_top),
+            w: 676.min(sw_i - 40),
+            h: 460.min(work_h - 24),
+            saved_rect: None,
+            open: false,
+        },
     ];
     let mut order: [usize; WIN_COUNT] = if setup_payload.is_setup_iso {
-        [WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES, WIN_INSTALLER]
+        [WIN_TERMINAL, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES, WIN_INSTALLER]
     } else {
-        [WIN_INSTALLER, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES]
+        [WIN_TERMINAL, WIN_INSTALLER, WIN_EDITOR, WIN_CALC, WIN_UPDATER, WIN_SYS, WIN_FILES]
     };
 
     if let Some(ref vol) = mounted_vol {
@@ -966,6 +977,10 @@ pub fn run(
         editor.open_file(ramfs, &name);
     }
     let mut calc = CalcState::new();
+    let mut terminal = crate::terminal::Terminal::new(
+        crate::terminal::DEFAULT_COLS,
+        crate::terminal::DEFAULT_ROWS,
+    );
     let mut update_url = String::from(updater::DEFAULT_MANIFEST_URL);
     let mut update_state = UpdateState::Idle;
     let mut dhcp_job: Option<DhcpJob> = if !net::config().dhcp_ok && nic::info().present {
@@ -1000,20 +1015,21 @@ pub fn run(
     let mut last_tick = ticks();
     let mut dirty = true;
 
-    // Dock pill geometry (centered 6 tactile buttons inside floating dock).
+    // Dock pill geometry (centered 7 tactile buttons inside floating dock).
     // Pills shrink on narrow screens so the row never overflows the dock background.
-    let pill_gap = 10;
+    let pill_gap = 8;
     let pill_h = 34;
-    let pill_w = ((dock_w - 16 - 5 * pill_gap) / 6).clamp(24, 86);
-    let total_pills = 6 * pill_w + 5 * pill_gap;
+    let pill_w = ((dock_w - 16 - 6 * pill_gap) / 7).clamp(24, 86);
+    let total_pills = 7 * pill_w + 6 * pill_gap;
     let pills_x0 = dock_x + (dock_w - total_pills) / 2;
     let pill_y = dock_y + (DOCK_H - pill_h) / 2 - 2;
     let dock_apps = (pills_x0, pill_y, pill_w, pill_h);
-    let dock_sys = (pills_x0 + (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_files = (pills_x0 + 2 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_edit = (pills_x0 + 3 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_calc = (pills_x0 + 4 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
-    let dock_upd = (pills_x0 + 5 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_term = (pills_x0 + (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_sys = (pills_x0 + 2 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_files = (pills_x0 + 3 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_edit = (pills_x0 + 4 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_calc = (pills_x0 + 5 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+    let dock_upd = (pills_x0 + 6 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
 
     // Top-right power/control button
     let top_power_btn = (sw_i - 84, 5, 70, 24);
@@ -1108,6 +1124,10 @@ pub fn run(
                         }
                         _ => {}
                     },
+                    Some(WIN_TERMINAL) => {
+                        terminal.handle_key(ev);
+                        dirty = true;
+                    }
                     Some(WIN_UPDATER) => match ev {
                         KeyEvent::Enter => {
                             if !matches!(
@@ -1221,6 +1241,9 @@ pub fn run(
                 } else if hit_rect(m.x, m.y, (dock_x, dock_y, dock_w, DOCK_H)) {
                     if hit_rect(m.x, m.y, dock_apps) {
                         menu_open = !menu_open;
+                    } else if hit_rect(m.x, m.y, dock_term) {
+                        windows[WIN_TERMINAL].open = true;
+                        bring_to_front(&mut order, WIN_TERMINAL);
                     } else if hit_rect(m.x, m.y, dock_sys) {
                         windows[WIN_SYS].open = true;
                         bring_to_front(&mut order, WIN_SYS);
@@ -1625,6 +1648,10 @@ pub fn run(
                     dirty = true;
                 }
             }
+        }
+
+        if terminal.poll_output() {
+            dirty = true;
         }
 
         if let Some(job) = install_job.as_mut() {
@@ -2278,6 +2305,49 @@ pub fn run(
                             }
                         }
                     }
+                    WIN_TERMINAL => {
+                        // WezTerm-inspired tab strip + deep obsidian cell grid pane
+                        let px = win.x + 12;
+                        let py = win.y + TITLEBAR_H + 6;
+                        let pw = win.w - 24;
+                        let ph = win.h - TITLEBAR_H - 18;
+                        // Subtle tab bar
+                        let tab_h = 26;
+                        comp.fill_rounded_rect(px, py, pw, tab_h, 8, CLAY_WELL, 235);
+                        comp.draw_clay_rect(px + 4, py + 3, 96, tab_h - 6, 6, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 40, true);
+                        comp.draw_text(px + 14, py + 5, terminal.tab_title, TEXT_PRIMARY, px + 96);
+                        // Pane background
+                        let pane_y = py + tab_h + 4;
+                        let pane_h = (ph - tab_h - 4).max(40);
+                        comp.fill_rounded_rect(px, pane_y, pw, pane_h, 10, crate::terminal::DEFAULT_BG, 248);
+                        // Draw visible cells
+                        let pad_x = 10;
+                        let pad_y = 8;
+                        let max_cols = ((pw - pad_x * 2).max(0) as usize / GLYPH_WIDTH).min(terminal.grid.cols);
+                        let max_rows = ((pane_h - pad_y * 2).max(0) as usize / GLYPH_HEIGHT).min(terminal.grid.rows);
+                        for r in 0..max_rows {
+                            let gy = pane_y + pad_y + (r * GLYPH_HEIGHT) as i32;
+                            for c in 0..max_cols {
+                                let cell = terminal.grid.cell(c, r);
+                                let gx = px + pad_x + (c * GLYPH_WIDTH) as i32;
+                                if cell.bg != crate::terminal::DEFAULT_BG {
+                                    comp.fill_rounded_rect(gx, gy, GLYPH_WIDTH as i32, GLYPH_HEIGHT as i32, 0, cell.bg, 255);
+                                }
+                                if cell.ch != b' ' {
+                                    let ch = cell.ch as char;
+                                    let mut s = [0u8; 4];
+                                    let txt = ch.encode_utf8(&mut s);
+                                    comp.draw_text(gx, gy, txt, cell.fg, gx + GLYPH_WIDTH as i32 + 1);
+                                }
+                            }
+                        }
+                        // Blinking block cursor
+                        if active && terminal.grid.scroll_offset == 0 && (now / (TIMER_HZ / 2)) % 2 == 0 {
+                            let cx = px + pad_x + (terminal.grid.cursor_x.min(max_cols.saturating_sub(1)) * GLYPH_WIDTH) as i32;
+                            let cy = pane_y + pad_y + (terminal.grid.cursor_y.min(max_rows.saturating_sub(1)) * GLYPH_HEIGHT) as i32;
+                            comp.fill_rounded_rect(cx, cy + 1, GLYPH_WIDTH as i32, GLYPH_HEIGHT as i32 - 2, 1, PEARL_TOP, 210);
+                        }
+                    }
                     WIN_INSTALLER => {
                         let card_w = win.w - 40;
                         let mode_str = if mounted_vol.is_some() && !setup_payload.is_setup_iso {
@@ -2355,8 +2425,9 @@ pub fn run(
 
             // --- Centered Floating Glass-Clay Dock ---
             comp.draw_glass_panel(dock_x, dock_y, dock_w, DOCK_H, 22, GLASS_BAR_TINT, 196, true);
-            let dock_specs: [((i32, i32, i32, i32), &str, bool); 6] = [
+            let dock_specs: [((i32, i32, i32, i32), &str, bool); 7] = [
                 (dock_apps, "Apps", menu_open),
+                (dock_term, "Term", windows[WIN_TERMINAL].open),
                 (dock_sys, "System", windows[WIN_SYS].open),
                 (dock_files, "Files", windows[WIN_FILES].open),
                 (dock_edit, "Editor", windows[WIN_EDITOR].open),

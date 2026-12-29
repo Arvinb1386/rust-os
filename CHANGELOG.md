@@ -3,6 +3,14 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.22.0] - 2026-12-29
+### Added
+- **WezTerm-inspired native Terminal (`src/terminal/` + Dock `Term` app in `src/gui.rs`):**
+  - `src/terminal/vt.rs` (`vtparse`-style state machine): incremental VT100/CSI byte-stream parser.
+  - `src/terminal/grid.rs` (`termwiz`-style `Surface`/`Cell`): 80×24 cell grid, 128-row scrollback ring, cursor/erase/SGR support, and calm 16-color obsidian/platinum palette matching Rust OS.
+  - `src/terminal/mod.rs` (`wezterm-term`-style session): `advance_bytes`, live output draining from `serial::read_output`, keyboard encoding to `serial::push_input`, and built-in interactive commands (`help`, `clear`, `uname`, `mem`, `echo`, `ls`, `cat`) when `/bin/sh` is not attached.
+  - Added the `Term` window with tab strip, dark obsidian pane, and blinking block cursor to the floating glass dock.
+
 ## [0.21.0] - 2026-12-29
 ### Added
 - **Phase 3 Win32 `kernel32.dll` compatibility shim (`src/win32/`):** maps a user RX trampoline page at `0x6E00_0000` with 12 Microsoft-x64 -> Rust-OS-syscall stubs (`ExitProcess`, `GetStdHandle`, `GetLastError`, `SetLastError`, `GetCurrentProcessId`, `GetModuleHandleA`, `GetTickCount64`, `WriteFile`, `VirtualAlloc`, `VirtualFree`, `CloseHandle`, `Sleep`) and patches PE32+ Import Address Table (`IAT`) slots automatically during load.

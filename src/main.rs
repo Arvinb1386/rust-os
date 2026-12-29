@@ -36,6 +36,7 @@ mod serial;
 mod syscall;
 mod sysinfo;
 mod task;
+mod terminal;
 mod tls;
 mod updater;
 mod version;
