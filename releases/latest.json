@@ -1,14 +1,14 @@
 {
-  "tag_name": "v0.20.0",
-  "name": "Rust OS v0.20.0",
-  "body": "Automated release v0.20.0",
-  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.20.0-kernel.elf",
+  "tag_name": "v0.21.0",
+  "name": "Rust OS v0.21.0",
+  "body": "Automated release v0.21.0",
+  "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.21.0-kernel.elf",
   "assets": [
     {
-      "name": "rust-os-v0.20.0-kernel.elf",
-      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.20.0-kernel.elf",
-      "sha256": "c51c256b93d08c319c7dc0b7d6794a29a0ee8e968f1df198a62ea2cc66679d7b",
-      "size": 2266824
+      "name": "rust-os-v0.21.0-kernel.elf",
+      "browser_download_url": "https://raw.githubusercontent.com/Arvinb1386/rust-os/main/releases/rust-os-v0.21.0-kernel.elf",
+      "sha256": "9d44f603af284876cf0f04735693c032ed74233e7082508e6d6d0d42eccee575",
+      "size": 2279424
     }
   ]
 }
