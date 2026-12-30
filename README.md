@@ -200,6 +200,25 @@ make test-smoke-tls    # advisory: real GitHub HTTPS manifest (DNS + TLS)
 
 `scripts/smoke_test.py` repacks `build/iso_root` into a test ISO with `smoke=1 smoke_manifest=<url>` appended to the Limine cmdline, builds `build/smoke-disk.img` (a 64 MiB raw disk with an MBR and a FAT32 partition holding `/bin/{sh,hello,echo,cat,ls,crash}` and `/hello.txt`), attaches it as an IDE disk (the CD-ROM is forced first in BIOS mode), boots QEMU with user networking (NIC selectable with `--nic e1000|pcnet|rtl8139|virtio`), and fails on any missing/failed marker or timeout. `.github/workflows/ci.yml` runs the UEFI and BIOS smoke tests on every push/PR to `main`, with the live TLS check as an advisory step.
 
+#### Local smoke tests on Windows (no GNU make / WSL required)
+
+Keep the Windows toolchain in one folder (`~/rustos-tools` by default, or set `RUSTOS_TOOLS`):
+
+- `bin/` — `xorriso` (with its MSYS DLLs) and mtools (`mformat`, `mmd`, `mcopy`)
+- `qemu/` — QEMU for Windows, unpacked (`qemu-system-x86_64.exe`; optional if QEMU is already on `PATH`)
+- `ovmf/` — an unpacked `ovmf-prebuilt` release (`*/x64/code.fd` + `*/x64/vars.fd`)
+
+`limine/limine.exe` is used as the host tool. Then from the repo root:
+
+```bash
+python scripts/build_iso.py                           # same ISO as `make iso`
+python scripts/smoke_test.py --mode uefi              # builds ISO + UEFI smoke test
+python scripts/smoke_test.py --mode bios --skip-build # reuse ISO, BIOS smoke test
+python scripts/smoke_test.py --mode uefi --skip-build --js-test
+```
+
+`scripts/build_iso.py` mirrors the Makefile `iso` target (kernel and userland build with the gnu toolchain, `build/iso_root`, Limine BIOS install, xorriso). `scripts/smoke_test.py` discovers `~/rustos-tools` (or `RUSTOS_TOOLS`), OVMF under `ovmf/` and QEMU under `qemu/`; override with `--qemu`, `--ovmf-code` and `--ovmf-vars`.
+
 ---
 
 ## Virtual Memory Manager (VMM)

@@ -59,6 +59,50 @@ OVMF_PAIRS = [
     ("/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd", "/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd"),
 ]
 
+TOOLS_DIR = Path(os.environ.get("RUSTOS_TOOLS", Path.home() / "rustos-tools"))
+IS_WINDOWS = os.name == "nt"
+
+
+def setup_toolchain_path() -> None:
+    """Windows: prepend the local toolchain bin dir (xorriso, mtools) to PATH."""
+    if not IS_WINDOWS:
+        return
+    local_bin = TOOLS_DIR / "bin"
+    if local_bin.is_dir():
+        os.environ["PATH"] = f"{local_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
+def limine_host_tool() -> Path:
+    exe = ROOT / "limine" / ("limine.exe" if IS_WINDOWS else "limine")
+    if not exe.is_file():
+        alt = ROOT / "limine" / ("limine" if IS_WINDOWS else "limine.exe")
+        if alt.is_file():
+            return alt
+        die(
+            f"limine host tool not found at {exe} "
+            "(clone limine v11.x-binary into limine/; Windows needs limine.exe)", 2
+        )
+    return exe
+
+
+def windows_ovmf_pairs() -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    ovmf_dir = TOOLS_DIR / "ovmf"
+    if ovmf_dir.is_dir():
+        direct = (ovmf_dir / "OVMF_CODE.fd", ovmf_dir / "OVMF_VARS.fd")
+        if direct[0].is_file() and direct[1].is_file():
+            pairs.append((str(direct[0]), str(direct[1])))
+        for bin_dir in sorted(ovmf_dir.glob("*/x64")):
+            code = bin_dir / "code.fd"
+            vars_path = bin_dir / "vars.fd"
+            if code.is_file() and vars_path.is_file():
+                pairs.append((str(code), str(vars_path)))
+            code_upper = bin_dir / "OVMF_CODE.fd"
+            vars_upper = bin_dir / "OVMF_VARS.fd"
+            if code_upper.is_file() and vars_upper.is_file():
+                pairs.append((str(code_upper), str(vars_upper)))
+    return pairs
+
 
 def die(msg: str, code: int = 2) -> "NoReturn":  # noqa: F821
     print(f"smoke_test: {msg}", file=sys.stderr)
@@ -87,8 +131,11 @@ def require_tool(name: str, hint: str) -> str:
 
 def build_iso_root(skip_build: bool) -> Path:
     if not skip_build:
-        require_tool("make", "install make or build the ISO first and pass --skip-build")
-        run_checked(["make", "iso"])
+        if IS_WINDOWS:
+            run_checked([sys.executable, str(ROOT / "scripts" / "build_iso.py")])
+        else:
+            require_tool("make", "install make or build the ISO first and pass --skip-build")
+            run_checked(["make", "iso"])
     iso_root = BUILD / "iso_root"
     if not (iso_root / "boot" / "kernel").is_file():
         die("build/iso_root is missing; run without --skip-build (needs make iso tooling)")
@@ -129,7 +176,8 @@ def make_smoke_disk(iso_root: Path) -> Path:
         f.write(mbr)
 
     # mtools address: disk image + byte offset of the partition (1 MiB).
-    addr = f"{disk}@@{SMOKE_PART_START * 512}"
+    # Relative POSIX path keeps Windows drive letters out of mtools' parsing.
+    addr = f"{disk.relative_to(ROOT).as_posix()}@@{SMOKE_PART_START * 512}"
     run_checked([mformat, "-i", addr, "-F", "::"])
     run_checked([mmd, "-i", addr, "::/bin"])
     for b in USER_BINS:
@@ -164,9 +212,7 @@ def make_smoke_iso(iso_root: Path, cmdline_extra: str, version: str) -> Path:
         die("no 'cmdline:' entry in limine.conf to extend")
     conf_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 
-    limine = ROOT / "limine" / "limine"
-    if not limine.is_file():
-        die("limine/limine host tool not found (clone limine v11.x-binary and run 'make -C limine')")
+    limine = limine_host_tool()
 
     iso = BUILD / f"rust-os-v{version}-smoke.iso"
     if iso.exists():
@@ -231,7 +277,7 @@ def stop_process(proc: subprocess.Popen | None) -> None:
 def find_ovmf(code_override: str | None, vars_override: str | None) -> tuple[str, str]:
     if code_override and vars_override:
         return code_override, vars_override
-    candidates = list(OVMF_PAIRS)
+    candidates = list(OVMF_PAIRS) + windows_ovmf_pairs()
     if code_override:
         candidates = [(code_override, vars_override)] if vars_override else []
     for code, vars_path in candidates:
@@ -239,15 +285,30 @@ def find_ovmf(code_override: str | None, vars_override: str | None) -> tuple[str
             return code, vars_path
     die(
         "OVMF firmware not found for --mode uefi. Install the 'ovmf' package "
-        "(Ubuntu: /usr/share/OVMF/OVMF_CODE_4M.fd + OVMF_VARS_4M.fd) or pass "
-        "--ovmf-code/--ovmf-vars, or use --mode bios."
+        "(Ubuntu: /usr/share/OVMF/OVMF_CODE_4M.fd + OVMF_VARS_4M.fd), unpack "
+        "ovmf-prebuilt under ~/rustos-tools/ovmf, or pass --ovmf-code/--ovmf-vars, "
+        "or use --mode bios."
     )
 
 
+def find_qemu(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    on_path = shutil.which("qemu-system-x86_64") or shutil.which("qemu-system-x86_64.exe")
+    if on_path:
+        return on_path
+    for candidate in (
+        TOOLS_DIR / "qemu" / "qemu-system-x86_64.exe",
+        TOOLS_DIR / "qemu" / "qemu-system-x86_64",
+        Path("C:/Program Files/qemu/qemu-system-x86_64.exe"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    die("qemu-system-x86_64 not found on PATH (install qemu-system-x86 or pass --qemu)")
+
+
 def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: Path) -> list[str]:
-    qemu = args.qemu or shutil.which("qemu-system-x86_64")
-    if not qemu:
-        die("qemu-system-x86_64 not found on PATH (install qemu-system-x86 or pass --qemu)")
+    qemu = find_qemu(args.qemu)
 
     cmd = [
         qemu,
@@ -274,18 +335,18 @@ def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: P
         vars_copy = BUILD / "OVMF_VARS_smoke.fd"
         shutil.copyfile(vars_src, vars_copy)
         cmd += [
-            "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code}",
-            "-drive", "if=pflash,unit=1,format=raw,file=build/OVMF_VARS_smoke.fd",
+            "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={Path(code).as_posix()}",
+            "-drive", f"if=pflash,unit=1,format=raw,file={vars_copy.relative_to(ROOT).as_posix()}",
         ]
     else:
         # SeaBIOS tries hard disks before the CD-ROM by default, and the smoke disk
         # has an active MBR partition (with no boot code), so make the CD-ROM first.
         cmd += ["-boot", "order=d"]
 
-    cmd += ["-cdrom", str(iso.relative_to(ROOT))]
+    cmd += ["-cdrom", iso.relative_to(ROOT).as_posix()]
     # Boot volume for the shell checks: a SATA/IDE hard disk on the q35 AHCI controller.
     cmd += [
-        "-drive", f"file={disk.relative_to(ROOT)},format=raw,if=none,id=smokedisk",
+        "-drive", f"file={disk.relative_to(ROOT).as_posix()},format=raw,if=none,id=smokedisk",
         "-device", "ide-hd,drive=smokedisk,bus=ide.0",
     ]
     return cmd
@@ -367,6 +428,7 @@ def main() -> int:
     ap.add_argument("--ovmf-vars", default=None, help="path to OVMF VARS template")
     args = ap.parse_args()
 
+    setup_toolchain_path()
     BUILD.mkdir(exist_ok=True)
     version = read_version()
     # xorriso is needed to repack the smoke ISO in every mode.
