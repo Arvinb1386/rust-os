@@ -45,6 +45,18 @@ path = "src/bin/cp.rs"
 name = "touch"
 path = "src/bin/touch.rs"
 
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"
+
+[[bin]]
+name = "svc"
+path = "src/bin/svc.rs"
+
+[[bin]]
+name = "idle"
+path = "src/bin/idle.rs"
+
 [profile.dev]
 panic = "abort"
 

@@ -1312,6 +1312,157 @@ fn run_shell(t: &mut Tally) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Step 5 checks: /bin/init service manager (service table, crash restart, svc tool)
+// ---------------------------------------------------------------------------
+
+fn init_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    crate::service::reset();
+    task::clear_output();
+    program::spawn_path_named("init", "/bin/init", &["init"], None)
+        .map_err(|e| format!("reason=spawn-init error={}", e))?;
+
+    let deadline = ticks() + TIMER_HZ * 30;
+    let mut phase = 0u8;
+    let mut restarted = false;
+    let mut crashed_status_ok = false;
+    let mut stop_restarts = 0u32;
+    let mut stop_hold_until = 0u64;
+    let mut log_snapshot = String::new();
+
+    while ticks() < deadline {
+        let snap = crate::service::snapshot();
+        let hello = snap.iter().find(|s| s.name == "hello").cloned();
+        let crasher = snap.iter().find(|s| s.name == "crasher").cloned();
+        match phase {
+            0 => {
+                if let (Some(h), Some(c)) = (hello.as_ref(), crasher.as_ref())
+                    && h.restarts >= 1
+                    && c.restarts >= 1
+                {
+                    crashed_status_ok = c.status & task::WAIT_FAULT_BIT != 0
+                        && (c.status & !task::WAIT_FAULT_BIT) == 14;
+                    restarted = true;
+                    log_snapshot = String::from_utf8_lossy(&task::output_copy()).into_owned();
+                    crate::service::request_control(crate::service::CTRL_STOP, "crasher")
+                        .map_err(|e| format!("reason=control-queue error={}", e))?;
+                    phase = 1;
+                }
+            }
+            1 => {
+                if let Some(c) = crasher {
+                    if c.state == crate::service::STATE_STOPPED {
+                        stop_restarts = c.restarts;
+                        stop_hold_until = ticks() + TIMER_HZ * 2;
+                        phase = 2;
+                    }
+                }
+            }
+            2 => {
+                if let Some(c) = crasher
+                    && (c.restarts != stop_restarts
+                        || c.state != crate::service::STATE_STOPPED)
+                {
+                    task::kill_all();
+                    let _ = task::reap_finished();
+                    return Err(format!(
+                        "reason=init-stop-not-sticky state={} restarts={} expected={}",
+                        c.state, c.restarts, stop_restarts
+                    ));
+                }
+                if ticks() >= stop_hold_until {
+                    break;
+                }
+            }
+            _ => break,
+        }
+        wait_tick();
+    }
+    if !restarted || phase < 2 {
+        let snap = crate::service::snapshot();
+        let services: Vec<String> = snap
+            .iter()
+            .map(|s| format!("{}:{}:r{}", s.name, s.state_name(), s.restarts))
+            .collect();
+        task::kill_all();
+        let _ = task::reap_finished();
+        return Err(format!(
+            "reason=init-timeout phase={} services={}",
+            phase,
+            services.join(",")
+        ));
+    }
+    if !crashed_status_ok {
+        task::kill_all();
+        let _ = task::reap_finished();
+        return Err(String::from("reason=init-crash-status-not-fault14"));
+    }
+
+    let lc = log_snapshot.to_ascii_lowercase();
+    for needle in [
+        "/etc/services",
+        "2 entries",
+        "[init] start hello",
+        "[init] start crasher",
+        "crasher faulted (vector=14)",
+        "restart 1/3",
+    ] {
+        if !lc.contains(needle) {
+            task::kill_all();
+            let _ = task::reap_finished();
+            return Err(format!(
+                "reason=init-log-missing needle={} log={}",
+                one_line(needle),
+                one_line(&log_snapshot)
+            ));
+        }
+    }
+
+    // All remaining tasks (init plus its services) are killed and reaped.
+    task::kill_all();
+    let _ = task::reap_finished();
+
+    // `svc list` shows the registry through the user-visible tool.
+    task::clear_output();
+    program::spawn_path_named("svc", "/bin/svc", &["svc", "list"], None)
+        .map_err(|e| format!("reason=spawn-svc error={}", e))?;
+    let _ = wait_all_tasks(TIMER_HZ * 5)?;
+    let svc_out = String::from_utf8_lossy(&task::output_copy()).into_owned();
+    let svc_lc = svc_out.to_ascii_lowercase();
+    for needle in ["hello", "crasher", "state=stopped"] {
+        if !svc_lc.contains(needle) {
+            return Err(format!(
+                "reason=svc-list-missing needle={} output={}",
+                one_line(needle),
+                one_line(&svc_out)
+            ));
+        }
+    }
+    crate::service::reset();
+    Ok(format!(
+        "table=/etc/services services=2 restarts=hello+crasher fault=14 stop=ok svc_list=ok switches={}",
+        task::switches()
+    ))
+}
+
+fn run_init(t: &mut Tally) {
+    match init_checks() {
+        Ok(detail) => t.pass("init", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("init", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            crate::service::reset();
+            t.fail("init", &one_line(&detail));
+        }
+    }
+}
+
 /// Runs the smoke-test sequence and shuts the machine down; never returns.
 pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     let n = nic::info();
@@ -1335,6 +1486,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     win32::run_win32(&mut t);
     run_task(&mut t);
     run_shell(&mut t);
+    run_init(&mut t);
     run_js_engine(&mut t);
 
     if let Some(lease) = run_dhcp(&mut t) {

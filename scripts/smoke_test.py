@@ -38,10 +38,17 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
 SMOKE_HELLO_TEXT = "HELLO:FROM:FAT32\n"
+# Service table read by /bin/init in the init self-test: one service exits normally
+# (/bin/hello) and one faults (/bin/crash), so init must start both and restart them.
+SMOKE_SERVICES_TEXT = (
+    "# smoke test service table: name path [args...]\n"
+    "hello /bin/hello\n"
+    "crasher /bin/crash\n"
+)
 
 NIC_DEVICES = {
     "e1000": "e1000",
@@ -145,8 +152,9 @@ def build_iso_root(skip_build: bool) -> Path:
 def make_smoke_disk(iso_root: Path) -> Path:
     """Builds build/smoke-disk.img: a raw 64 MiB disk with an MBR (one active FAT32 LBA
     partition at LBA 2048) whose filesystem holds /bin/{sh,hello,echo,cat,ls,crash}
-    copied from build/iso_root/boot/bin plus /hello.txt. The kernel mounts it as the
-    boot volume, so the shell checks load and run real ELFs from FAT32."""
+    copied from build/iso_root/boot/bin plus /hello.txt and /etc/services. The kernel
+    mounts it as the boot volume, so the shell/init checks load and run real ELFs from
+    FAT32."""
     bins_dir = iso_root / "boot" / "bin"
     missing = [b for b in USER_BINS if not (bins_dir / b).is_file()]
     if missing:
@@ -185,6 +193,10 @@ def make_smoke_disk(iso_root: Path) -> Path:
     hello = BUILD / "smoke-hello.txt"
     hello.write_text(SMOKE_HELLO_TEXT, encoding="ascii", newline="\n")
     run_checked([mcopy, "-i", addr, str(hello), "::/hello.txt"])
+    run_checked([mmd, "-i", addr, "::/etc"])
+    services = BUILD / "smoke-services.conf"
+    services.write_text(SMOKE_SERVICES_TEXT, encoding="ascii", newline="\n")
+    run_checked([mcopy, "-i", addr, str(services), "::/etc/services"])
     print(f"smoke disk: {disk.relative_to(ROOT)} ({SMOKE_DISK_MIB} MiB, FAT32 @ LBA {SMOKE_PART_START})")
     return disk
 
@@ -380,7 +392,7 @@ def analyze(
     if not any("SMOKE: START" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: START' (smoke ISO did not reach the self-test)")
 
-    for name in ("vmm", "task", "shell", "dhcp", "ping", "update_check"):
+    for name in ("vmm", "task", "shell", "init", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):

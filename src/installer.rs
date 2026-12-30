@@ -7,6 +7,13 @@ use crate::disk::{self, DiskInfo};
 use crate::fat32::{self, Fat32Volume};
 use crate::version;
 
+/// Default service table installed to `/etc/services` (one `name path [args...]`
+/// per line, `#` starts a comment). Matches the built-in default in `/bin/init`.
+pub const DEFAULT_SERVICES: &str = "\
+# Rust OS service table: name path [args...]
+idle /bin/idle
+";
+
 #[derive(Clone, Copy)]
 pub struct SetupPayload {
     pub is_setup_iso: bool,
@@ -23,6 +30,9 @@ pub struct SetupPayload {
     pub user_rm: &'static [u8],
     pub user_cp: &'static [u8],
     pub user_touch: &'static [u8],
+    pub user_init: &'static [u8],
+    pub user_svc: &'static [u8],
+    pub user_idle: &'static [u8],
 }
 
 impl SetupPayload {
@@ -42,11 +52,14 @@ impl SetupPayload {
             user_rm: &[],
             user_cp: &[],
             user_touch: &[],
+            user_init: &[],
+            user_svc: &[],
+            user_idle: &[],
         }
     }
 
     /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
-    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 9] {
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 12] {
         [
             ("/bin/sh", self.user_sh),
             ("/bin/hello", self.user_hello),
@@ -57,6 +70,9 @@ impl SetupPayload {
             ("/bin/rm", self.user_rm),
             ("/bin/cp", self.user_cp),
             ("/bin/touch", self.user_touch),
+            ("/bin/init", self.user_init),
+            ("/bin/svc", self.user_svc),
+            ("/bin/idle", self.user_idle),
         ]
     }
 
@@ -200,6 +216,9 @@ impl InstallJob {
                     if let Err(e) = vol.write_file(path, bytes) {
                         return InstallState::Error(String::from(e));
                     }
+                }
+                if let Err(e) = vol.write_file("/etc/services", DEFAULT_SERVICES.as_bytes()) {
+                    return InstallState::Error(String::from(e));
                 }
                 let _ = disk::flush(self.disk.id);
                 self.stage = 6;

@@ -46,6 +46,7 @@ mod rtl8139;
 mod security;
 mod selftest;
 mod serial;
+mod service;
 mod shm;
 mod smp;
 mod sync;
@@ -289,6 +290,7 @@ pub extern "C" fn _start() -> ! {
     let disks = disk::init(hhdm_offset);
     let mut setup_payload = installer::SetupPayload::empty();
     let mut smoke_cfg: Option<selftest::SmokeConfig> = None;
+    let mut setup_requested = false;
     if let Some(exec_resp) = EXECUTABLE_FILE_REQUEST.response()
         && let Some(exec_file) = exec_resp.data.file()
     {
@@ -297,6 +299,7 @@ pub extern "C" fn _start() -> ! {
         if cmdline.contains("setup=1") || exec_file.media_type == 1 {
             setup_payload.is_setup_iso = true;
         }
+        setup_requested = cmdline.contains("setup=1");
         smoke_cfg = selftest::parse_cmdline(cmdline);
     }
     if let Some(mod_resp) = MODULE_REQUEST.response() {
@@ -315,6 +318,9 @@ pub extern "C" fn _start() -> ! {
                 "user:rm" => setup_payload.user_rm = bytes,
                 "user:cp" => setup_payload.user_cp = bytes,
                 "user:touch" => setup_payload.user_touch = bytes,
+                "user:init" => setup_payload.user_init = bytes,
+                "user:svc" => setup_payload.user_svc = bytes,
+                "user:idle" => setup_payload.user_idle = bytes,
                 _ => {}
             }
         }
@@ -333,6 +339,15 @@ pub extern "C" fn _start() -> ! {
             program::set_boot_volume(vol.clone());
             mounted_vol = Some(vol);
             break;
+        }
+    }
+
+    // Normal boot (not the Setup ISO, not headless smoke): start /bin/init as the
+    // first user process when the boot volume carries it.
+    if smoke_cfg.is_none() && !setup_requested && mounted_vol.is_some() {
+        match program::spawn_path_named("init", "/bin/init", &["init"], None) {
+            Ok(pid) => serial::_print(format_args!("[ OK ] /bin/init started as pid {}\n", pid)),
+            Err(e) => serial::_print(format_args!("[WARN] /bin/init not started: {}\n", e)),
         }
     }
 

@@ -20,12 +20,20 @@
 //!   13 unlink(path, len)                   -> 0 or u64::MAX
 //!   14 mmap(addr_hint, len, prot)          -> mapped user address or u64::MAX
 //!   15 munmap(addr, len)                   -> 0 or u64::MAX
+//!   16 svc_register(&SvcReg)               -> service id or u64::MAX
+//!   17 svc_update(pid, state, status)      -> 0 or u64::MAX
+//!   18 svc_list(buf, cap)                  -> bytes written or u64::MAX
+//!   19 svc_control(name, len, op)          -> 0 or u64::MAX
+//!   20 svc_poll(buf, cap)                  -> bytes written (0 = queue empty)
+//!   21 kill(pid)                           -> 0 or u64::MAX (caller's children only)
+//!   22 try_wait(pid)                       -> wait status, WAIT_STILL_RUNNING or u64::MAX
 //!
 //! `argv` is an array of `{ ptr: u64, len: u64 }` entries in user memory. Wait status is
 //! the exit code, or `WAIT_FAULT_BIT | vector` when the child was killed by a fault.
 
 use core::arch::global_asm;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -33,6 +41,7 @@ use crate::gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::interrupts::ticks;
 use crate::program;
 use crate::serial;
+use crate::service;
 use crate::task;
 
 pub const SYS_WRITE: u64 = 1;
@@ -50,6 +59,13 @@ pub const SYS_READDIR: u64 = 12;
 pub const SYS_UNLINK: u64 = 13;
 pub const SYS_MMAP: u64 = 14;
 pub const SYS_MUNMAP: u64 = 15;
+pub const SYS_SERVICE_REGISTER: u64 = 16;
+pub const SYS_SERVICE_UPDATE: u64 = 17;
+pub const SYS_SERVICE_LIST: u64 = 18;
+pub const SYS_SERVICE_CONTROL: u64 = 19;
+pub const SYS_SERVICE_POLL: u64 = 20;
+pub const SYS_KILL: u64 = 21;
+pub const SYS_TRYWAIT: u64 = 22;
 
 /// User RSP captured at `syscall` entry (single CPU, interrupts are off until it is saved).
 #[unsafe(no_mangle)]
@@ -195,12 +211,103 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         },
         SYS_MMAP => task::mmap_current(a0, a1, a2),
         SYS_MUNMAP => task::munmap_current(a0, a1),
+        SYS_SERVICE_REGISTER => sys_service_register(a0),
+        SYS_SERVICE_UPDATE => {
+            if service::update(a0 as u32, a1, a2) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+        SYS_SERVICE_LIST => {
+            let text = service::list_text();
+            sys_copy_text(a0, a1, &text)
+        }
+        SYS_SERVICE_CONTROL => match read_user_str(a0, a1, service::MAX_NAME + 16) {
+            Ok(name) => match service::request_control(a2, &name) {
+                Ok(()) => 0,
+                Err(_) => u64::MAX,
+            },
+            Err(_) => u64::MAX,
+        },
+        SYS_SERVICE_POLL => match service::next_control() {
+            Some((op, name)) => {
+                let text = format!("{} {}\n", op, name);
+                sys_copy_text(a0, a1, &text)
+            }
+            None => 0,
+        },
+        SYS_KILL => {
+            if task::kill_child(a0 as u32) {
+                0
+            } else {
+                u64::MAX
+            }
+        }
+        SYS_TRYWAIT => {
+            return task::try_wait_current(a0, frame);
+        }
         _ => u64::MAX, // ENOSYS
     };
 
     frame.rax = ret;
     frame.rcx = 0; // rcx/r11 are clobbered by the syscall instruction anyway
     me
+}
+
+/// Copies a bounded user-space string (pointer + length) into a kernel `String`.
+fn read_user_str(ptr: u64, len: u64, max: usize) -> Result<String, &'static str> {
+    let len = len as usize;
+    if len == 0 || len > max || len > 128 {
+        return Err("bad-str-len");
+    }
+    let mut raw = [0u8; 128];
+    if !task::copy_from_current(ptr, &mut raw[..len]) {
+        return Err("bad-str-ptr");
+    }
+    let s = core::str::from_utf8(&raw[..len]).map_err(|_| "bad-str-utf8")?;
+    if s.contains('\0') {
+        return Err("bad-str");
+    }
+    Ok(String::from(s))
+}
+
+/// `svc_register`: reads `{ name_ptr, name_len, path_ptr, path_len, pid }` from user memory.
+fn sys_service_register(ptr: u64) -> u64 {
+    let mut raw = [0u8; 40];
+    if !task::copy_from_current(ptr, &mut raw) {
+        return u64::MAX;
+    }
+    let field = |i: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+        u64::from_le_bytes(b)
+    };
+    let (name_ptr, name_len, path_ptr, path_len, pid) =
+        (field(0), field(1), field(2), field(3), field(4));
+    let Ok(name) = read_user_str(name_ptr, name_len, service::MAX_NAME) else {
+        return u64::MAX;
+    };
+    let Ok(path) = read_user_str(path_ptr, path_len, service::MAX_PATH) else {
+        return u64::MAX;
+    };
+    match service::register(&name, &path, pid as u32) {
+        Ok(id) => id as u64,
+        Err(_) => u64::MAX,
+    }
+}
+
+/// Copies a text payload into the caller's user buffer, truncating at a UTF-8 boundary.
+fn sys_copy_text(buf: u64, cap: u64, text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut n = bytes.len().min(cap.min(4096) as usize);
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    if !task::copy_to_current(buf, &bytes[..n]) {
+        return u64::MAX;
+    }
+    n as u64
 }
 
 /// Copies a user-space path (pointer + length) into a kernel `String`.

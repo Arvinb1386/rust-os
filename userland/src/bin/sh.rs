@@ -50,7 +50,8 @@ fn help_text() -> String {
          \x20 builtins: echo, pid, help, exit [code], exec <program> [args...]\n\
          \x20 commands are loaded from /bin (or from an absolute path when they start with /)\n\
          \x20 quote words with '...' or \"...\"; redirect builtin output with `> file`\n\
-         \x20 /bin/sh, /bin/hello, /bin/echo, /bin/cat, /bin/ls, /bin/crash, /bin/rm, /bin/cp, /bin/touch\n",
+         \x20 /bin/sh, /bin/hello, /bin/echo, /bin/cat, /bin/ls, /bin/crash, /bin/rm, /bin/cp, /bin/touch\n\
+         \x20 services: `svc list`, `svc stop <name>`, `svc start <name>` (/bin/init manages them)\n",
     )
 }
 

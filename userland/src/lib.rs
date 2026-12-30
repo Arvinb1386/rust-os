@@ -49,6 +49,27 @@ pub const SYS_READDIR: u64 = 12;
 pub const SYS_UNLINK: u64 = 13;
 pub const SYS_MMAP: u64 = 14;
 pub const SYS_MUNMAP: u64 = 15;
+pub const SYS_SERVICE_REGISTER: u64 = 16;
+pub const SYS_SERVICE_UPDATE: u64 = 17;
+pub const SYS_SERVICE_LIST: u64 = 18;
+pub const SYS_SERVICE_CONTROL: u64 = 19;
+pub const SYS_SERVICE_POLL: u64 = 20;
+pub const SYS_KILL: u64 = 21;
+pub const SYS_TRYWAIT: u64 = 22;
+
+/// Service states reported to the kernel service registry.
+pub const SVC_STATE_RUNNING: u64 = 0;
+pub const SVC_STATE_RESTARTING: u64 = 1;
+pub const SVC_STATE_STOPPED: u64 = 2;
+pub const SVC_STATE_FAILED: u64 = 3;
+
+/// Control requests queued for init (`svc start/stop/restart`).
+pub const SVC_CTRL_START: u64 = 1;
+pub const SVC_CTRL_STOP: u64 = 2;
+pub const SVC_CTRL_RESTART: u64 = 3;
+
+/// `try_wait` return value: the child is still running.
+pub const WAIT_STILL_RUNNING: u64 = u64::MAX - 1;
 
 // --- Open and mapping flags --------------------------------------------------
 
@@ -234,6 +255,74 @@ pub fn spawn(path: &str, args: &[&str]) -> u64 {
 /// the exit code, or `WAIT_FAULT_BIT | vector` on a fault; `ERR` if no child matches.
 pub fn wait(pid: u64) -> u64 {
     unsafe { syscall3(SYS_WAIT, pid, 0, 0) }
+}
+
+/// Non-blocking wait: returns the wait status, [`WAIT_STILL_RUNNING`] when the child
+/// is alive, or `ERR` when the caller has no such child.
+pub fn try_wait(pid: u64) -> u64 {
+    unsafe { syscall3(SYS_TRYWAIT, pid, 0, 0) }
+}
+
+/// Kills one of the calling task's live children. Returns 0 or -1.
+pub fn kill(pid: u64) -> i64 {
+    let r = unsafe { syscall3(SYS_KILL, pid, 0, 0) };
+    if r == ERR { -1 } else { 0 }
+}
+
+/// `svc_register` argument block read by the kernel.
+#[repr(C)]
+struct SvcReg {
+    name_ptr: u64,
+    name_len: u64,
+    path_ptr: u64,
+    path_len: u64,
+    pid: u64,
+}
+
+/// Registers a service (name, path, pid) with the kernel service registry. Returns
+/// its id, or `ERR`.
+pub fn svc_register(name: &str, path: &str, pid: u64) -> u64 {
+    let reg = SvcReg {
+        name_ptr: name.as_ptr() as u64,
+        name_len: name.len() as u64,
+        path_ptr: path.as_ptr() as u64,
+        path_len: path.len() as u64,
+        pid,
+    };
+    unsafe { syscall3(SYS_SERVICE_REGISTER, &reg as *const SvcReg as u64, 0, 0) }
+}
+
+/// Updates the registry state of the service last started as `pid`. Returns 0 or -1.
+pub fn svc_update(pid: u64, state: u64, status: u64) -> i64 {
+    let r = unsafe { syscall3(SYS_SERVICE_UPDATE, pid, state, status) };
+    if r == ERR { -1 } else { 0 }
+}
+
+/// Reads the service list text (`id name state=... pid=... restarts=... path=...`).
+/// Returns the byte count or -1.
+pub fn svc_list(buf: &mut [u8]) -> i64 {
+    let r = unsafe { syscall3(SYS_SERVICE_LIST, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
+    if r == ERR { -1 } else { r as i64 }
+}
+
+/// Queues a start/stop/restart request for init. Returns 0 or -1.
+pub fn svc_control(op: u64, name: &str) -> i64 {
+    let r = unsafe {
+        syscall3(
+            SYS_SERVICE_CONTROL,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            op,
+        )
+    };
+    if r == ERR { -1 } else { 0 }
+}
+
+/// Pops one queued control request as `"<op> <name>\n"`. Returns the byte count,
+/// 0 when the queue is empty, or -1.
+pub fn svc_poll(buf: &mut [u8]) -> i64 {
+    let r = unsafe { syscall3(SYS_SERVICE_POLL, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
+    if r == ERR { -1 } else { r as i64 }
 }
 
 /// Opens a file from the boot volume read-only; returns a file descriptor (>= 3)

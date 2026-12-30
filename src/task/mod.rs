@@ -51,6 +51,8 @@ const USER_RFLAGS: u64 = 0x202;
 pub const OUTPUT_CAPTURE_CAP: usize = 2048;
 /// Wait status bit marking an abnormal end (fault); the low bits hold the vector.
 pub const WAIT_FAULT_BIT: u64 = 1 << 63;
+/// `try_wait` return value when the child exists but is still alive.
+pub const WAIT_STILL_RUNNING: u64 = u64::MAX - 1;
 /// Open file descriptors per task (fds 3..=6; 0/1/2 are stdin/stdout/stderr).
 pub const MAX_FILES: usize = 4;
 pub const FIRST_FILE_FD: u64 = 3;
@@ -813,6 +815,78 @@ pub fn wait_current(pid: u64, frame: &mut InterruptFrame) -> *mut InterruptFrame
             return s.activate(next);
         }
         s.resume_kernel()
+    })
+}
+
+/// Non-blocking variant of [`wait_current`]: collects a finished child without
+/// blocking. Returns the wait status, [`WAIT_STILL_RUNNING`] when the matching child
+/// is alive, or `u64::MAX` when the caller has no such child.
+pub fn try_wait_current(pid: u64, frame: &mut InterruptFrame) -> *mut InterruptFrame {
+    let fp = frame as *mut InterruptFrame;
+    SCHED.with(|s| {
+        s.reap_collected();
+        let Some(i) = s.current else {
+            frame.rax = u64::MAX;
+            frame.rcx = 0;
+            return fp;
+        };
+        let Some(parent_id) = s.tasks[i].as_ref().map(|t| t.id) else {
+            frame.rax = u64::MAX;
+            frame.rcx = 0;
+            return fp;
+        };
+        let mut exited_slot: Option<usize> = None;
+        let mut matched = false;
+        for j in 0..MAX_TASKS {
+            if let Some(t) = s.tasks[j].as_ref()
+                && t.parent == Some(parent_id)
+                && (pid == 0 || t.id as u64 == pid)
+            {
+                matched = true;
+                if t.state == TaskState::Exited {
+                    exited_slot = Some(j);
+                    break;
+                }
+            }
+        }
+        if let Some(j) = exited_slot {
+            let child = s.tasks[j].take().expect("checked above");
+            let status = status_of(&child);
+            let _ = destroy_task(child);
+            frame.rax = status;
+        } else if matched {
+            frame.rax = WAIT_STILL_RUNNING;
+        } else {
+            frame.rax = u64::MAX;
+        }
+        frame.rcx = 0;
+        fp
+    })
+}
+
+/// Kills one of the calling task's live children (used by init to stop a service).
+pub fn kill_child(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let me = current_id();
+    if me == 0 {
+        return false;
+    }
+    SCHED.with(|s| {
+        for slot in s.tasks.iter_mut() {
+            if let Some(t) = slot
+                && t.id == pid
+                && t.parent == Some(me)
+                && t.state != TaskState::Exited
+            {
+                t.state = TaskState::Exited;
+                t.exit_code = -9;
+                t.fault = None;
+                return true;
+            }
+        }
+        false
     })
 }
 
