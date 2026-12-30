@@ -14,7 +14,7 @@ OTA_MANIFEST  := https://raw.githubusercontent.com/Arvinb1386/rust-os/main/relea
 # .cargo/config.toml would otherwise leak -Tlinker-x86_64.ld into userland.
 USERLAND_DIR      := userland
 USERLAND_ELF_DIR  := $(USERLAND_DIR)/target/x86_64-unknown-none/release
-USERLAND_BINS     := sh hello echo cat ls crash
+USERLAND_BINS     := sh hello echo cat ls crash rm cp touch
 USERLAND_RUSTFLAGS := -C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-z -C link-arg=max-page-size=0x1000
 
 .PHONY: all version kernel userland iso run run-uefi run-bios run-headless test-smoke test-smoke-bios test-smoke-tls clean
@@ -36,7 +36,7 @@ iso: kernel userland
 	cp -v $(KERNEL_ELF) $(ISO_ROOT)/boot/kernel
 	for b in $(USERLAND_BINS); do cp -v $(USERLAND_ELF_DIR)/$$b $(ISO_ROOT)/boot/bin/$$b; done
 	python3 -c 'import struct,subprocess,os; img="/tmp/limine_mbr_tpl.img"; open(img,"wb").truncate(32*1024*1024); f=open(img,"r+b"); f.seek(0x1BE); f.write(struct.pack("<B3sB3sII",0x80,b"\xfe\xff\xff",0x0C,b"\xfe\xff\xff",2048,63488)); f.seek(0x1FE); f.write(b"\x55\xAA"); f.close(); subprocess.run(["mformat","-i",img+"@@1048576","-F","::"],check=True); subprocess.run(["./$(LIMINE_DIR)/limine","bios-install",img],check=True); open("$(ISO_ROOT)/boot/limine/limine-hdd-boot.bin","wb").write(open(img,"rb").read(64*512)); os.remove(img)'
-	printf 'timeout: 0\n\n/Rust OS v$(VERSION) Setup\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: setup=1\n    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n    module_string: bootx64.efi\n    module_path: boot():/boot/limine/limine-bios.sys\n    module_string: limine-bios.sys\n    module_path: boot():/boot/limine/limine-hdd-boot.bin\n    module_string: limine-hdd-boot.bin\n    module_path: boot():/boot/bin/sh\n    module_string: user:sh\n    module_path: boot():/boot/bin/hello\n    module_string: user:hello\n    module_path: boot():/boot/bin/echo\n    module_string: user:echo\n    module_path: boot():/boot/bin/cat\n    module_string: user:cat\n    module_path: boot():/boot/bin/ls\n    module_string: user:ls\n    module_path: boot():/boot/bin/crash\n    module_string: user:crash\n' > $(ISO_ROOT)/boot/limine/limine.conf
+	printf 'timeout: 0\n\n/Rust OS v$(VERSION) Setup\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: setup=1\n    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n    module_string: bootx64.efi\n    module_path: boot():/boot/limine/limine-bios.sys\n    module_string: limine-bios.sys\n    module_path: boot():/boot/limine/limine-hdd-boot.bin\n    module_string: limine-hdd-boot.bin\n    module_path: boot():/boot/bin/sh\n    module_string: user:sh\n    module_path: boot():/boot/bin/hello\n    module_string: user:hello\n    module_path: boot():/boot/bin/echo\n    module_string: user:echo\n    module_path: boot():/boot/bin/cat\n    module_string: user:cat\n    module_path: boot():/boot/bin/ls\n    module_string: user:ls\n    module_path: boot():/boot/bin/crash\n    module_string: user:crash\n    module_path: boot():/boot/bin/rm\n    module_string: user:rm\n    module_path: boot():/boot/bin/cp\n    module_string: user:cp\n    module_path: boot():/boot/bin/touch\n    module_string: user:touch\n' > $(ISO_ROOT)/boot/limine/limine.conf
 	cp -v $(LIMINE_DIR)/limine-bios.sys \
 	      $(LIMINE_DIR)/limine-bios-cd.bin \
 	      $(LIMINE_DIR)/limine-uefi-cd.bin \

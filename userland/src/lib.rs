@@ -1,18 +1,38 @@
-//! Minimal Rust userland runtime for Rust OS ring-3 programs.
+//! Rust OS userland system library (`user`) — the OS's ntdll/kernel32 equivalent.
 //!
-//! Provides the syscall wrappers (write/exit/yield/getpid/getticks/exec/spawn/wait/
-//! open/read/close/readdir), `_start` (reads argc/argv from the initial stack and
-//! calls the binary's `user_main`), string/argv helpers, a panic handler and the
-//! mem* intrinsics normally supplied by a C library.
+//! Provides:
+//! * the raw syscall surface (write/exit/yield/getpid/getticks/exec/spawn/wait/
+//!   open/read/close/readdir/unlink/mmap/munmap) and its typed wrappers,
+//! * a [`GlobalAlloc`] heap laid over `mmap`, so `no_std` programs can use
+//!   `alloc` (`Vec`, `String`, `format!`),
+//! * file helpers (read whole file, write/create/truncate, delete, directory
+//!   listing), string/number helpers and formatted output,
+//! * `_start` (reads argc/argv from the initial register state and calls the
+//!   binary's `user_main`), a panic handler and the `mem*` intrinsics normally
+//!   supplied by a C library.
 //!
-//! A program is a \`#![no_std] #![no_main]\` binary that defines
+//! Error convention: the kernel returns `u64::MAX` ([`ERR`]) for a failed
+//! syscall. The low-level wrappers mirror that as `-1` (for functions that
+//! return an `i64`) or `u64::MAX` (for raw calls); the `Result`-based wrappers
+//! convert it into [`SysError`], the single error type of this library.
+//!
+//! A program is a `#![no_std] #![no_main]` binary that defines
 //! `#[unsafe(no_mangle)] pub extern "C" fn user_main(argc: i64, argv: *const *const u8) -> i64`.
 
 #![no_std]
 
+extern crate alloc;
+
+use alloc::alloc::{GlobalAlloc, Layout};
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+// --- Syscall numbers ---------------------------------------------------------
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_EXIT: u64 = 2;
@@ -26,6 +46,28 @@ pub const SYS_OPEN: u64 = 9;
 pub const SYS_READ: u64 = 10;
 pub const SYS_CLOSE: u64 = 11;
 pub const SYS_READDIR: u64 = 12;
+pub const SYS_UNLINK: u64 = 13;
+pub const SYS_MMAP: u64 = 14;
+pub const SYS_MUNMAP: u64 = 15;
+
+// --- Open and mapping flags --------------------------------------------------
+
+/// Open a file for writing.
+pub const OPEN_WRITE: u64 = 1;
+/// Create the file when it does not exist yet.
+pub const OPEN_CREATE: u64 = 2;
+/// Truncate the file to zero length on open.
+pub const OPEN_TRUNC: u64 = 4;
+
+/// Mapping is readable (the kernel always maps user pages readable).
+pub const PROT_READ: u64 = 1;
+/// Mapping is writable.
+pub const PROT_WRITE: u64 = 2;
+/// Mapping is executable.
+pub const PROT_EXEC: u64 = 4;
+
+/// Page size used for `mmap`/`munmap`.
+pub const PAGE_SIZE: usize = 4096;
 
 /// Return value of the kernel for failed syscalls.
 pub const ERR: u64 = u64::MAX;
@@ -34,10 +76,23 @@ pub const WAIT_FAULT_BIT: u64 = 1 << 63;
 
 pub const MAX_ARGS: usize = 16;
 
+/// The single error type of the result-returning wrappers: a syscall failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SysError;
+
+impl fmt::Display for SysError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("syscall failed")
+    }
+}
+
+/// Convenience alias used by every fallible library helper.
+pub type Result<T> = core::result::Result<T, SysError>;
+
 // --- Raw syscall entry -------------------------------------------------------
 
-/// Issues a syscall with up to four arguments. \`rcx\` and \`r11\` are clobbered by the
-/// \`syscall\` instruction (and the kernel's iretq return path).
+/// Issues a syscall with up to four arguments. `rcx` and `r11` are clobbered by the
+/// `syscall` instruction (and the kernel's iretq return path).
 #[inline]
 pub unsafe fn syscall4(number: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     let ret: u64;
@@ -61,17 +116,42 @@ pub unsafe fn syscall3(number: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     unsafe { syscall4(number, a0, a1, a2, 0) }
 }
 
+#[inline]
+pub unsafe fn syscall0(number: u64) -> u64 {
+    unsafe { syscall3(number, 0, 0, 0) }
+}
+
 // --- Typed wrappers ----------------------------------------------------------
 
-/// Writes \`buf\` to \`fd\` (1 = stdout, 2 = stderr). Loops until everything is written.
+/// Low-level `write`: writes `buf` to `fd` and returns the number of bytes the
+/// kernel accepted, or -1. `write_all` loops until everything is written.
+pub fn write(fd: u64, buf: &[u8]) -> i64 {
+    let r = unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64) };
+    if r == ERR { -1 } else { r as i64 }
+}
+
+/// Writes `buf` to `fd` (1 = stdout, 2 = stderr, or a writable file fd). Loops
+/// until everything is written or the kernel rejects the write.
 pub fn write_all(fd: u64, mut buf: &[u8]) {
     while !buf.is_empty() {
-        let n = unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64) };
-        if n == ERR || n == 0 {
+        let n = write(fd, buf);
+        if n <= 0 {
             break;
         }
         buf = &buf[(n as usize).min(buf.len())..];
     }
+}
+
+/// Writes the whole of `buf` to a file descriptor, reporting failure.
+pub fn write_all_fd(fd: u64, mut buf: &[u8]) -> Result<()> {
+    while !buf.is_empty() {
+        let n = write(fd, buf);
+        if n <= 0 {
+            return Err(SysError);
+        }
+        buf = &buf[n as usize..];
+    }
+    Ok(())
 }
 
 pub fn print(s: &str) {
@@ -82,7 +162,7 @@ pub fn eprint(s: &str) {
     write_all(2, s.as_bytes());
 }
 
-/// Terminates the calling task with exit \`code\`.
+/// Terminates the calling task with exit `code`.
 pub fn exit(code: i64) -> ! {
     unsafe {
         syscall3(SYS_EXIT, code as u64, 0, 0);
@@ -95,16 +175,16 @@ pub fn exit(code: i64) -> ! {
 /// Gives the rest of the time slice to the next ready task.
 pub fn yield_now() {
     unsafe {
-        syscall3(SYS_YIELD, 0, 0, 0);
+        syscall0(SYS_YIELD);
     }
 }
 
 pub fn getpid() -> u64 {
-    unsafe { syscall3(SYS_GETPID, 0, 0, 0) }
+    unsafe { syscall0(SYS_GETPID) }
 }
 
 pub fn getticks() -> u64 {
-    unsafe { syscall3(SYS_GETTICKS, 0, 0, 0) }
+    unsafe { syscall0(SYS_GETTICKS) }
 }
 
 /// One argv entry as the kernel expects it in the user-space argv array.
@@ -138,31 +218,55 @@ fn args_call(number: u64, path: &str, args: &[&str]) -> u64 {
     }
 }
 
-/// Replaces the current program image with \`path\` from the boot volume. On success
+/// Replaces the current program image with `path` from the boot volume. On success
 /// this never returns (the kernel returns straight into the new entry point). Returns
-/// \`ERR\` on failure and leaves the caller running.
+/// `ERR` on failure and leaves the caller running.
 pub fn exec(path: &str, args: &[&str]) -> u64 {
     args_call(SYS_EXEC, path, args)
 }
 
-/// Spawns \`path\` as a child of the caller. Returns the child pid, or \`ERR\`.
+/// Spawns `path` as a child of the caller. Returns the child pid, or `ERR`.
 pub fn spawn(path: &str, args: &[&str]) -> u64 {
     args_call(SYS_SPAWN, path, args)
 }
 
-/// Waits for a child (\`pid\` = 0 waits for any child) and returns its wait status:
-/// the exit code, or \`WAIT_FAULT_BIT | vector\` on a fault; \`ERR\` if no child matches.
+/// Waits for a child (`pid` = 0 waits for any child) and returns its wait status:
+/// the exit code, or `WAIT_FAULT_BIT | vector` on a fault; `ERR` if no child matches.
 pub fn wait(pid: u64) -> u64 {
     unsafe { syscall3(SYS_WAIT, pid, 0, 0) }
 }
 
-/// Opens a file from the boot volume; returns a file descriptor (>= 3) or -1.
+/// Opens a file from the boot volume read-only; returns a file descriptor (>= 3)
+/// or -1.
 pub fn open(path: &str) -> i64 {
     let r = unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, 0) };
     if r == ERR { -1 } else { r as i64 }
 }
 
-/// Reads up to \`buf.len()\` bytes from \`fd\` (0 = COM1 input). Returns the byte count
+/// Opens a file with `flags` (`OPEN_WRITE`, `OPEN_CREATE`, `OPEN_TRUNC`); returns a
+/// file descriptor (>= 3) or -1.
+pub fn open_flags(path: &str, flags: u64) -> i64 {
+    let r = unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags) };
+    if r == ERR { -1 } else { r as i64 }
+}
+
+/// Opens `path` with `flags`, reporting failure as a `Result`.
+pub fn open_file(path: &str, flags: u64) -> Result<u64> {
+    let fd = open_flags(path, flags);
+    if fd < 0 { Err(SysError) } else { Ok(fd as u64) }
+}
+
+/// Opens `path` read-only.
+pub fn open_read(path: &str) -> Result<u64> {
+    open_file(path, 0)
+}
+
+/// Opens `path` for writing, creating or truncating it.
+pub fn create_file(path: &str) -> Result<u64> {
+    open_file(path, OPEN_WRITE | OPEN_CREATE | OPEN_TRUNC)
+}
+
+/// Reads up to `buf.len()` bytes from `fd` (0 = COM1 input). Returns the byte count
 /// (0 at end of file / no input yet) or -1 on error.
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     let r = unsafe { syscall3(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64) };
@@ -175,8 +279,8 @@ pub fn close(fd: u64) -> i64 {
     if r == ERR { -1 } else { 0 }
 }
 
-/// Lists a directory of the boot volume into \`buf\`. Returns the number of bytes
-/// written (newline-separated entries, directories end with \`/\`), or -1 on error.
+/// Lists a directory of the boot volume into `buf`. Returns the number of bytes
+/// written (newline-separated entries, directories end with `/`), or -1 on error.
 pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
     let r = unsafe {
         syscall4(
@@ -190,12 +294,127 @@ pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
     if r == ERR { -1 } else { r as i64 }
 }
 
+/// Deletes a file from the boot volume. Returns 0 or -1.
+pub fn unlink(path: &str) -> i64 {
+    let r = unsafe { syscall3(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0) };
+    if r == ERR { -1 } else { 0 }
+}
+
+/// Maps anonymous zeroed user pages (`len` is rounded up to a page by the kernel).
+/// Returns a pointer to the mapping or `SysError`.
+pub fn mmap(addr_hint: u64, len: usize, prot: u64) -> Result<*mut u8> {
+    if len == 0 {
+        return Err(SysError);
+    }
+    let r = unsafe { syscall3(SYS_MMAP, addr_hint, len as u64, prot) };
+    if r == ERR { Err(SysError) } else { Ok(r as *mut u8) }
+}
+
+/// Unmaps pages previously returned by [`mmap`].
+pub fn munmap(addr: *mut u8, len: usize) -> Result<()> {
+    if len == 0 {
+        return Err(SysError);
+    }
+    let r = unsafe { syscall3(SYS_MUNMAP, addr as u64, len as u64, 0) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+// --- High-level file helpers -------------------------------------------------
+
+/// Reads a whole file into memory.
+pub fn read_file(path: &str) -> Result<Vec<u8>> {
+    let fd = open_read(path)?;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 1024];
+    let res = loop {
+        let n = read(fd, &mut buf);
+        if n < 0 {
+            break Err(SysError);
+        }
+        if n == 0 {
+            break Ok(());
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    };
+    let closed = close(fd);
+    res?;
+    if closed < 0 {
+        return Err(SysError);
+    }
+    Ok(out)
+}
+
+/// Reads a whole file and checks that it is valid UTF-8.
+pub fn read_to_string(path: &str) -> Result<String> {
+    let bytes = read_file(path)?;
+    String::from_utf8(bytes).map_err(|_| SysError)
+}
+
+/// Creates or replaces `path` with `data` and flushes it to disk.
+pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
+    let fd = create_file(path)?;
+    let res = write_all_fd(fd, data);
+    let closed = close(fd);
+    res?;
+    if closed < 0 {
+        return Err(SysError);
+    }
+    Ok(())
+}
+
+/// Deletes `path` from the boot volume.
+pub fn delete_file(path: &str) -> Result<()> {
+    if unlink(path) < 0 { Err(SysError) } else { Ok(()) }
+}
+
+/// Returns true when `path` can be opened.
+pub fn exists(path: &str) -> bool {
+    let fd = open(path);
+    if fd < 0 {
+        return false;
+    }
+    close(fd as u64);
+    true
+}
+
+/// One directory entry from [`list_dir`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// Lists a directory of the boot volume, parsing the newline-separated listing.
+pub fn list_dir(path: &str) -> Result<Vec<DirEntry>> {
+    let mut buf = alloc::vec![0u8; 4096];
+    let n = readdir(path, &mut buf);
+    if n < 0 {
+        return Err(SysError);
+    }
+    let text = core::str::from_utf8(&buf[..n as usize]).map_err(|_| SysError)?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, is_dir) = match line.strip_suffix('/') {
+            Some(name) => (name, true),
+            None => (line, false),
+        };
+        out.push(DirEntry {
+            name: String::from(name),
+            is_dir,
+        });
+    }
+    Ok(out)
+}
+
 // --- Strings, argv and output helpers ---------------------------------------
 
-/// Converts a C string pointer from argv into a \`&str\` (empty on invalid UTF-8).
+/// Converts a C string pointer from argv into a `&str` (empty on invalid UTF-8).
 ///
 /// # Safety
-/// \`ptr\` must be a valid NUL-terminated string in user memory.
+/// `ptr` must be a valid NUL-terminated string in user memory.
 pub unsafe fn cstr(ptr: *const u8) -> &'static str {
     if ptr.is_null() {
         return "";
@@ -208,10 +427,10 @@ pub unsafe fn cstr(ptr: *const u8) -> &'static str {
     core::str::from_utf8(bytes).unwrap_or("")
 }
 
-/// Returns the \`index\`-th argument as a \`&str\` (empty string when out of range).
+/// Returns the `index`-th argument as a `&str` (empty string when out of range).
 ///
 /// # Safety
-/// \`argv\` must point at \`argc\` valid string pointers (with a NULL terminator).
+/// `argv` must point at `argc` valid string pointers (with a NULL terminator).
 pub unsafe fn arg(argc: i64, argv: *const *const u8, index: i64) -> &'static str {
     if index < 0 || index >= argc || argv.is_null() {
         return "";
@@ -220,7 +439,7 @@ pub unsafe fn arg(argc: i64, argv: *const *const u8, index: i64) -> &'static str
     unsafe { cstr(p) }
 }
 
-/// Copies \`src\` into a fixed buffer and returns the used prefix as \`&str\`.
+/// Copies `src` into a fixed buffer and returns the used prefix as `&str`.
 pub fn copy_into<'a>(buf: &'a mut [u8], src: &str) -> &'a str {
     let n = src.len().min(buf.len());
     buf[..n].copy_from_slice(&src.as_bytes()[..n]);
@@ -231,8 +450,91 @@ pub fn copy_into<'a>(buf: &'a mut [u8], src: &str) -> &'a str {
     }
 }
 
-/// Writes a decimal integer to stdout/stderr (and returns it as a formatted value via
-/// the \`fmt::Write\` adapter below).
+/// Parses a signed decimal integer (surrounding whitespace allowed).
+pub fn parse_i64(s: &str) -> Option<i64> {
+    s.trim().parse::<i64>().ok()
+}
+
+/// Parses a decimal integer (surrounding whitespace allowed).
+pub fn parse_u64(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok()
+}
+
+/// Formats `value` in decimal into `buf` and returns the used suffix.
+pub fn fmt_u64<'a>(buf: &'a mut [u8; 20], mut value: u64) -> &'a str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    unsafe { core::str::from_utf8_unchecked(&buf[i..]) }
+}
+
+/// Formats a signed decimal integer into `buf` and returns the used suffix.
+pub fn fmt_i64<'a>(buf: &'a mut [u8; 24], value: i64) -> &'a str {
+    if value >= 0 {
+        let mut inner = [0u8; 20];
+        let s = fmt_u64(&mut inner, value as u64);
+        let n = s.len();
+        buf[..n].copy_from_slice(s.as_bytes());
+        unsafe { core::str::from_utf8_unchecked(&buf[..n]) }
+    } else {
+        let mut inner = [0u8; 20];
+        let s = fmt_u64(&mut inner, value.unsigned_abs());
+        let n = s.len();
+        buf[0] = b'-';
+        buf[1..1 + n].copy_from_slice(s.as_bytes());
+        unsafe { core::str::from_utf8_unchecked(&buf[..1 + n]) }
+    }
+}
+
+/// Last path component of `path` (`"/a/b"` -> `"b"`, `"/"` -> `"/"`).
+pub fn basename(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "/";
+    }
+    match trimmed.rfind('/') {
+        Some(pos) => &trimmed[pos + 1..],
+        None => trimmed,
+    }
+}
+
+/// Parent directory of `path` (`"/a/b"` -> `"/a"`, `"/a"` -> `"/"`).
+pub fn dirname(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(0) | None => "/",
+        Some(pos) => &trimmed[..pos],
+    }
+}
+
+/// Joins `dir` and `name` into `buf`, returning the joined path.
+pub fn join_path<'a>(dir: &str, name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+    let dir = dir.trim_end_matches('/');
+    let total = if dir.is_empty() { 1 } else { dir.len() + 1 } + name.len();
+    if total > buf.len() || name.is_empty() {
+        return None;
+    }
+    let mut n;
+    if dir.is_empty() {
+        buf[0] = b'/';
+        n = 1;
+    } else {
+        buf[..dir.len()].copy_from_slice(dir.as_bytes());
+        n = dir.len();
+        buf[n] = b'/';
+        n += 1;
+    }
+    buf[n..n + name.len()].copy_from_slice(name.as_bytes());
+    core::str::from_utf8(&buf[..n + name.len()]).ok()
+}
+
+/// Writes a decimal integer to stdout.
 pub fn print_num(mut value: u64) {
     let mut buf = [0u8; 20];
     let mut i = buf.len();
@@ -248,7 +550,7 @@ pub fn print_num(mut value: u64) {
     print(s);
 }
 
-/// \`core::fmt::Write\` adapter that sends formatted output to stdout/stderr.
+/// `core::fmt::Write` adapter that sends formatted output to stdout/stderr.
 pub struct Out {
     pub fd: u64,
 }
@@ -260,9 +562,169 @@ impl Write for Out {
     }
 }
 
-/// Formats \`args\` to stdout (fd 1) or stderr (fd 2).
+/// Formats `args` to stdout (fd 1) or stderr (fd 2).
 pub fn fprint(fd: u64, args: fmt::Arguments<'_>) {
     let _ = Out { fd }.write_fmt(args);
+}
+
+/// Formats into a freshly allocated `String`.
+pub fn format_args_to_string(args: fmt::Arguments<'_>) -> String {
+    let mut s = String::new();
+    let _ = s.write_fmt(args);
+    s
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::fprint(1, format_args!($($arg)*)) };
+}
+
+#[macro_export]
+macro_rules! eprint {
+    ($($arg:tt)*) => { $crate::fprint(2, format_args!($($arg)*)) };
+}
+
+#[macro_export]
+macro_rules! println {
+    ($($arg:tt)*) => { $crate::fprint(1, format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+#[macro_export]
+macro_rules! eprintln {
+    ($($arg:tt)*) => { $crate::fprint(2, format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+// --- Heap over mmap ----------------------------------------------------------
+
+const BLOCK_HDR: usize = 16;
+const MIN_BLOCK: usize = 16;
+const CHUNK_SIZE: usize = 64 * 1024;
+
+#[repr(C)]
+struct FreeBlock {
+    size: usize,
+    next: *mut FreeBlock,
+}
+
+struct Heap;
+
+static HEAP_LOCK: AtomicBool = AtomicBool::new(false);
+static mut HEAP_FREE: *mut FreeBlock = ptr::null_mut();
+
+#[global_allocator]
+static ALLOCATOR: Heap = Heap;
+
+fn heap_lock() {
+    while HEAP_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn heap_unlock() {
+    HEAP_LOCK.store(false, Ordering::Release);
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    (value + (align - 1)) & !(align - 1)
+}
+
+unsafe fn push_free(addr: usize, size: usize) {
+    if size < MIN_BLOCK {
+        return;
+    }
+    let block = addr as *mut FreeBlock;
+    unsafe {
+        *block = FreeBlock {
+            size,
+            next: HEAP_FREE,
+        };
+        HEAP_FREE = block;
+    }
+}
+
+/// First-fit carve of a `size`-byte (already 8-byte-rounded) allocation with `align`
+/// alignment out of the free list. Must be called with the heap lock held.
+unsafe fn alloc_from_free(size: usize, align: usize) -> *mut u8 {
+    let mut prev: *mut FreeBlock = ptr::null_mut();
+    let mut cur = unsafe { HEAP_FREE };
+    while !cur.is_null() {
+        let cur_addr = cur as usize;
+        let block_size = unsafe { (*cur).size };
+        let block_next = unsafe { (*cur).next };
+        let block_end = cur_addr + block_size;
+        let user_start = align_up(cur_addr + BLOCK_HDR, align);
+        let Some(user_end) = user_start.checked_add(size) else {
+            return ptr::null_mut();
+        };
+        if user_start >= cur_addr + BLOCK_HDR && user_end <= block_end {
+            // Unlink the block.
+            unsafe {
+                if prev.is_null() {
+                    HEAP_FREE = block_next;
+                } else {
+                    (*prev).next = block_next;
+                }
+            }
+            let hdr_addr = user_start - BLOCK_HDR;
+            let lead = hdr_addr - cur_addr;
+            let trailing = block_end - user_end;
+            if lead >= MIN_BLOCK {
+                unsafe { push_free(cur_addr, lead) };
+            }
+            if trailing >= MIN_BLOCK {
+                unsafe { push_free(user_end, trailing) };
+            }
+            return user_start as *mut u8;
+        }
+        prev = cur;
+        cur = block_next;
+    }
+    ptr::null_mut()
+}
+
+/// Maps a new zeroed heap chunk with `mmap` and pushes it onto the free list.
+unsafe fn grow_heap(min_size: usize, align: usize) -> bool {
+    let want = align_up(
+        (min_size + align + BLOCK_HDR).max(CHUNK_SIZE),
+        PAGE_SIZE,
+    );
+    match mmap(0, want, PROT_READ | PROT_WRITE) {
+        Ok(base) => {
+            unsafe { push_free(base as usize, want) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() == 0 {
+            return layout.align() as *mut u8;
+        }
+        let size = align_up(layout.size(), 8);
+        let align = layout.align().max(8);
+        heap_lock();
+        let mut out = unsafe { alloc_from_free(size, align) };
+        if out.is_null() && unsafe { grow_heap(size, align) } {
+            out = unsafe { alloc_from_free(size, align) };
+        }
+        heap_unlock();
+        out
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if layout.size() == 0 || ptr.is_null() {
+            return;
+        }
+        let size = BLOCK_HDR + align_up(layout.size(), 8);
+        heap_lock();
+        unsafe { push_free(ptr as usize - BLOCK_HDR, size) };
+        heap_unlock();
+    }
 }
 
 // --- Entry point -------------------------------------------------------------

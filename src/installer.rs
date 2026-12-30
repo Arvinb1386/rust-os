@@ -20,6 +20,9 @@ pub struct SetupPayload {
     pub user_cat: &'static [u8],
     pub user_ls: &'static [u8],
     pub user_crash: &'static [u8],
+    pub user_rm: &'static [u8],
+    pub user_cp: &'static [u8],
+    pub user_touch: &'static [u8],
 }
 
 impl SetupPayload {
@@ -36,11 +39,14 @@ impl SetupPayload {
             user_cat: &[],
             user_ls: &[],
             user_crash: &[],
+            user_rm: &[],
+            user_cp: &[],
+            user_touch: &[],
         }
     }
 
     /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
-    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 6] {
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 9] {
         [
             ("/bin/sh", self.user_sh),
             ("/bin/hello", self.user_hello),
@@ -48,6 +54,9 @@ impl SetupPayload {
             ("/bin/cat", self.user_cat),
             ("/bin/ls", self.user_ls),
             ("/bin/crash", self.user_crash),
+            ("/bin/rm", self.user_rm),
+            ("/bin/cp", self.user_cp),
+            ("/bin/touch", self.user_touch),
         ]
     }
 

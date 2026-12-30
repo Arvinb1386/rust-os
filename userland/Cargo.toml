@@ -33,6 +33,18 @@ path = "src/bin/ls.rs"
 name = "crash"
 path = "src/bin/crash.rs"
 
+[[bin]]
+name = "rm"
+path = "src/bin/rm.rs"
+
+[[bin]]
+name = "cp"
+path = "src/bin/cp.rs"
+
+[[bin]]
+name = "touch"
+path = "src/bin/touch.rs"
+
 [profile.dev]
 panic = "abort"
 

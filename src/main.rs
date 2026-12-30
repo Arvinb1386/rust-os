@@ -312,6 +312,9 @@ pub extern "C" fn _start() -> ! {
                 "user:cat" => setup_payload.user_cat = bytes,
                 "user:ls" => setup_payload.user_ls = bytes,
                 "user:crash" => setup_payload.user_crash = bytes,
+                "user:rm" => setup_payload.user_rm = bytes,
+                "user:cp" => setup_payload.user_cp = bytes,
+                "user:touch" => setup_payload.user_touch = bytes,
                 _ => {}
             }
         }

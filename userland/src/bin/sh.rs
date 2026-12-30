@@ -1,21 +1,29 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use user::*;
 
 const MAX_LINE: usize = 512;
-const MAX_TOKENS: usize = 16;
 
 /// Rust OS shell.
 ///
 /// Usage:
 ///   sh                interactive line-by-line prompt (stdin = COM1)
-///   sh -c "<script>"  run commands separated by \`;\` or newlines, then exit
+///   sh -c "<script>"  run commands separated by `;` or newlines, then exit
 ///
 /// Builtins: echo, pid, help, exit [code], exec <program> [args...].
-/// Any other command is resolved to \`/bin/<cmd>\` (or used as-is when it starts
-/// with \`/\`), spawned as a child and waited for. A faulting or failing child is
+/// Any other command is resolved to `/bin/<cmd>` (or used as-is when it starts
+/// with `/`), spawned as a child and waited for. A faulting or failing child is
 /// reported and the shell keeps going.
+///
+/// Words may be quoted with `'...'` (literal) or `"..."` (`\"` and `\\` escape
+/// the quote and backslash) and `\` escapes the next character outside quotes.
+/// `> file` redirects the output of the builtins (echo, pid, help) to `file`.
 
 #[unsafe(no_mangle)]
 pub extern "C" fn user_main(argc: i64, argv: *const *const u8) -> i64 {
@@ -36,35 +44,63 @@ pub extern "C" fn user_main(argc: i64, argv: *const *const u8) -> i64 {
     run_interactive();
 }
 
-fn print_help() {
-    print("Rust OS shell\n");
-    print("  builtins: echo, pid, help, exit [code], exec <program> [args...]\n");
-    print("  commands are loaded from /bin (or from an absolute path when they start with /)\n");
-    print("  /bin/sh, /bin/hello, /bin/echo, /bin/cat, /bin/ls, /bin/crash\n");
+fn help_text() -> String {
+    String::from(
+        "Rust OS shell\n\
+         \x20 builtins: echo, pid, help, exit [code], exec <program> [args...]\n\
+         \x20 commands are loaded from /bin (or from an absolute path when they start with /)\n\
+         \x20 quote words with '...' or \"...\"; redirect builtin output with `> file`\n\
+         \x20 /bin/sh, /bin/hello, /bin/echo, /bin/cat, /bin/ls, /bin/crash, /bin/rm, /bin/cp, /bin/touch\n",
+    )
 }
 
-/// Splits \`script\` on \`;\` and newlines and runs every command in order.
+fn print_help() {
+    print(&help_text());
+}
+
+/// Splits `script` on unquoted `;` and newlines and runs every command in order.
 fn run_script(script: &str) {
     let bytes = script.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
-    loop {
-        let at_end = i == bytes.len();
-        let sep = at_end || bytes[i] == b';' || bytes[i] == b'\n' || bytes[i] == b'\r';
-        if sep {
-            if let Some(code) = run_line(&script[start..i]) {
-                exit(code);
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if quote == b'"' && b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
             }
-            start = i + 1;
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
         }
-        if at_end {
-            break;
+        match b {
+            b'\'' | b'"' => {
+                quote = b;
+                i += 1;
+            }
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+            }
+            b';' | b'\n' | b'\r' => {
+                if let Some(code) = run_line(&script[start..i]) {
+                    exit(code);
+                }
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
         }
-        i += 1;
+    }
+    if let Some(code) = run_line(&script[start..]) {
+        exit(code);
     }
 }
 
-/// Interactive prompt: reads bytes from stdin (fd 0, COM1) with a \`yield\` while the
+/// Interactive prompt: reads bytes from stdin (fd 0, COM1) with a `yield` while the
 /// input buffer is empty, echoes typed characters and executes each line on Enter.
 fn run_interactive() -> ! {
     print("Rust OS shell (type 'help' for commands)\n");
@@ -108,6 +144,121 @@ fn run_interactive() -> ! {
     }
 }
 
+struct Parsed {
+    tokens: Vec<String>,
+    redirect: Option<String>,
+}
+
+fn finish_token(
+    tokens: &mut Vec<String>,
+    cur: &mut Vec<u8>,
+    pending_redirect: &mut bool,
+    redirect: &mut Option<String>,
+) -> core::result::Result<(), &'static str> {
+    let Ok(text) = String::from_utf8(core::mem::take(cur)) else {
+        return Err("invalid utf-8 in command");
+    };
+    if *pending_redirect {
+        *pending_redirect = false;
+        *redirect = Some(text);
+    } else {
+        tokens.push(text);
+    }
+    Ok(())
+}
+
+/// Splits a command line into quoted tokens and an optional `> file` redirect target.
+fn parse_line(line: &str) -> core::result::Result<Parsed, &'static str> {
+    let bytes = line.as_bytes();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut redirect: Option<String> = None;
+    let mut cur: Vec<u8> = Vec::new();
+    let mut in_token = false;
+    let mut pending_redirect = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' => {
+                if in_token {
+                    finish_token(&mut tokens, &mut cur, &mut pending_redirect, &mut redirect)?;
+                    in_token = false;
+                }
+                i += 1;
+            }
+            b'\'' => {
+                in_token = true;
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return Err("unterminated single quote");
+                }
+                cur.extend_from_slice(&bytes[start..i]);
+                i += 1;
+            }
+            b'"' => {
+                in_token = true;
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if c == b'"' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if c == b'\\' && i + 1 < bytes.len() && (bytes[i + 1] == b'"' || bytes[i + 1] == b'\\') {
+                        cur.push(bytes[i + 1]);
+                        i += 2;
+                    } else {
+                        cur.push(c);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return Err("unterminated double quote");
+                }
+            }
+            b'\\' => {
+                in_token = true;
+                if i + 1 < bytes.len() {
+                    cur.push(bytes[i + 1]);
+                    i += 2;
+                } else {
+                    cur.push(b'\\');
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if in_token {
+                    finish_token(&mut tokens, &mut cur, &mut pending_redirect, &mut redirect)?;
+                    in_token = false;
+                }
+                if pending_redirect {
+                    return Err("duplicate redirection");
+                }
+                pending_redirect = true;
+                i += 1;
+            }
+            _ => {
+                in_token = true;
+                cur.push(b);
+                i += 1;
+            }
+        }
+    }
+    if in_token {
+        finish_token(&mut tokens, &mut cur, &mut pending_redirect, &mut redirect)?;
+    }
+    if pending_redirect {
+        return Err("missing redirection target");
+    }
+    Ok(Parsed { tokens, redirect })
+}
+
 fn resolve<'a>(cmd: &'a str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
     if cmd.starts_with('/') {
         if cmd.len() > 255 {
@@ -125,49 +276,97 @@ fn resolve<'a>(cmd: &'a str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
     core::str::from_utf8(&buf[..prefix.len() + cb.len()]).ok()
 }
 
-/// Runs one command line. Returns \`Some(code)\` only for the \`exit\` builtin.
-fn run_line(line: &str) -> Option<i64> {
-    let mut tokens: [&str; MAX_TOKENS] = [""; MAX_TOKENS];
-    let mut ntok = 0usize;
-    for tok in line.split_whitespace() {
-        if ntok < MAX_TOKENS {
-            tokens[ntok] = tok;
-            ntok += 1;
-        }
+/// Turns a path into an absolute boot-volume path (prefixes `/` when missing).
+fn absolute<'a>(path: &'a str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+    if path.starts_with('/') {
+        return if path.len() <= 255 { Some(path) } else { None };
     }
-    if ntok == 0 {
+    if path.is_empty() || path.len() + 1 > 256 {
         return None;
     }
+    buf[0] = b'/';
+    buf[1..1 + path.len()].copy_from_slice(path.as_bytes());
+    core::str::from_utf8(&buf[..1 + path.len()]).ok()
+}
+
+/// Writes builtin output to stdout or, when redirected, into `target`.
+fn emit(text: &str, target: Option<&str>) {
+    match target {
+        Some(path) => match write_file(path, text.as_bytes()) {
+            Ok(()) => {}
+            Err(_) => fprint(2, format_args!("[sh] {}: cannot write\n", path)),
+        },
+        None => print(text),
+    }
+}
+
+/// Runs one command line. Returns `Some(code)` only for the `exit` builtin.
+fn run_line(line: &str) -> Option<i64> {
+    let parsed = match parse_line(line) {
+        Ok(p) => p,
+        Err(e) => {
+            fprint(2, format_args!("[sh] parse error: {}\n", e));
+            return None;
+        }
+    };
+    if parsed.tokens.is_empty() && parsed.redirect.is_none() {
+        return None;
+    }
+    let mut abs_buf = [0u8; 256];
+    let redirect: Option<&str> = match parsed.redirect.as_deref() {
+        Some(t) => match absolute(t, &mut abs_buf) {
+            Some(p) => Some(p),
+            None => {
+                fprint(2, format_args!("[sh] {}: bad redirection path\n", t));
+                return None;
+            }
+        },
+        None => None,
+    };
+    if parsed.tokens.is_empty() {
+        // `> file` alone truncates/creates the file.
+        emit("", redirect);
+        return None;
+    }
+    let tokens: Vec<&str> = parsed.tokens.iter().map(|s| s.as_str()).collect();
+    let ntok = tokens.len();
     match tokens[0] {
         "echo" => {
+            let mut out = String::new();
             let mut i = 1;
             while i < ntok {
                 if i > 1 {
-                    print(" ");
+                    out.push(' ');
                 }
-                print(tokens[i]);
+                out.push_str(tokens[i]);
                 i += 1;
             }
-            print("\n");
+            out.push('\n');
+            emit(&out, redirect);
             None
         }
         "help" => {
-            print_help();
+            emit(&help_text(), redirect);
             None
         }
         "pid" => {
-            fprint(1, format_args!("{}\n", getpid()));
+            let out = format!("{}\n", getpid());
+            emit(&out, redirect);
             None
         }
         "exit" => {
             let code = if ntok > 1 {
-                tokens[1].parse::<i64>().unwrap_or(0)
+                parse_i64(tokens[1]).unwrap_or(0)
             } else {
                 0
             };
             Some(code)
         }
         "exec" => {
+            if redirect.is_some() {
+                eprint("[sh] exec: output redirection is only supported for builtins\n");
+                return None;
+            }
             if ntok < 2 {
                 eprint("[sh] exec: missing program\n");
                 return None;
@@ -183,6 +382,13 @@ fn run_line(line: &str) -> Option<i64> {
             None
         }
         cmd => {
+            if redirect.is_some() {
+                fprint(
+                    2,
+                    format_args!("[sh] {}: output redirection is only supported for builtins\n", cmd),
+                );
+                return None;
+            }
             run_external(cmd, &tokens[..ntok]);
             None
         }
