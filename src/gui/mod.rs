@@ -31,6 +31,12 @@ mod text_input;
 mod theme;
 mod widgets;
 
+/// Renders a sample Persian/mixed string through the compositor text path for the
+/// headless self-test (`SMOKE: text_render`).
+pub(crate) fn text_render_check(text: &str) -> Result<alloc::string::String, alloc::string::String> {
+    widgets::text_render_probe(text)
+}
+
 use motion::RectAnim;
 use selection::GlobalSelection;
 use settings::{SettingsAction, SettingsState};

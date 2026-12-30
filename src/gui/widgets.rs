@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH, glyph};
+use crate::text_bidi;
 use super::selection::TextSpan;
 use super::theme::*;
 
@@ -432,10 +433,13 @@ impl Compositor {
         }
     }
 
-    pub(super) fn draw_text(&mut self, mut x: i32, y: i32, text: &str, color: u32, max_x: i32) {
+    /// Draws a string run, shaping/reordering RTL text first. Returns the number
+    /// of fixed-width glyph cells actually drawn and the visual string drawn.
+    fn draw_run(&mut self, mut x: i32, y: i32, run: &str, color: u32, max_x: i32) -> usize {
         let start_x = x;
-        let mut drawn_bytes = 0usize;
-        for ch in text.chars() {
+        let mut drawn_chars = 0usize;
+        let mut sliced = String::new();
+        for ch in run.chars() {
             if x + (GLYPH_WIDTH as i32) > max_x {
                 break;
             }
@@ -451,25 +455,36 @@ impl Compositor {
                 }
             }
             x += GLYPH_WIDTH as i32;
-            drawn_bytes += ch.len_utf8();
-        }
-        if self.record_text && drawn_bytes > 0 {
-            let sliced = &text[..drawn_bytes];
-            if !sliced.trim().is_empty() {
-                self.text_spans.push(TextSpan {
-                    x: start_x,
-                    y,
-                    w: x - start_x,
-                    h: GLYPH_HEIGHT as i32,
-                    text: String::from(sliced),
-                });
+            drawn_chars += 1;
+            if self.record_text {
+                sliced.push(ch);
             }
         }
+        if self.record_text && drawn_chars > 0 && !sliced.trim().is_empty() {
+            self.text_spans.push(TextSpan {
+                x: start_x,
+                y,
+                w: x - start_x,
+                h: GLYPH_HEIGHT as i32,
+                text: sliced,
+            });
+        }
+        drawn_chars
+    }
+
+    pub(super) fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, max_x: i32) {
+        if !text_bidi::contains_rtl(text) {
+            self.draw_run(x, y, text, color, max_x);
+            return;
+        }
+        let display = text_bidi::display_text(text);
+        self.draw_run(x, y, &display, color, max_x);
     }
 
     pub(super) fn draw_text_centered(&mut self, rect: (i32, i32, i32, i32), text: &str, color: u32) {
         let (x, y, w, h) = rect;
-        let tw = (text.chars().count() * GLYPH_WIDTH) as i32;
+        let cols = text_bidi::display_char_count(text);
+        let tw = (cols * GLYPH_WIDTH) as i32;
         let tx = x + ((w - tw).max(0)) / 2;
         let ty = y + ((h - GLYPH_HEIGHT as i32).max(0)) / 2;
         // Centered labels are UI buttons/chrome, so exclude them from global text selection.
@@ -575,3 +590,55 @@ impl Compositor {
     }
 }
 
+/// Off-screen render probe for the smoke/boot self-test: draws `text` through the
+/// real compositor text path and verifies width, span recording and glyph ink for
+/// every non-space cell of the shaped/visual string.
+pub(crate) fn text_render_probe(text: &str) -> Result<String, String> {
+    use alloc::format;
+    let w = 160usize;
+    let h = 32usize;
+    let mut comp = Compositor::new(w, h);
+    comp.reset_frame();
+    comp.record_text = true;
+    comp.draw_text(2, 4, text, 0xFFFF_FFFF, w as i32);
+    let expected = text_bidi::display_char_count(text);
+    let span = comp
+        .text_spans
+        .last()
+        .ok_or_else(|| String::from("no text span recorded"))?;
+    if span.w != (expected * GLYPH_WIDTH) as i32 {
+        return Err(format!(
+            "span width {} != {} cells * {}",
+            span.w, expected, GLYPH_WIDTH
+        ));
+    }
+    let display = text_bidi::display_text(text);
+    let mut inked = 0usize;
+    for (i, ch) in display.chars().enumerate() {
+        if ch == ' ' {
+            continue;
+        }
+        let mut cell_ink = 0usize;
+        for py in 0..GLYPH_HEIGHT {
+            for px in 0..GLYPH_WIDTH {
+                let x = 2 + (i * GLYPH_WIDTH + px) as i32;
+                let y = 4 + py as i32;
+                let idx = (y as usize) * w + x as usize;
+                if comp.pixels[idx] != comp.wallpaper[idx] {
+                    cell_ink += 1;
+                }
+            }
+        }
+        if cell_ink == 0 {
+            return Err(format!("no glyph ink in cell {} (U+{:04X})", i, ch as u32));
+        }
+        inked += 1;
+    }
+    Ok(format!(
+        "chars={} cells={} width={} inked={}",
+        text.chars().count(),
+        expected,
+        span.w,
+        inked
+    ))
+}

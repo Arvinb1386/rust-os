@@ -334,7 +334,7 @@ To bump a release, change `version = "X.Y.Z"` in `Cargo.toml` and run `make iso`
 
 ## Known Limitations & Roadmap
 
-- **ASCII-only font:** `src/font.rs` (`DejaVu Sans Mono 10x20`) currently renders ASCII `0x20..=0x7E`; non-ASCII release notes are filtered to ASCII cleanly.
+- **Bitmap font coverage:** `src/font.rs` (`9x18` anti-aliased bitmaps) renders ASCII `0x20..=0x7E` plus Persian/Arabic Presentation Forms-B letters, lam-alef ligatures, ZWNJ-free shaped text, and Persian/Arabic digits (`۰..۹`, `٠..٩`). Other scripts still fall back to `?`; non-ASCII release notes are filtered to ASCII cleanly.
 - **ISO is setup-only:** `build/rust-os-v0.15.0.iso` boots straight into the **Rust OS Setup** installer; to use the desktop you must install to a hard disk (or boot an already-installed disk). Without an installed disk, **Files** / **Editor** fall back to in-memory `RamFS`.
 - **No hardware-validated test suite:** behaviour is verified by building the release kernel; QEMU/VirtualBox runs are still needed to exercise networking, TLS and OTA end to end.
 - **User-space is still minimal:** the scheduler, ring-3 mode, syscalls, ELF64 loader, `exec`/`spawn`/`wait`, file calls and a small Ring-3 shell with six utilities (`sh`, `hello`, `echo`, `cat`, `ls`, `crash`) run from the FAT32 boot volume and are covered by the smoke test; the desktop GUI and apps still run in ring 0, and the shell has no pipes, redirection or quoting yet.

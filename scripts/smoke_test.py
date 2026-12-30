@@ -392,7 +392,7 @@ def analyze(
     if not any("SMOKE: START" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: START' (smoke ISO did not reach the self-test)")
 
-    for name in ("vmm", "task", "shell", "init", "dhcp", "ping", "update_check"):
+    for name in ("vmm", "task", "shell", "init", "text_render", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):

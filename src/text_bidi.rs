@@ -4,10 +4,17 @@
 //! - RTL detection for Persian/Arabic/Hebrew script ranges
 //! - Contextual joining (`Isolated` / `Initial` / `Medial` / `Final`) for all
 //!   Persian and Arabic letters (`پ`, `چ`, `ژ`, `گ`, `ک`, `ی`, ...)
+//! - Lam-alef ligatures (`لا`) and ZWNJ (U+200C) joining breaks
 //! - Visual-order BiDi reordering for mixed Persian + English text.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use unicode_bidi::BidiInfo;
+
+/// Zero-width non-joiner: breaks letter joining and is not drawn.
+pub const ZWNJ: char = '\u{200C}';
+/// Zero-width joiner: forces joining on its side and is not drawn.
+pub const ZWJ: char = '\u{200D}';
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArabicForm {
@@ -69,10 +76,24 @@ fn forms(ch: char) -> Option<(char, char, char, char)> {
         'ن' => ('\u{FEE5}', '\u{FEE6}', '\u{FEE7}', '\u{FEE8}'),
         'و' => ('\u{FEED}', '\u{FEEE}', '\u{FEED}', '\u{FEEE}'),
         'ه' => ('\u{FEE9}', '\u{FEEA}', '\u{FEEB}', '\u{FEEC}'),
-        'ی' | 'ي' => ('\u{FBFC}', '\u{FBFD}', '\u{FBFE}', '\u{FBFF}'),
+        'ی' => ('\u{FBFC}', '\u{FBFD}', '\u{FBFE}', '\u{FBFF}'),
+        'ي' => ('\u{FEF1}', '\u{FEF2}', '\u{FEF3}', '\u{FEF4}'),
+        'ى' => ('\u{FEEF}', '\u{FEF0}', '\u{FEEF}', '\u{FEF0}'),
         'ة' => ('\u{FE93}', '\u{FE94}', '\u{FE93}', '\u{FE94}'),
         'ئ' => ('\u{FE89}', '\u{FE8A}', '\u{FE8B}', '\u{FE8C}'),
         'ؤ' => ('\u{FE85}', '\u{FE86}', '\u{FE85}', '\u{FE86}'),
+        'ء' => ('\u{FE80}', '\u{FE80}', '\u{FE80}', '\u{FE80}'),
+        _ => return None,
+    })
+}
+
+/// Returns the isolated/final lam-alef ligature for a following alef variant.
+fn lam_alef_ligature(alef: char) -> Option<(char, char)> {
+    Some(match alef {
+        'آ' => ('\u{FEF5}', '\u{FEF6}'),
+        'أ' => ('\u{FEF7}', '\u{FEF8}'),
+        'إ' => ('\u{FEF9}', '\u{FEFA}'),
+        'ا' => ('\u{FEFB}', '\u{FEFC}'),
         _ => return None,
     })
 }
@@ -83,11 +104,30 @@ fn joins_forward(ch: char) -> bool {
     forms(ch).is_some_and(|(iso, fin, ini, med)| ini != iso || med != fin)
 }
 
+fn prev_joins(prev: Option<char>) -> bool {
+    match prev {
+        Some(ZWJ) => true,
+        Some(ch) => joins_forward(ch),
+        None => false,
+    }
+}
+
+fn next_joins(ch: char, next: Option<char>) -> bool {
+    if !joins_forward(ch) {
+        return false;
+    }
+    match next {
+        Some(ZWJ) => true,
+        Some(n) => forms(n).is_some(),
+        None => false,
+    }
+}
+
 /// Computes the contextual joining form of `ch` given its logical neighbors.
 pub fn arabic_form(ch: char, prev: Option<char>, next: Option<char>) -> ArabicForm {
-    let prev_joins = prev.is_some_and(joins_forward);
-    let next_joins = next.is_some_and(|n| forms(n).is_some()) && joins_forward(ch);
-    match (prev_joins, next_joins) {
+    let pj = prev_joins(prev);
+    let nj = next_joins(ch, next);
+    match (pj, nj) {
         (true, true) => ArabicForm::Medial,
         (true, false) => ArabicForm::Final,
         (false, true) => ArabicForm::Initial,
@@ -96,17 +136,33 @@ pub fn arabic_form(ch: char, prev: Option<char>, next: Option<char>) -> ArabicFo
 }
 
 /// Applies contextual Persian/Arabic presentation forms to a logical string.
+/// ZWNJ/ZWJ are consumed after breaking/forcing joins so they take no space.
 pub fn shape_persian(input: &str) -> String {
     if !contains_rtl(input) {
         return String::from(input);
     }
-    let chars: alloc::vec::Vec<char> = input.chars().collect();
+    let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
-    for i in 0..chars.len() {
+    let mut i = 0;
+    while i < chars.len() {
         let ch = chars[i];
+        if ch == ZWNJ || ch == ZWJ {
+            i += 1;
+            continue;
+        }
+        if ch == 'ل' {
+            if let Some(&next) = chars.get(i + 1) {
+                if let Some((iso, fin)) = lam_alef_ligature(next) {
+                    let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+                    out.push(if prev_joins(prev) { fin } else { iso });
+                    i += 2;
+                    continue;
+                }
+            }
+        }
         if let Some((iso, fin, ini, med)) = forms(ch) {
             let prev = if i > 0 { Some(chars[i - 1]) } else { None };
-            let next = if i + 1 < chars.len() { Some(chars[i + 1]) } else { None };
+            let next = chars.get(i + 1).copied();
             let shaped = match arabic_form(ch, prev, next) {
                 ArabicForm::Isolated => iso,
                 ArabicForm::Final => fin,
@@ -117,12 +173,12 @@ pub fn shape_persian(input: &str) -> String {
         } else {
             out.push(ch);
         }
+        i += 1;
     }
     out
 }
 
 /// Converts a logical string (Persian + English mixed) into visual order using `unicode-bidi`.
-#[allow(dead_code)]
 pub fn visual_reorder(input: &str) -> String {
     if !contains_rtl(input) {
         return String::from(input);
@@ -137,11 +193,67 @@ pub fn visual_reorder(input: &str) -> String {
     out
 }
 
-/// Runs a tiny deterministic self-check of BiDi detection and Persian shaping.
+/// Returns the characters in the order the renderer draws them (shaped + BiDi reordered).
+pub fn display_text(input: &str) -> String {
+    visual_reorder(input)
+}
+
+/// Number of fixed-width glyph cells `input` occupies when drawn.
+pub fn display_char_count(input: &str) -> usize {
+    if contains_rtl(input) {
+        visual_reorder(input).chars().count()
+    } else {
+        input.chars().count()
+    }
+}
+
+/// Every glyph codepoint the shaper can produce plus the Persian/Arabic digits
+/// and punctuation the GUI draws directly.
+pub fn required_glyph_chars() -> Vec<char> {
+    const LETTERS: &str = "اآأإبپتثجچحخدذرزژسشصضطظعغفقکگلمنوهیيىةئؤء";
+    const EXTRA: &[char] = &[
+        '\u{FEF5}', '\u{FEF6}', '\u{FEF7}', '\u{FEF8}', '\u{FEF9}', '\u{FEFA}',
+        '\u{FEFB}', '\u{FEFC}', '\u{060C}', '\u{061B}', '\u{061F}', '\u{066A}',
+        '\u{066B}', '\u{066C}',
+    ];
+    let mut out: Vec<char> = Vec::new();
+    for ch in LETTERS.chars() {
+        if let Some((iso, fin, ini, med)) = forms(ch) {
+            for c in [iso, fin, ini, med] {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    for c in (0x06F0..=0x06F9).chain(0x0660..=0x0669) {
+        if let Some(ch) = char::from_u32(c) {
+            out.push(ch);
+        }
+    }
+    for &c in EXTRA {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Runs a deterministic self-check of BiDi detection, shaping, ZWNJ/lam-alef
+/// handling and bitmap glyph coverage for every form the shaper can emit.
 pub fn self_check() -> bool {
     let ok_rtl = contains_rtl("سلام Allin OS") && !contains_rtl("Allin OS");
     let shaped = shape_persian("سلام");
-    let ok_shape = shaped.chars().count() == 4 && shaped != "سلام";
+    // سلام shapes to initial س + lam-alef ligature + final م = 3 glyph cells.
+    let ok_shape = shaped.chars().count() == 3 && shaped != "سلام";
+    let ok_lam = shape_persian("لا").chars().count() == 1;
+    let ok_zwnj = {
+        let s = shape_persian("می\u{200C}روم");
+        !s.contains(ZWNJ) && s.chars().count() == 5
+    };
+    let ok_coverage = required_glyph_chars()
+        .into_iter()
+        .all(crate::font::has_glyph);
     let reordered = visual_reorder("سلام OS");
-    ok_rtl && ok_shape && reordered.contains("OS")
+    ok_rtl && ok_shape && ok_lam && ok_zwnj && ok_coverage && reordered.contains("OS")
 }

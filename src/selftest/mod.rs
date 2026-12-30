@@ -18,6 +18,7 @@ mod mem_stress;
 mod pe;
 mod storage;
 mod sync_smp;
+mod text_render;
 mod win32;
 mod win_abi;
 
@@ -1488,6 +1489,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     run_shell(&mut t);
     run_init(&mut t);
     run_js_engine(&mut t);
+    text_render::run_text_render(&mut t);
 
     if let Some(lease) = run_dhcp(&mut t) {
         let target = cfg.ping_target.unwrap_or(lease.gateway);
