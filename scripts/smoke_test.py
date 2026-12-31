@@ -38,7 +38,7 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
 SMOKE_HELLO_TEXT = "HELLO:FROM:FAT32\n"
@@ -397,6 +397,8 @@ def analyze(
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
+    if expect_download and not any("SMOKE: socket PASS" in ln for ln in smoke_lines):
+        problems.append("missing 'SMOKE: socket PASS' (ring-3 socket check against the local server)")
     if not any("SMOKE: js PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: js PASS' (built-in JavaScript engine check)")
     if expect_browser and not any("SMOKE: browser PASS" in ln for ln in smoke_lines):
@@ -459,6 +461,8 @@ def main() -> int:
             manifest_url = args.manifest_url
 
         smoke_cmdline = f"smoke=1 smoke_manifest={manifest_url}"
+        if expect_download:
+            smoke_cmdline += f" smoke_net=http://10.0.2.2:{port}/net.txt"
         if args.browser_url:
             smoke_cmdline += f" smoke_browser={args.browser_url}"
         if args.js_test:

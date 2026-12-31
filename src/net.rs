@@ -1,32 +1,44 @@
-//! Non-blocking zero-dependency network stack over the unified NIC manager:
-//! Ethernet II, ARP, IPv4, ICMP (ping), UDP, DHCP client, DNS resolver, and TCP HTTP/1.0 GET.
+//! smoltcp-backed TCP/IP stack over the unified NIC manager.
 //!
-//! All interactive operations (`DhcpJob`, `PingJob`, `HttpJob`) advance via `.step()`
-//! so the GUI remains 100% responsive with animated spinners and progress bars.
+//! One owner for the NIC hardware: a [`phy::Device`] built on `crate::nic`.
+//! smoltcp provides Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP/DNS; this module wraps it
+//! in:
+//!   * non-blocking jobs used by the GUI, OTA updater and browser
+//!     ([`DhcpJob`], [`PingJob`], [`HttpJob`]),
+//!   * an application socket table backing the ring-3 socket syscalls
+//!     (`socket`/`bind`/`connect`/`listen`/`accept`/`send`/`recv`/`sendto`/
+//!     `recvfrom`/`shutdown`).
+//!
+//! TLS stays in `crate::tls` (rustls) and is fed plaintext over the smoltcp TCP
+//! socket by `HttpJob`.
 
-use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::{dhcpv4, dns, icmp, tcp, udp};
+use smoltcp::time::Instant;
+use smoltcp::wire::{
+    EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint,
+    Ipv4Address, Ipv4Cidr,
+};
 
 use crate::interrupts::{TIMER_HZ, ticks};
 use crate::{nic, serial, tls, version};
 
-const ETHERTYPE_ARP: u16 = 0x0806;
-const ETHERTYPE_IPV4: u16 = 0x0800;
-
-const IP_PROTO_ICMP: u8 = 1;
-const IP_PROTO_TCP: u8 = 6;
-const IP_PROTO_UDP: u8 = 17;
-
-const BROADCAST_MAC: [u8; 6] = [0xFF; 6];
 const MAX_HTTP_BODY: usize = 16 * 1024 * 1024;
-const MAX_RX_QUEUE: usize = 128;
 
-static NEXT_IP_ID: AtomicU16 = AtomicU16::new(1);
+/// Application socket table capacity shared by all ring-3 tasks.
+pub const MAX_APP_SOCKETS: usize = 16;
+
+/// Address-family / socket-type constants exposed to ring 3.
+pub const AF_INET: u64 = 2;
+pub const SOCK_STREAM: u64 = 1;
+pub const SOCK_DGRAM: u64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetConfig {
@@ -59,33 +71,213 @@ pub struct HttpResponse {
     pub url: String,
 }
 
+pub enum JobPoll<T> {
+    Pending(String),
+    Done(Result<T, String>),
+}
+
+// --- smoltcp phy::Device over src/nic.rs ------------------------------------
+
+struct NicDevice;
+
+struct NicRxToken(Vec<u8>);
+struct NicTxToken;
+
+impl RxToken for NicRxToken {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl TxToken for NicTxToken {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut frame = vec![0u8; len];
+        let r = f(&mut frame);
+        nic::send_frame(&frame);
+        r
+    }
+}
+
+impl Device for NicDevice {
+    type RxToken<'a> = NicRxToken;
+    type TxToken<'a> = NicTxToken;
+
+    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        nic::recv_frame().map(|frame| (NicRxToken(frame), NicTxToken))
+    }
+
+    fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
+        Some(NicTxToken)
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ethernet;
+        caps.max_transmission_unit = 1500;
+        caps.max_burst_size = Some(8);
+        caps
+    }
+}
+
+fn now() -> Instant {
+    let ms = ticks().saturating_mul(1000 / TIMER_HZ);
+    Instant::from_millis(ms as i64)
+}
+
+// --- Stack state -------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SockKind {
+    Tcp,
+    Udp,
+}
+
+struct AppSocket {
+    owner: u32,
+    kind: SockKind,
+    handle: SocketHandle,
+    local_ip: Option<Ipv4Address>,
+    local_port: u16,
+    peer: Option<IpEndpoint>,
+    listening: bool,
+    shut_rd: bool,
+    shut_wr: bool,
+}
+
 struct NetState {
-    config: NetConfig,
-    arp_cache: [([u8; 4], [u8; 6], bool); 16],
-    arp_next: usize,
-    ephemeral_port: u16,
-    ping_seq: u16,
-    dhcp_rx: VecDeque<Vec<u8>>,
-    icmp_rx: VecDeque<Vec<u8>>,
-    dns_rx: VecDeque<Vec<u8>>,
-    tcp_rx: VecDeque<Vec<u8>>,
-    /// Persistent cookies as (domain, name, value); sent on later requests.
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    dhcp_handle: SocketHandle,
+    dns_handle: SocketHandle,
+    icmp_handle: SocketHandle,
+    cfg: NetConfig,
+    next_port: u16,
+    next_ping_seq: u16,
+    ping_ident: u16,
+    app_sockets: Vec<Option<AppSocket>>,
     cookies: Vec<(String, String, String)>,
 }
 
 impl NetState {
-    const fn new() -> Self {
+    fn new() -> Self {
+        let status = nic::info();
+        let mac = status.mac;
+        let mut iface_cfg =
+            IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
+        iface_cfg.random_seed = 0x5255_5354_0000_0000 ^ ticks();
+        let mut device = NicDevice;
+        let iface = Interface::new(iface_cfg, &mut device, now());
+        let mut sockets: SocketSet<'static> = SocketSet::new(Vec::new());
+        let dhcp_handle = sockets.add(dhcpv4::Socket::new());
+        let dns_queries: Vec<Option<dns::DnsQuery>> = Vec::new();
+        let dns_handle = sockets.add(dns::Socket::new(&[], dns_queries));
+        let icmp_rx = icmp::PacketBuffer::new(
+            vec![icmp::PacketMetadata::EMPTY; 8],
+            vec![0u8; 2048],
+        );
+        let icmp_tx = icmp::PacketBuffer::new(
+            vec![icmp::PacketMetadata::EMPTY; 8],
+            vec![0u8; 2048],
+        );
+        let icmp_handle = sockets.add(icmp::Socket::new(icmp_rx, icmp_tx));
+        let _ = sockets
+            .get_mut::<icmp::Socket>(icmp_handle)
+            .bind(icmp::Endpoint::Ident(0x1337));
         Self {
-            config: NetConfig::empty(),
-            arp_cache: [([0; 4], [0; 6], false); 16],
-            arp_next: 0,
-            ephemeral_port: 49152,
-            ping_seq: 1,
-            dhcp_rx: VecDeque::new(),
-            icmp_rx: VecDeque::new(),
-            dns_rx: VecDeque::new(),
-            tcp_rx: VecDeque::new(),
+            iface,
+            sockets,
+            dhcp_handle,
+            dns_handle,
+            icmp_handle,
+            cfg: NetConfig::empty(),
+            next_port: 49152,
+            next_ping_seq: 1,
+            ping_ident: 0x1337,
+            app_sockets: Vec::new(),
             cookies: Vec::new(),
+        }
+    }
+
+    fn alloc_port(&mut self) -> u16 {
+        let p = self.next_port;
+        self.next_port = if p >= 65000 { 49152 } else { p + 1 };
+        p
+    }
+
+    fn poll_net(&mut self) {
+        let ts = now();
+        self.iface.poll(ts, &mut NicDevice, &mut self.sockets);
+        self.handle_dhcp_event();
+    }
+
+    fn handle_dhcp_event(&mut self) {
+        enum Ev {
+            Configured {
+                cidr: Ipv4Cidr,
+                router: Option<Ipv4Address>,
+                dns: Vec<IpAddress>,
+                server: Ipv4Address,
+            },
+            Deconfigured,
+        }
+        let ev = {
+            let sock = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp_handle);
+            match sock.poll() {
+                Some(dhcpv4::Event::Configured(cfg)) => Some(Ev::Configured {
+                    cidr: cfg.address,
+                    router: cfg.router,
+                    dns: cfg
+                        .dns_servers
+                        .iter()
+                        .map(|a| IpAddress::Ipv4(*a))
+                        .collect(),
+                    server: cfg.server.address,
+                }),
+                Some(dhcpv4::Event::Deconfigured) => Some(Ev::Deconfigured),
+                None => None,
+            }
+        };
+        match ev {
+            Some(Ev::Configured { cidr, router, dns, server }) => {
+                let ip = cidr.address().octets();
+                let netmask = prefix_to_mask(cidr.prefix_len());
+                let gateway = router.map(|r| r.octets()).unwrap_or([0; 4]);
+                let dns_ip = dns
+                    .first()
+                    .and_then(|a| match a {
+                        IpAddress::Ipv4(v) => Some(v.octets()),
+                        _ => None,
+                    })
+                    .unwrap_or([0; 4]);
+                self.cfg = NetConfig {
+                    dhcp_ok: true,
+                    ip,
+                    netmask,
+                    gateway,
+                    dns: dns_ip,
+                    server_ip: server.octets(),
+                };
+                self.iface.update_ip_addrs(|addrs| {
+                    addrs.clear();
+                    let _ = addrs.push(IpCidr::Ipv4(cidr));
+                });
+                if let Some(gw) = router {
+                    let _ = self.iface.routes_mut().add_default_ipv4_route(gw);
+                }
+                let dns_sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
+                dns_sock.update_servers(&dns);
+                serial::_print(format_args!(
+                    "[ OK ] DHCP lease (smoltcp): IP={} GW={} DNS={}\n",
+                    format_ip(ip),
+                    format_ip(gateway),
+                    format_ip(dns_ip)
+                ));
+            }
+            Some(Ev::Deconfigured) => {
+                self.cfg.dhcp_ok = false;
+                self.iface.update_ip_addrs(|addrs| addrs.clear());
+            }
+            None => {}
         }
     }
 
@@ -93,14 +285,19 @@ impl NetState {
         if domain.is_empty() || name.is_empty() {
             return;
         }
-        if let Some(slot) = self.cookies.iter_mut().find(|(d, n, _)| d == domain && n == name) {
+        if let Some(slot) = self
+            .cookies
+            .iter_mut()
+            .find(|(d, n, _)| d == domain && n == name)
+        {
             slot.2 = String::from(value);
             return;
         }
         if self.cookies.len() >= 96 {
             self.cookies.remove(0);
         }
-        self.cookies.push((String::from(domain), String::from(name), String::from(value)));
+        self.cookies
+            .push((String::from(domain), String::from(name), String::from(value)));
     }
 
     fn cookies_for(&self, host: &str) -> String {
@@ -117,37 +314,20 @@ impl NetState {
         }
         out
     }
+}
 
-    fn set_arp(&mut self, ip: [u8; 4], mac: [u8; 6]) {
-        for entry in &mut self.arp_cache {
-            if entry.2 && entry.0 == ip {
-                entry.1 = mac;
-                return;
-            }
-        }
-        self.arp_cache[self.arp_next] = (ip, mac, true);
-        self.arp_next = (self.arp_next + 1) % self.arp_cache.len();
+fn prefix_to_mask(prefix: u8) -> [u8; 4] {
+    let mut mask = [0u8; 4];
+    for (i, b) in mask.iter_mut().enumerate() {
+        let bits = (prefix as i32 - (i as i32) * 8).clamp(0, 8) as u8;
+        *b = if bits == 0 { 0 } else { (!0u8) << (8 - bits) };
     }
-
-    fn lookup_arp(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
-        for entry in &self.arp_cache {
-            if entry.2 && entry.0 == ip {
-                return Some(entry.1);
-            }
-        }
-        None
-    }
-
-    fn next_port(&mut self) -> u16 {
-        let p = self.ephemeral_port;
-        self.ephemeral_port = if p >= 65000 { 49152 } else { p + 1 };
-        p
-    }
+    mask
 }
 
 struct NetLock {
     locked: AtomicBool,
-    data: UnsafeCell<NetState>,
+    data: core::cell::UnsafeCell<Option<NetState>>,
 }
 
 unsafe impl Sync for NetLock {}
@@ -156,11 +336,11 @@ impl NetLock {
     const fn new() -> Self {
         Self {
             locked: AtomicBool::new(false),
-            data: UnsafeCell::new(NetState::new()),
+            data: core::cell::UnsafeCell::new(None),
         }
     }
 
-    fn with<R>(&self, f: impl FnOnce(&mut NetState) -> R) -> R {
+    fn with<R>(&self, f: impl FnOnce(&mut Option<NetState>) -> R) -> R {
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -172,12 +352,25 @@ impl NetLock {
         self.locked.store(false, Ordering::Release);
         r
     }
+
+    /// Runs `f` with an initialized stack; returns None when no NIC is present.
+    fn ensure<R>(&self, f: impl FnOnce(&mut NetState) -> R) -> Option<R> {
+        self.with(|slot| {
+            if slot.is_none() {
+                if !nic::info().present {
+                    return None;
+                }
+                *slot = Some(NetState::new());
+            }
+            slot.as_mut().map(f)
+        })
+    }
 }
 
 static NET: NetLock = NetLock::new();
 
 pub fn config() -> NetConfig {
-    NET.with(|s| s.config)
+    NET.with(|slot| slot.as_ref().map(|s| s.cfg).unwrap_or(NetConfig::empty()))
 }
 
 pub fn format_ip(ip: [u8; 4]) -> String {
@@ -189,6 +382,27 @@ pub fn format_mac(mac: [u8; 6]) -> String {
         "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
     )
+}
+
+pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut parts = s.split('.');
+    let a = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    let c = parts.next()?.parse::<u8>().ok()?;
+    let d = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([a, b, c, d])
+}
+
+/// Pumps the smoltcp interface (ingress + egress + timers) and handles DHCP events.
+pub fn poll() {
+    let _ = NET.ensure(|s| s.poll_net());
+}
+
+fn ipv4_from_bytes(b: [u8; 4]) -> Ipv4Address {
+    Ipv4Address::new(b[0], b[1], b[2], b[3])
 }
 
 fn internet_checksum(data: &[u8]) -> u16 {
@@ -207,433 +421,9 @@ fn internet_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn tcp_udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, segment: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-    sum += u16::from_be_bytes([src_ip[0], src_ip[1]]) as u32;
-    sum += u16::from_be_bytes([src_ip[2], src_ip[3]]) as u32;
-    sum += u16::from_be_bytes([dst_ip[0], dst_ip[1]]) as u32;
-    sum += u16::from_be_bytes([dst_ip[2], dst_ip[3]]) as u32;
-    sum += proto as u32;
-    sum += segment.len() as u32;
-
-    let mut i = 0;
-    while i + 1 < segment.len() {
-        sum += u16::from_be_bytes([segment[i], segment[i + 1]]) as u32;
-        i += 2;
-    }
-    if i < segment.len() {
-        sum += (segment[i] as u32) << 8;
-    }
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    !(sum as u16)
-}
-
-fn send_eth(dst_mac: [u8; 6], ethertype: u16, payload: &[u8]) -> bool {
-    let src_mac = nic::mac_addr();
-    let mut frame = Vec::with_capacity(14 + payload.len().max(46));
-    frame.extend_from_slice(&dst_mac);
-    frame.extend_from_slice(&src_mac);
-    frame.extend_from_slice(&ethertype.to_be_bytes());
-    frame.extend_from_slice(payload);
-    while frame.len() < 60 {
-        frame.push(0);
-    }
-    nic::send_frame(&frame)
-}
-
-fn send_arp_reply(dst_mac: [u8; 6], dst_ip: [u8; 4], my_ip: [u8; 4]) {
-    let my_mac = nic::mac_addr();
-    let mut pkt = [0u8; 28];
-    pkt[0..2].copy_from_slice(&1u16.to_be_bytes());
-    pkt[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
-    pkt[4] = 6;
-    pkt[5] = 4;
-    pkt[6..8].copy_from_slice(&2u16.to_be_bytes());
-    pkt[8..14].copy_from_slice(&my_mac);
-    pkt[14..18].copy_from_slice(&my_ip);
-    pkt[18..24].copy_from_slice(&dst_mac);
-    pkt[24..28].copy_from_slice(&dst_ip);
-    send_eth(dst_mac, ETHERTYPE_ARP, &pkt);
-}
-
-fn send_arp_request(target_ip: [u8; 4], my_ip: [u8; 4]) {
-    let my_mac = nic::mac_addr();
-    let mut pkt = [0u8; 28];
-    pkt[0..2].copy_from_slice(&1u16.to_be_bytes());
-    pkt[2..4].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
-    pkt[4] = 6;
-    pkt[5] = 4;
-    pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
-    pkt[8..14].copy_from_slice(&my_mac);
-    pkt[14..18].copy_from_slice(&my_ip);
-    pkt[18..24].copy_from_slice(&[0; 6]);
-    pkt[24..28].copy_from_slice(&target_ip);
-    send_eth(BROADCAST_MAC, ETHERTYPE_ARP, &pkt);
-}
-
-fn build_ipv4_packet(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, payload: &[u8]) -> Vec<u8> {
-    let total_len = (20 + payload.len()) as u16;
-    let mut pkt = Vec::with_capacity(total_len as usize);
-    pkt.push(0x45);
-    pkt.push(0x00);
-    pkt.extend_from_slice(&total_len.to_be_bytes());
-    let ip_id = NEXT_IP_ID.fetch_add(1, Ordering::Relaxed);
-    pkt.extend_from_slice(&ip_id.to_be_bytes());
-    pkt.extend_from_slice(&0x4000u16.to_be_bytes());
-    pkt.push(64);
-    pkt.push(proto);
-    pkt.extend_from_slice(&[0, 0]);
-    pkt.extend_from_slice(&src_ip);
-    pkt.extend_from_slice(&dst_ip);
-    let csum = internet_checksum(&pkt[0..20]);
-    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
-    pkt.extend_from_slice(payload);
-    pkt
-}
-
-fn send_udp_raw(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    dst_mac: [u8; 6],
-    src_port: u16,
-    dst_port: u16,
-    data: &[u8],
-) -> bool {
-    let udp_len = (8 + data.len()) as u16;
-    let mut udp = Vec::with_capacity(udp_len as usize);
-    udp.extend_from_slice(&src_port.to_be_bytes());
-    udp.extend_from_slice(&dst_port.to_be_bytes());
-    udp.extend_from_slice(&udp_len.to_be_bytes());
-    udp.extend_from_slice(&[0, 0]);
-    udp.extend_from_slice(data);
-    let csum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_UDP, &udp);
-    udp[6..8].copy_from_slice(&csum.to_be_bytes());
-    let ip_pkt = build_ipv4_packet(src_ip, dst_ip, IP_PROTO_UDP, &udp);
-    send_eth(dst_mac, ETHERTYPE_IPV4, &ip_pkt)
-}
-
-fn push_bounded(q: &mut VecDeque<Vec<u8>>, frame: Vec<u8>) {
-    if q.len() >= MAX_RX_QUEUE {
-        q.pop_front();
-    }
-    q.push_back(frame);
-}
-
-/// True when host is domain itself or a subdomain of it.
-fn domain_matches(host: &str, domain: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
-    if domain.is_empty() {
-        return false;
-    }
-    if host == domain {
-        return true;
-    }
-    host.len() > domain.len()
-        && host.ends_with(domain.as_str())
-        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
-}
-
-/// Saves every Set-Cookie header of a response under the request host
-/// (or the cookie's own Domain attribute when it is a suffix of the host).
-fn store_set_cookies(host: &str, header_str: &str) {
-    let mut parsed: Vec<(String, String, String)> = Vec::new();
-    for line in header_str.lines().skip(1) {
-        let Some((k, v)) = line.split_once(':') else { continue };
-        if !k.trim().eq_ignore_ascii_case("set-cookie") {
-            continue;
-        }
-        let mut parts = v.trim().split(';');
-        let Some(pair) = parts.next() else { continue };
-        let Some((name, value)) = pair.split_once('=') else { continue };
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let mut domain = String::from(host);
-        for attr in parts {
-            if let Some((ak, av)) = attr.trim().split_once('=') {
-                if ak.trim().eq_ignore_ascii_case("domain") {
-                    let d = av.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if !d.is_empty() && domain_matches(host, &d) {
-                        domain = d;
-                    }
-                }
-            }
-        }
-        parsed.push((domain, String::from(name), String::from(value.trim())));
-    }
-    if parsed.is_empty() {
-        return;
-    }
-    NET.with(|s| {
-        for (domain, name, value) in parsed {
-            s.set_cookie(&domain, &name, &value);
-        }
-    });
-}
-
-fn cookies_for_host(host: &str) -> String {
-    NET.with(|s| s.cookies_for(host))
-}
-
-fn dispatch_frame(frame: Vec<u8>) {
-    if frame.len() < 14 {
-        return;
-    }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    let payload = &frame[14..];
-
-    if ethertype == ETHERTYPE_ARP && payload.len() >= 28 {
-        let op = u16::from_be_bytes([payload[6], payload[7]]);
-        let mut sender_mac = [0u8; 6];
-        let mut sender_ip = [0u8; 4];
-        let mut target_ip = [0u8; 4];
-        sender_mac.copy_from_slice(&payload[8..14]);
-        sender_ip.copy_from_slice(&payload[14..18]);
-        target_ip.copy_from_slice(&payload[24..28]);
-
-        let my_ip = NET.with(|s| {
-            s.set_arp(sender_ip, sender_mac);
-            s.config.ip
-        });
-        if op == 1 && my_ip != [0; 4] && target_ip == my_ip {
-            send_arp_reply(sender_mac, sender_ip, my_ip);
-        }
-    } else if ethertype == ETHERTYPE_IPV4 && payload.len() >= 20 {
-        let ihl = ((payload[0] & 0x0F) as usize) * 4;
-        if ihl < 20 || payload.len() < ihl {
-            return;
-        }
-        let proto = payload[9];
-        let mut src_ip = [0u8; 4];
-        let mut dst_ip = [0u8; 4];
-        src_ip.copy_from_slice(&payload[12..16]);
-        dst_ip.copy_from_slice(&payload[16..20]);
-        let mut src_mac = [0u8; 6];
-        src_mac.copy_from_slice(&frame[6..12]);
-        let my_ip = NET.with(|s| {
-            s.set_arp(src_ip, src_mac);
-            s.config.ip
-        });
-
-        match proto {
-            IP_PROTO_ICMP => {
-                // Respect the IPv4 total length (strips Ethernet padding) and ignore fragments.
-                let total_len = u16::from_be_bytes([payload[2], payload[3]]) as usize;
-                let frag = u16::from_be_bytes([payload[6], payload[7]]);
-                if (frag & 0x3FFF) != 0 || total_len < ihl + 8 || total_len > payload.len() {
-                    return;
-                }
-                let icmp = &payload[ihl..total_len];
-                if icmp[0] == 8 && dst_ip == my_ip && my_ip != [0; 4] {
-                    let mut reply = Vec::from(icmp);
-                    reply[0] = 0;
-                    reply[2] = 0;
-                    reply[3] = 0;
-                    let csum = internet_checksum(&reply);
-                    reply[2..4].copy_from_slice(&csum.to_be_bytes());
-                    let ip_pkt = build_ipv4_packet(my_ip, src_ip, IP_PROTO_ICMP, &reply);
-                    send_eth(src_mac, ETHERTYPE_IPV4, &ip_pkt);
-                } else if icmp[0] == 0 {
-                    NET.with(|s| push_bounded(&mut s.icmp_rx, frame));
-                }
-            }
-            IP_PROTO_UDP if payload.len() >= ihl + 8 => {
-                let udp = &payload[ihl..];
-                let dport = u16::from_be_bytes([udp[2], udp[3]]);
-                if dport == 68 {
-                    NET.with(|s| push_bounded(&mut s.dhcp_rx, frame));
-                } else {
-                    NET.with(|s| push_bounded(&mut s.dns_rx, frame));
-                }
-            }
-            IP_PROTO_TCP if payload.len() >= ihl + 20 => {
-                NET.with(|s| push_bounded(&mut s.tcp_rx, frame));
-            }
-            _ => {}
-        }
-    }
-}
-
-fn pump_rx(max_frames: usize) {
-    for _ in 0..max_frames {
-        let Some(frame) = nic::recv_frame() else {
-            break;
-        };
-        dispatch_frame(frame);
-    }
-}
-
-fn pop_dhcp_frame() -> Option<Vec<u8>> {
-    NET.with(|s| s.dhcp_rx.pop_front())
-}
-
-fn pop_icmp_frame() -> Option<Vec<u8>> {
-    NET.with(|s| s.icmp_rx.pop_front())
-}
-
-fn pop_dns_frame() -> Option<Vec<u8>> {
-    NET.with(|s| s.dns_rx.pop_front())
-}
-
-fn pop_tcp_frame() -> Option<Vec<u8>> {
-    NET.with(|s| s.tcp_rx.pop_front())
-}
-
-pub fn poll() {
-    pump_rx(16);
-}
-
-fn next_hop(dst_ip: [u8; 4], cfg: NetConfig) -> [u8; 4] {
-    for i in 0..4 {
-        if (dst_ip[i] & cfg.netmask[i]) != (cfg.ip[i] & cfg.netmask[i]) {
-            return cfg.gateway;
-        }
-    }
-    dst_ip
-}
-
-pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
-    let mut parts = s.split('.');
-    let a = parts.next()?.parse::<u8>().ok()?;
-    let b = parts.next()?.parse::<u8>().ok()?;
-    let c = parts.next()?.parse::<u8>().ok()?;
-    let d = parts.next()?.parse::<u8>().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some([a, b, c, d])
-}
-
-// --- DHCP Packet Helpers ---
-fn build_dhcp_packet(
-    xid: u32,
-    mac: [u8; 6],
-    msg_type: u8,
-    req_ip: Option<[u8; 4]>,
-    server_ip: Option<[u8; 4]>,
-) -> Vec<u8> {
-    let mut pkt = vec![0u8; 240];
-    pkt[0] = 1;
-    pkt[1] = 1;
-    pkt[2] = 6;
-    pkt[4..8].copy_from_slice(&xid.to_be_bytes());
-    pkt[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
-    pkt[28..34].copy_from_slice(&mac);
-    pkt[236..240].copy_from_slice(&[99, 130, 83, 99]);
-
-    pkt.extend_from_slice(&[53, 1, msg_type]);
-    if let Some(ip) = req_ip {
-        pkt.extend_from_slice(&[50, 4]);
-        pkt.extend_from_slice(&ip);
-    }
-    if let Some(sip) = server_ip {
-        pkt.extend_from_slice(&[54, 4]);
-        pkt.extend_from_slice(&sip);
-    }
-    pkt.extend_from_slice(&[55, 3, 1, 3, 6]);
-    pkt.push(255);
-    pkt
-}
-
-struct DhcpReply {
-    msg_type: u8,
-    yiaddr: [u8; 4],
-    subnet: [u8; 4],
-    gateway: [u8; 4],
-    dns: [u8; 4],
-    server_id: [u8; 4],
-}
-
-fn parse_dhcp_reply(frame: &[u8], expected_xid: u32) -> Option<DhcpReply> {
-    if frame.len() < 14 + 20 + 8 + 240 {
-        return None;
-    }
-    if u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV4 {
-        return None;
-    }
-    let ip = &frame[14..];
-    let ihl = ((ip[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || ip[9] != IP_PROTO_UDP || ip.len() < ihl + 8 + 240 {
-        return None;
-    }
-    let udp = &ip[ihl..];
-    if u16::from_be_bytes([udp[2], udp[3]]) != 68 {
-        return None;
-    }
-    let dhcp = &udp[8..];
-    if dhcp[0] != 2 || u32::from_be_bytes([dhcp[4], dhcp[5], dhcp[6], dhcp[7]]) != expected_xid {
-        return None;
-    }
-    if dhcp[236..240] != [99, 130, 83, 99] {
-        return None;
-    }
-
-    let mut yiaddr = [0u8; 4];
-    yiaddr.copy_from_slice(&dhcp[16..20]);
-    let mut reply = DhcpReply {
-        msg_type: 0,
-        yiaddr,
-        // Zero means "option absent"; the caller falls back to OFFER values / classful default.
-        subnet: [0; 4],
-        gateway: [0; 4],
-        dns: [0; 4],
-        server_id: [0; 4],
-    };
-
-    let mut i = 240;
-    while i < dhcp.len() {
-        let opt = dhcp[i];
-        if opt == 255 {
-            break;
-        }
-        if opt == 0 {
-            i += 1;
-            continue;
-        }
-        if i + 1 >= dhcp.len() {
-            break;
-        }
-        let len = dhcp[i + 1] as usize;
-        if i + 2 + len > dhcp.len() {
-            break;
-        }
-        let val = &dhcp[i + 2..i + 2 + len];
-        match opt {
-            53 if len >= 1 => reply.msg_type = val[0],
-            1 if len >= 4 => reply.subnet.copy_from_slice(&val[0..4]),
-            3 if len >= 4 => reply.gateway.copy_from_slice(&val[0..4]),
-            6 if len >= 4 => reply.dns.copy_from_slice(&val[0..4]),
-            54 if len >= 4 => reply.server_id.copy_from_slice(&val[0..4]),
-            _ => {}
-        }
-        i += 2 + len;
-    }
-    Some(reply)
-}
-
-// --- Non-Blocking DHCP Job ---
-pub enum JobPoll<T> {
-    Pending(String),
-    Done(Result<T, String>),
-}
-
-enum DhcpPhase {
-    WaitOffer,
-    WaitAck {
-        offer_net: [u8; 4],
-        offer_gw: [u8; 4],
-        offer_dns: [u8; 4],
-        offer_srv: [u8; 4],
-    },
-}
+// --- DHCP job ----------------------------------------------------------------
 
 pub struct DhcpJob {
-    xid: u32,
-    phase: DhcpPhase,
     started_at: u64,
     timeout: u64,
 }
@@ -643,324 +433,134 @@ impl DhcpJob {
         if !nic::info().present {
             return Err("No supported NIC found");
         }
-        let mac = nic::mac_addr();
-        let xid = 0x5255_5354u32 ^ (ticks() as u32);
-        let discover = build_dhcp_packet(xid, mac, 1, None, None);
-        send_udp_raw([0, 0, 0, 0], [255, 255, 255, 255], BROADCAST_MAC, 68, 67, &discover);
+        if NET.ensure(|s| s.poll_net()).is_none() {
+            return Err("No supported NIC found");
+        }
         Ok(Self {
-            xid,
-            phase: DhcpPhase::WaitOffer,
             started_at: ticks(),
             timeout: timeout_ticks,
         })
     }
 
     pub fn step(&mut self) -> JobPoll<NetConfig> {
-        let now = ticks();
-        pump_rx(16);
-        for _ in 0..16 {
-            let Some(frame) = pop_dhcp_frame() else {
-                break;
-            };
-            if let Some(rep) = parse_dhcp_reply(&frame, self.xid) {
-                match self.phase {
-                    DhcpPhase::WaitOffer if rep.msg_type == 2 => {
-                        let mac = nic::mac_addr();
-                        let req = build_dhcp_packet(
-                            self.xid,
-                            mac,
-                            3,
-                            Some(rep.yiaddr),
-                            Some(rep.server_id),
-                        );
-                        send_udp_raw(
-                            [0, 0, 0, 0],
-                            [255, 255, 255, 255],
-                            BROADCAST_MAC,
-                            68,
-                            67,
-                            &req,
-                        );
-                        self.phase = DhcpPhase::WaitAck {
-                            offer_net: rep.subnet,
-                            offer_gw: rep.gateway,
-                            offer_dns: rep.dns,
-                            offer_srv: rep.server_id,
-                        };
-                        self.started_at = now;
-                        return JobPoll::Pending(String::from("DHCP: requesting lease..."));
-                    }
-                    DhcpPhase::WaitAck { offer_net, offer_gw, offer_dns, offer_srv }
-                        if rep.msg_type == 5 =>
-                    {
-                        let netmask = if rep.subnet != [0; 4] {
-                            rep.subnet
-                        } else if offer_net != [0; 4] {
-                            offer_net
-                        } else {
-                            [255, 255, 255, 0]
-                        };
-                        let cfg = NetConfig {
-                            dhcp_ok: true,
-                            ip: rep.yiaddr,
-                            netmask,
-                            gateway: if rep.gateway != [0; 4] { rep.gateway } else { offer_gw },
-                            dns: if rep.dns != [0; 4] { rep.dns } else { offer_dns },
-                            server_ip: if rep.server_id != [0; 4] {
-                                rep.server_id
-                            } else {
-                                offer_srv
-                            },
-                        };
-                        NET.with(|s| s.config = cfg);
-                        serial::_print(format_args!(
-                            "[ OK ] DHCP lease: IP={} GW={} DNS={}\n",
-                            format_ip(cfg.ip),
-                            format_ip(cfg.gateway),
-                            format_ip(cfg.dns)
-                        ));
-                        return JobPoll::Done(Ok(cfg));
-                    }
-                    _ => {}
-                }
-            }
+        let _ = NET.ensure(|s| s.poll_net());
+        let cfg = config();
+        if cfg.dhcp_ok {
+            return JobPoll::Done(Ok(cfg));
         }
-
-        if now.saturating_sub(self.started_at) >= self.timeout {
-            return JobPoll::Done(Err(String::from(match self.phase {
-                DhcpPhase::WaitOffer => "DHCP timeout (no OFFER)",
-                DhcpPhase::WaitAck { .. } => "DHCP timeout (no ACK)",
-            })));
+        if ticks().saturating_sub(self.started_at) >= self.timeout {
+            return JobPoll::Done(Err(String::from("DHCP timeout")));
         }
-
-        JobPoll::Pending(match self.phase {
-            DhcpPhase::WaitOffer => String::from("DHCP: waiting for offer..."),
-            DhcpPhase::WaitAck { .. } => String::from("DHCP: waiting for ACK..."),
-        })
+        JobPoll::Pending(String::from("DHCP: waiting for lease..."))
     }
 }
 
-// --- Non-Blocking ICMP Ping Job ---
-enum PingPhase {
-    WaitArp,
-    WaitReply { seq: u16, sent_at: u64 },
-}
+// --- ICMP ping job -----------------------------------------------------------
 
 pub struct PingJob {
-    target_ip: [u8; 4],
-    hop_ip: [u8; 4],
-    my_ip: [u8; 4],
-    phase: PingPhase,
+    target: Ipv4Address,
+    seq: u16,
+    ident: u16,
+    sent_at: Option<u64>,
+    last_send: u64,
     started_at: u64,
-    last_arp: u64,
     timeout: u64,
 }
 
 impl PingJob {
     pub fn start(target_ip: [u8; 4], timeout_ticks: u64) -> Result<Self, &'static str> {
-        let cfg = config();
-        if !cfg.dhcp_ok {
+        if !config().dhcp_ok {
             return Err("No IP (run DHCP first)");
         }
-        let hop_ip = next_hop(target_ip, cfg);
+        let (ident, seq) = NET
+            .ensure(|s| {
+                let seq = s.next_ping_seq;
+                s.next_ping_seq = seq.wrapping_add(1);
+                (s.ping_ident, seq)
+            })
+            .ok_or("No supported NIC found")?;
         Ok(Self {
-            target_ip,
-            hop_ip,
-            my_ip: cfg.ip,
-            phase: PingPhase::WaitArp,
+            target: ipv4_from_bytes(target_ip),
+            seq,
+            ident,
+            sent_at: None,
+            last_send: 0,
             started_at: ticks(),
-            last_arp: 0,
             timeout: timeout_ticks,
         })
     }
 
+    fn send_echo(&mut self) -> Result<(), String> {
+        let mut icmp = Vec::with_capacity(24);
+        icmp.extend_from_slice(&[8, 0, 0, 0]);
+        icmp.extend_from_slice(&self.ident.to_be_bytes());
+        icmp.extend_from_slice(&self.seq.to_be_bytes());
+        icmp.extend_from_slice(b"rust-os-ping");
+        let csum = internet_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+        let target = self.target;
+        let sent = NET
+            .ensure(|s| {
+                s.poll_net();
+                let sock = s.sockets.get_mut::<icmp::Socket>(s.icmp_handle);
+                sock.send_slice(&icmp, IpAddress::Ipv4(target)).is_ok()
+            })
+            .unwrap_or(false);
+        if !sent {
+            return Err(String::from("Ping send failed"));
+        }
+        let now_tick = ticks();
+        if self.sent_at.is_none() {
+            self.sent_at = Some(now_tick);
+        }
+        self.last_send = now_tick;
+        Ok(())
+    }
+
     pub fn step(&mut self) -> JobPoll<u64> {
-        let now = ticks();
-        match self.phase {
-            PingPhase::WaitArp => {
-                if let Some(mac) = NET.with(|s| s.lookup_arp(self.hop_ip)) {
-                    let seq = NET.with(|s| {
-                        let v = s.ping_seq;
-                        s.ping_seq = v.wrapping_add(1);
-                        v
-                    });
-                    let mut icmp = [0u8; 16];
-                    icmp[0] = 8;
-                    icmp[4..6].copy_from_slice(&0x1337u16.to_be_bytes());
-                    icmp[6..8].copy_from_slice(&seq.to_be_bytes());
-                    let csum = internet_checksum(&icmp);
-                    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
-                    let ip_pkt = build_ipv4_packet(self.my_ip, self.target_ip, IP_PROTO_ICMP, &icmp);
-                    send_eth(mac, ETHERTYPE_IPV4, &ip_pkt);
-                    self.phase = PingPhase::WaitReply { seq, sent_at: now };
-                    return JobPoll::Pending(format!("Pinging {}...", format_ip(self.target_ip)));
-                }
-                if self.last_arp == 0 || now.saturating_sub(self.last_arp) >= TIMER_HZ / 3 {
-                    send_arp_request(self.hop_ip, self.my_ip);
-                    self.last_arp = now.max(1);
-                }
-                poll();
-                if now.saturating_sub(self.started_at) >= self.timeout {
-                    return JobPoll::Done(Err(String::from("ARP failed")));
-                }
-                JobPoll::Pending(format!("Resolving {}...", format_ip(self.hop_ip)))
+        let now_tick = ticks();
+        if self.sent_at.is_none() {
+            if let Err(e) = self.send_echo() {
+                return JobPoll::Done(Err(e));
             }
-            PingPhase::WaitReply { seq, sent_at } => {
-                pump_rx(16);
-                for _ in 0..16 {
-                    let Some(frame) = pop_icmp_frame() else {
-                        break;
-                    };
-                    if frame.len() >= 14 + 20 + 8
-                        && u16::from_be_bytes([frame[12], frame[13]]) == ETHERTYPE_IPV4
-                    {
-                        let ip = &frame[14..];
-                        let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-                        let ihl = ((ip[0] & 0x0F) as usize) * 4;
-                        let frag = u16::from_be_bytes([ip[6], ip[7]]);
-                        // Only accept an unfragmented ICMP echo reply from the exact host we pinged.
-                        if ihl >= 20
-                            && ip[9] == IP_PROTO_ICMP
-                            && (frag & 0x3FFF) == 0
-                            && total_len >= ihl + 8
-                            && total_len <= ip.len()
-                            && ip[12..16] == self.target_ip
-                            && ip[16..20] == self.my_ip
-                        {
-                            let rep = &ip[ihl..total_len];
-                            let rep_id = u16::from_be_bytes([rep[4], rep[5]]);
-                            let rep_seq = u16::from_be_bytes([rep[6], rep[7]]);
-                            if rep[0] == 0 && rep_id == 0x1337 && rep_seq == seq {
-                                let ms = (now.saturating_sub(sent_at) * 1000) / TIMER_HZ;
-                                return JobPoll::Done(Ok(ms));
-                            }
-                        }
-                    }
+            return JobPoll::Pending(format!("Pinging {}...", format_ip(self.target.octets())));
+        }
+        let reply = NET.ensure(|s| {
+            s.poll_net();
+            let sock = s.sockets.get_mut::<icmp::Socket>(s.icmp_handle);
+            let mut found = false;
+            while let Ok((data, _)) = sock.recv() {
+                if data.len() >= 8
+                    && data[0] == 0
+                    && u16::from_be_bytes([data[4], data[5]]) == self.ident
+                    && u16::from_be_bytes([data[6], data[7]]) == self.seq
+                {
+                    found = true;
                 }
-                if now.saturating_sub(sent_at) >= self.timeout {
-                    return JobPoll::Done(Err(String::from("Ping timed out")));
-                }
-                JobPoll::Pending(format!("Pinging {}...", format_ip(self.target_ip)))
+            }
+            found
+        });
+        if reply == Some(true) {
+            let sent = self.sent_at.unwrap_or(now_tick);
+            let ms = now_tick.saturating_sub(sent).saturating_mul(1000) / TIMER_HZ;
+            return JobPoll::Done(Ok(ms));
+        }
+        if now_tick.saturating_sub(self.started_at) >= self.timeout {
+            return JobPoll::Done(Err(String::from("Ping timed out")));
+        }
+        if now_tick.saturating_sub(self.last_send) >= TIMER_HZ {
+            if let Err(e) = self.send_echo() {
+                return JobPoll::Done(Err(e));
             }
         }
+        JobPoll::Pending(format!("Pinging {}...", format_ip(self.target.octets())))
     }
 }
 
-// --- Non-Blocking TCP HTTP/1.0 GET Job ---
-const TCP_FIN: u8 = 0x01;
-const TCP_SYN: u8 = 0x02;
-const TCP_RST: u8 = 0x04;
-const TCP_PSH: u8 = 0x08;
-const TCP_ACK: u8 = 0x10;
-
-/// Maximum TCP segment payload we send (safely below the MSS advertised in SYN).
-const TCP_MSS: usize = 1360;
-/// Retransmission timeout for unacknowledged data, in timer ticks (35 ticks = 350 ms @ 100 Hz).
-const TCP_RTO_TICKS: u64 = 35;
-
-fn send_tcp_with_opts(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    dst_mac: [u8; 6],
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    options: &[u8],
-    payload: &[u8],
-) -> bool {
-    let opt_words = (options.len() + 3) / 4;
-    let header_len = 20 + opt_words * 4;
-    let mut tcp = Vec::with_capacity(header_len + payload.len());
-    tcp.extend_from_slice(&src_port.to_be_bytes());
-    tcp.extend_from_slice(&dst_port.to_be_bytes());
-    tcp.extend_from_slice(&seq.to_be_bytes());
-    tcp.extend_from_slice(&ack.to_be_bytes());
-    tcp.push(((header_len / 4) as u8) << 4);
-    tcp.push(flags);
-    tcp.extend_from_slice(&65535u16.to_be_bytes());
-    tcp.extend_from_slice(&[0, 0]);
-    tcp.extend_from_slice(&[0, 0]);
-    tcp.extend_from_slice(options);
-    while tcp.len() < header_len {
-        tcp.push(0);
-    }
-    tcp.extend_from_slice(payload);
-    let csum = tcp_udp_checksum(src_ip, dst_ip, IP_PROTO_TCP, &tcp);
-    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-    let ip_pkt = build_ipv4_packet(src_ip, dst_ip, IP_PROTO_TCP, &tcp);
-    send_eth(dst_mac, ETHERTYPE_IPV4, &ip_pkt)
-}
-
-fn send_tcp(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    dst_mac: [u8; 6],
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-    ack: u32,
-    flags: u8,
-    payload: &[u8],
-) -> bool {
-    send_tcp_with_opts(src_ip, dst_ip, dst_mac, src_port, dst_port, seq, ack, flags, &[], payload)
-}
-
-fn send_tcp_syn(
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    dst_mac: [u8; 6],
-    src_port: u16,
-    dst_port: u16,
-    seq: u32,
-) -> bool {
-    // Advertise MSS = 1400 bytes so servers avoid tiny 536B segments or IP fragmentation.
-    let mss_opt = [0x02u8, 0x04, 0x05, 0x78];
-    send_tcp_with_opts(src_ip, dst_ip, dst_mac, src_port, dst_port, seq, 0, TCP_SYN, &mss_opt, &[])
-}
-
-fn parse_tcp_frame(
-    frame: &[u8],
-    expected_src_ip: [u8; 4],
-    expected_src_port: u16,
-    expected_dst_port: u16,
-) -> Option<(u32, u32, u8, Vec<u8>)> {
-    if frame.len() < 14 + 20 + 20 {
-        return None;
-    }
-    if u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV4 {
-        return None;
-    }
-    let ip = &frame[14..];
-    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-    let ihl = ((ip[0] & 0x0F) as usize) * 4;
-    if ihl < 20 || ip[9] != IP_PROTO_TCP || total_len < ihl + 20 || total_len > ip.len() {
-        return None;
-    }
-    if ip[12..16] != expected_src_ip {
-        return None;
-    }
-    let tcp = &ip[ihl..total_len];
-    let sport = u16::from_be_bytes([tcp[0], tcp[1]]);
-    let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
-    if sport != expected_src_port || dport != expected_dst_port {
-        return None;
-    }
-    let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
-    let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
-    let data_off = ((tcp[12] >> 4) as usize) * 4;
-    if tcp.len() < data_off {
-        return None;
-    }
-    let flags = tcp[13];
-    let data = Vec::from(&tcp[data_off..]);
-    Some((seq, ack, flags, data))
-}
+// --- HTTP job over a smoltcp TCP socket -------------------------------------
 
 fn parse_url(url: &str) -> Result<(bool, String, u16, String), &'static str> {
     let url = url.trim();
-    // Browsers never send the fragment part of a URL to the server.
     let url = url.split('#').next().unwrap_or(url);
     let (use_tls, rest, default_port) = if let Some(r) = url.strip_prefix("https://") {
         (true, r, 443u16)
@@ -1025,8 +625,6 @@ fn find_header_value<'a>(headers: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-/// Decodes a chunked body, tolerating a missing terminator. Returns the decoded bytes
-/// so far and whether the terminating zero-length chunk was seen.
 fn decode_chunked_partial(data: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -1053,7 +651,6 @@ fn decode_chunked_partial(data: &[u8]) -> (Vec<u8>, bool) {
         }
         out.extend_from_slice(&data[pos..pos + size]);
         pos += size;
-        // Every chunk is followed by CRLF; if it has not fully arrived yet, stop here.
         if pos + 2 <= data.len() && &data[pos..pos + 2] == b"\r\n" {
             pos += 2;
         } else {
@@ -1067,8 +664,6 @@ fn http_response_complete(raw: &[u8]) -> bool {
         return false;
     };
     let header_str = core::str::from_utf8(&raw[..sep]).unwrap_or("");
-    // Status line e.g. "HTTP/1.1 204 No Content": statuses without a body are complete
-    // as soon as the header block has arrived.
     let status_code = header_str
         .lines()
         .next()
@@ -1097,7 +692,6 @@ enum ParsedHttp {
     Response(HttpResponse),
 }
 
-/// Joins a relative reference against the directory part of an absolute path.
 fn join_relative_path(dir: &str, rel: &str) -> String {
     let mut segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
     let (path_part, suffix) = match rel.find(['?', '#']) {
@@ -1124,8 +718,6 @@ fn join_relative_path(dir: &str, rel: &str) -> String {
     out
 }
 
-/// Resolves a Location header value (absolute, scheme-relative, root-relative,
-/// query-only or path-relative) against the URL that produced the response.
 fn resolve_redirect_location(loc: &str, use_tls: bool, host: &str, port: u16, path: &str) -> String {
     let loc = loc.trim();
     let lower = loc.to_ascii_lowercase();
@@ -1209,72 +801,228 @@ fn parse_http_response(
     }))
 }
 
-fn send_dns_query(cfg: NetConfig, dns_ip: [u8; 4], mac: [u8; 6], host: &str, src_port: u16, txid: u16) -> Result<(), String> {
-    let mut q = Vec::with_capacity(64);
-    q.extend_from_slice(&txid.to_be_bytes());
-    q.extend_from_slice(&0x0100u16.to_be_bytes());
-    q.extend_from_slice(&1u16.to_be_bytes());
-    q.extend_from_slice(&[0; 6]);
-    for label in host.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err(String::from("Invalid host"));
-        }
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
+/// True when host is domain itself or a subdomain of it.
+fn domain_matches(host: &str, domain: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    let domain = domain.trim_start_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
+        return false;
     }
-    q.push(0);
-    q.extend_from_slice(&1u16.to_be_bytes());
-    q.extend_from_slice(&1u16.to_be_bytes());
-    send_udp_raw(cfg.ip, dns_ip, mac, src_port, 53, &q);
-    Ok(())
+    if host == domain {
+        return true;
+    }
+    host.len() > domain.len()
+        && host.ends_with(domain.as_str())
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
 }
 
-#[inline]
-fn seq_before(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) < 0
+fn store_set_cookies(host: &str, header_str: &str) {
+    let mut parsed: Vec<(String, String, String)> = Vec::new();
+    for line in header_str.lines().skip(1) {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        if !k.trim().eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let mut parts = v.trim().split(';');
+        let Some(pair) = parts.next() else { continue };
+        let Some((name, value)) = pair.split_once('=') else { continue };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut domain = String::from(host);
+        for attr in parts {
+            if let Some((ak, av)) = attr.trim().split_once('=') {
+                if ak.trim().eq_ignore_ascii_case("domain") {
+                    let d = av.trim().trim_start_matches('.').to_ascii_lowercase();
+                    if !d.is_empty() && domain_matches(host, &d) {
+                        domain = d;
+                    }
+                }
+            }
+        }
+        parsed.push((domain, String::from(name), String::from(value.trim())));
+    }
+    if parsed.is_empty() {
+        return;
+    }
+    NET.with(|slot| {
+        if let Some(s) = slot.as_mut() {
+            for (domain, name, value) in parsed {
+                s.set_cookie(&domain, &name, &value);
+            }
+        }
+    });
 }
 
-#[inline]
-fn seq_after(a: u32, b: u32) -> bool {
-    (a.wrapping_sub(b) as i32) > 0
+fn cookies_for_host(host: &str) -> String {
+    NET.with(|slot| slot.as_ref().map(|s| s.cookies_for(host)).unwrap_or_default())
+}
+
+// --- Socket-level helpers used by HttpJob ------------------------------------
+
+fn tcp_new() -> Option<SocketHandle> {
+    NET.ensure(|s| {
+        let socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 8 * 1024]),
+        );
+        s.sockets.add(socket)
+    })
+}
+
+fn tcp_drop(handle: SocketHandle) {
+    NET.with(|slot| {
+        if let Some(s) = slot.as_mut() {
+            let _ = s.sockets.remove(handle);
+        }
+    });
+}
+
+fn tcp_connect(handle: SocketHandle, ip: Ipv4Address, port: u16, local_port: u16) -> Result<(), String> {
+    NET.ensure(|s| {
+        let local_port = if local_port == 0 {
+            s.alloc_port()
+        } else {
+            local_port
+        };
+        let NetState { iface, sockets, .. } = s;
+        let sock = sockets.get_mut::<tcp::Socket>(handle);
+        let remote = IpEndpoint::new(IpAddress::Ipv4(ip), port);
+        sock.connect(iface.context(), remote, local_port)
+            .map_err(|e| format!("connect error: {}", e))
+    })
+    .unwrap_or_else(|| Err(String::from("Network offline")))
+}
+
+fn tcp_state(handle: SocketHandle) -> Option<tcp::State> {
+    NET.with(|slot| {
+        slot.as_ref().map(|s| s.sockets.get::<tcp::Socket>(handle).state())
+    })
+}
+
+fn tcp_can_send(handle: SocketHandle) -> bool {
+    NET.with(|slot| {
+        slot.as_ref()
+            .map(|s| {
+                let sock = s.sockets.get::<tcp::Socket>(handle);
+                sock.can_send()
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn tcp_send(handle: SocketHandle, data: &[u8]) -> usize {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return 0;
+        };
+        let sock = s.sockets.get_mut::<tcp::Socket>(handle);
+        if !sock.can_send() {
+            return 0;
+        }
+        sock.send_slice(data).unwrap_or(0)
+    })
+}
+
+fn tcp_recv(handle: SocketHandle, out: &mut [u8]) -> Option<usize> {
+    NET.with(|slot| {
+        let s = slot.as_mut()?;
+        let sock = s.sockets.get_mut::<tcp::Socket>(handle);
+        if !sock.can_recv() {
+            return None;
+        }
+        sock.recv_slice(out).ok()
+    })
+}
+
+fn tcp_closed(handle: SocketHandle) -> bool {
+    matches!(
+        tcp_state(handle),
+        None | Some(tcp::State::Closed)
+            | Some(tcp::State::CloseWait)
+            | Some(tcp::State::TimeWait)
+            | Some(tcp::State::Closing)
+            | Some(tcp::State::LastAck)
+            | Some(tcp::State::FinWait1)
+            | Some(tcp::State::FinWait2)
+    )
+}
+
+fn dns_start(host: &str) -> Result<dns::QueryHandle, String> {
+    NET.ensure(|s| {
+        let NetState {
+            iface,
+            sockets,
+            dns_handle,
+            ..
+        } = s;
+        let dns_sock = sockets.get_mut::<dns::Socket>(*dns_handle);
+        dns_sock
+            .start_query(iface.context(), host, smoltcp::wire::DnsQueryType::A)
+            .map_err(|e| format!("DNS error: {}", e))
+    })
+    .unwrap_or_else(|| Err(String::from("Network offline")))
+}
+
+enum DnsLookup {
+    Pending,
+    Ready(Ipv4Address),
+    Failed,
+}
+
+fn dns_poll(query: dns::QueryHandle) -> DnsLookup {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return DnsLookup::Failed;
+        };
+        let dns_sock = s.sockets.get_mut::<dns::Socket>(s.dns_handle);
+        match dns_sock.get_query_result(query) {
+            Ok(addrs) => {
+                for a in addrs.iter() {
+                    if let IpAddress::Ipv4(v) = a {
+                        return DnsLookup::Ready(*v);
+                    }
+                }
+                DnsLookup::Failed
+            }
+            Err(dns::GetQueryResultError::Pending) => DnsLookup::Pending,
+            Err(dns::GetQueryResultError::Failed) => DnsLookup::Failed,
+        }
+    })
 }
 
 enum HttpPhase {
-    ResolveDnsArp { dns_ip: [u8; 4], dns_hop: [u8; 4], last_arp: u64 },
-    WaitDns { dns_ip: [u8; 4], dns_mac: [u8; 6], src_port: u16, txid: u16, last_send: u64 },
-    WaitArp { hop_ip: [u8; 4], last_arp: u64 },
-    WaitSynAck { last_syn: u64 },
-    ReceiveBody,
-    TlsExchange(tls::TlsSession),
+    ResolveDns(Option<dns::QueryHandle>),
+    Connecting,
+    Stream,
 }
 
 pub struct HttpJob {
-    cfg: NetConfig,
+    handle: Option<SocketHandle>,
+    phase: HttpPhase,
     use_tls: bool,
     host: String,
     port: u16,
     path: String,
-    dst_ip: [u8; 4],
-    dst_mac: [u8; 6],
-    src_port: u16,
-    seq: u32,
-    ack: u32,
+    dst_ip: Ipv4Address,
+    local_port: u16,
     raw: Vec<u8>,
-    ooo: Vec<(u32, Vec<u8>)>,
-    peer_fin_seq: Option<u32>,
-    peer_rst: bool,
-    fin_acked: bool,
-    /// Sequence number of the oldest unacknowledged byte we sent.
-    snd_una: u32,
-    /// Bytes sent but not yet acknowledged by the peer (starts at snd_una).
-    unacked: Vec<u8>,
-    /// Last time data was (re)transmitted, for the retransmission timer.
-    last_tx: u64,
-    phase: HttpPhase,
+    tx_pending: Vec<u8>,
+    tls: Option<tls::TlsSession>,
     started_at: u64,
     last_activity: u64,
     timeout: u64,
     redirects_left: u8,
+    tx_started: bool,
+}
+
+impl Drop for HttpJob {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            tcp_drop(h);
+        }
+    }
 }
 
 impl HttpJob {
@@ -1288,232 +1036,49 @@ impl HttpJob {
             return Err("Network offline (run DHCP)");
         }
         let (use_tls, host, port, path) = parse_url(url)?;
-        let now = ticks();
-        let src_port = NET.with(|s| s.next_port());
-        let seq = 0x1000_0000u32 ^ (now.wrapping_mul(2654435761) as u32);
-
-        let (dst_ip, phase) = if let Some(ip) = parse_ipv4(&host) {
-            let hop_ip = next_hop(ip, cfg);
-            (ip, HttpPhase::WaitArp { hop_ip, last_arp: 0 })
+        let handle = tcp_new().ok_or("No supported NIC found")?;
+        let (dst_ip, phase, local_port) = if let Some(ip) = parse_ipv4(&host) {
+            (
+                ipv4_from_bytes(ip),
+                HttpPhase::Connecting,
+                0u16,
+            )
         } else {
             if cfg.dns == [0; 4] {
+                tcp_drop(handle);
                 return Err("DNS unavailable");
             }
-            let dns_hop = next_hop(cfg.dns, cfg);
-            (
-                [0; 4],
-                HttpPhase::ResolveDnsArp {
-                    dns_ip: cfg.dns,
-                    dns_hop,
-                    last_arp: 0,
-                },
-            )
+            (Ipv4Address::UNSPECIFIED, HttpPhase::ResolveDns(None), 0)
         };
-
-        Ok(Self {
-            cfg,
+        let now_tick = ticks();
+        let job = Self {
+            handle: Some(handle),
+            phase,
             use_tls,
             host,
             port,
             path,
             dst_ip,
-            dst_mac: [0; 6],
-            src_port,
-            seq,
-            ack: 0,
+            local_port,
             raw: Vec::new(),
-            ooo: Vec::new(),
-            peer_fin_seq: None,
-            peer_rst: false,
-            fin_acked: false,
-            snd_una: seq,
-            unacked: Vec::new(),
-            last_tx: now,
-            phase,
-            started_at: now,
-            last_activity: now,
+            tx_pending: Vec::new(),
+            tls: None,
+            started_at: now_tick,
+            last_activity: now_tick,
             timeout: timeout_ticks,
             redirects_left,
-        })
-    }
-
-    fn send_segmented(&mut self, data: &[u8]) {
-        if data.is_empty() {
-            return;
-        }
-        let now = ticks();
-        if self.unacked.is_empty() {
-            self.snd_una = self.seq;
-        }
-        let mut offset = 0;
-        while offset < data.len() {
-            let end = (offset + TCP_MSS).min(data.len());
-            let chunk = &data[offset..end];
-            let flags = if end == data.len() { TCP_PSH | TCP_ACK } else { TCP_ACK };
-            send_tcp(
-                self.cfg.ip,
-                self.dst_ip,
-                self.dst_mac,
-                self.src_port,
-                self.port,
-                self.seq,
-                self.ack,
-                flags,
-                chunk,
-            );
-            self.seq = self.seq.wrapping_add(chunk.len() as u32);
-            offset = end;
-        }
-        // Remember the data until the peer acknowledges it so it can be retransmitted.
-        self.unacked.extend_from_slice(data);
-        self.last_tx = now;
-    }
-
-    /// Advances the send window based on the peer's ACK number.
-    fn handle_ack(&mut self, rack: u32) {
-        if self.unacked.is_empty() {
-            return;
-        }
-        // Only accept an ACK that acknowledges data we actually sent (snd_una < rack <= seq).
-        if seq_after(rack, self.snd_una) && seq_before(rack, self.seq.wrapping_add(1)) {
-            let acked = (rack.wrapping_sub(self.snd_una) as usize).min(self.unacked.len());
-            self.unacked.drain(..acked);
-            self.snd_una = self.snd_una.wrapping_add(acked as u32);
-        }
-    }
-
-    /// Go-Back-N retransmission of unacknowledged data when the RTO expires.
-    fn maybe_retransmit(&mut self, now: u64) {
-        if self.unacked.is_empty() || self.peer_rst {
-            return;
-        }
-        if now.saturating_sub(self.last_tx) < TCP_RTO_TICKS {
-            return;
-        }
-        // Bound the work per call: at most 8 segments in one round.
-        let limit = (TCP_MSS * 8).min(self.unacked.len());
-        let mut offset = 0;
-        while offset < limit {
-            let end = (offset + TCP_MSS).min(limit);
-            let flags = if end == self.unacked.len() { TCP_PSH | TCP_ACK } else { TCP_ACK };
-            send_tcp(
-                self.cfg.ip,
-                self.dst_ip,
-                self.dst_mac,
-                self.src_port,
-                self.port,
-                self.snd_una.wrapping_add(offset as u32),
-                self.ack,
-                flags,
-                &self.unacked[offset..end],
-            );
-            offset = end;
-        }
-        self.last_tx = now;
-    }
-
-    fn ingest_tcp_stream(&mut self, rseq: u32, flags: u8, data: Vec<u8>) -> Vec<u8> {
-        let mut delivered = Vec::new();
-        let mut need_ack = false;
-
-        if !data.is_empty() {
-            let end_seq = rseq.wrapping_add(data.len() as u32);
-            if rseq == self.ack {
-                delivered.extend_from_slice(&data);
-                self.ack = end_seq;
-                need_ack = true;
-            } else if seq_before(rseq, self.ack) && seq_after(end_seq, self.ack) {
-                let skip = self.ack.wrapping_sub(rseq) as usize;
-                delivered.extend_from_slice(&data[skip..]);
-                self.ack = end_seq;
-                need_ack = true;
-            } else if seq_after(rseq, self.ack) {
-                if self.ooo.len() < 64 && !self.ooo.iter().any(|(s, _)| *s == rseq) {
-                    self.ooo.push((rseq, data));
-                }
-                need_ack = true;
-            } else {
-                // Duplicate old segment: re-ACK so peer moves forward.
-                need_ack = true;
+            tx_started: false,
+        };
+        if matches!(job.phase, HttpPhase::Connecting) && job.dst_ip != Ipv4Address::UNSPECIFIED {
+            if let Err(e) = tcp_connect(handle, job.dst_ip, job.port, job.local_port) {
+                return Err(if e.contains("offline") {
+                    "Network offline"
+                } else {
+                    "TCP connect failed"
+                });
             }
         }
-
-        // Flush contiguous buffered out-of-order segments.
-        loop {
-            let mut found = None;
-            for (i, (s, d)) in self.ooo.iter().enumerate() {
-                let end_s = s.wrapping_add(d.len() as u32);
-                if *s == self.ack || (seq_before(*s, self.ack) && seq_after(end_s, self.ack)) {
-                    found = Some(i);
-                    break;
-                }
-            }
-            let Some(idx) = found else {
-                break;
-            };
-            let (s, d) = self.ooo.swap_remove(idx);
-            let skip = self.ack.wrapping_sub(s) as usize;
-            if skip < d.len() {
-                delivered.extend_from_slice(&d[skip..]);
-                self.ack = self.ack.wrapping_add((d.len() - skip) as u32);
-                need_ack = true;
-            }
-        }
-
-        if (flags & TCP_RST) != 0 {
-            self.peer_rst = true;
-        }
-
-        if need_ack && !self.peer_rst {
-            send_tcp(
-                self.cfg.ip,
-                self.dst_ip,
-                self.dst_mac,
-                self.src_port,
-                self.port,
-                self.seq,
-                self.ack,
-                TCP_ACK,
-                &[],
-            );
-        }
-
-        delivered
-    }
-
-    fn process_tcp_frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
-        let (rseq, rack, flags, data) =
-            parse_tcp_frame(frame, self.dst_ip, self.port, self.src_port)?;
-        if (flags & TCP_ACK) != 0 {
-            self.handle_ack(rack);
-        }
-        let seg_len = data.len() as u32;
-        let has_fin = (flags & TCP_FIN) != 0;
-        let out = self.ingest_tcp_stream(rseq, flags & !TCP_FIN, data);
-        if has_fin {
-            let fin_seq = rseq.wrapping_add(seg_len);
-            self.peer_fin_seq = Some(fin_seq);
-        }
-        if let Some(fin_seq) = self.peer_fin_seq
-            && !self.fin_acked
-            && !self.peer_rst
-            && (fin_seq == self.ack || seq_before(fin_seq, self.ack))
-        {
-            self.ack = self.ack.wrapping_add(1);
-            send_tcp(
-                self.cfg.ip,
-                self.dst_ip,
-                self.dst_mac,
-                self.src_port,
-                self.port,
-                self.seq,
-                self.ack,
-                TCP_FIN | TCP_ACK,
-                &[],
-            );
-            self.fin_acked = true;
-        }
-        Some(out)
+        Ok(job)
     }
 
     fn current_url(&self) -> String {
@@ -1527,7 +1092,6 @@ impl HttpJob {
     }
 
     fn finish_http(&mut self, body_bytes: &[u8]) -> JobPoll<HttpResponse> {
-        // Remember cookies from every response, including redirects (consent / session flows).
         if let Some(sep) = body_bytes.windows(4).position(|w| w == b"\r\n\r\n")
             && let Ok(header_str) = core::str::from_utf8(&body_bytes[..sep])
         {
@@ -1552,359 +1116,746 @@ impl HttpJob {
         }
     }
 
+    fn start_connect(&mut self) -> Result<(), String> {
+        let handle = self.handle.ok_or("no socket")?;
+        tcp_connect(handle, self.dst_ip, self.port, self.local_port)?;
+        self.phase = HttpPhase::Connecting;
+        self.started_at = ticks();
+        Ok(())
+    }
+
+    fn begin_stream(&mut self) -> Result<(), String> {
+        let cookie = cookies_for_host(&self.host);
+        let req = build_http_request(&self.host, self.port, self.use_tls, &self.path, &cookie);
+        if self.use_tls {
+            let mut session = tls::TlsSession::new(&self.host, req)?;
+            let _ = session.step();
+            let out = session.take_outgoing();
+            self.tx_pending.extend_from_slice(&out);
+            self.tls = Some(session);
+            self.tx_started = true;
+        } else {
+            self.tx_pending.extend_from_slice(&req);
+            self.tx_started = true;
+        }
+        self.phase = HttpPhase::Stream;
+        self.last_activity = ticks();
+        Ok(())
+    }
+
+    fn flush_tx(&mut self, handle: SocketHandle) {
+        while !self.tx_pending.is_empty() {
+            let n = tcp_send(handle, &self.tx_pending);
+            if n == 0 {
+                break;
+            }
+            self.tx_pending.drain(..n);
+        }
+    }
+
     pub fn step(&mut self) -> JobPoll<HttpResponse> {
-        let now = ticks();
-        let mut phase = core::mem::replace(&mut self.phase, HttpPhase::ReceiveBody);
-        let result = match &mut phase {
-            HttpPhase::ResolveDnsArp { dns_ip, dns_hop, last_arp } => {
-                if let Some(mac) = NET.with(|s| s.lookup_arp(*dns_hop)) {
-                    let src_port = NET.with(|s| s.next_port());
-                    let txid = 0xD15Cu16 ^ (now as u16);
-                    if let Err(e) = send_dns_query(self.cfg, *dns_ip, mac, &self.host, src_port, txid) {
-                        self.phase = phase;
-                        return JobPoll::Done(Err(e));
+        let _ = NET.ensure(|s| s.poll_net());
+        let now_tick = ticks();
+        let Some(handle) = self.handle else {
+            return JobPoll::Done(Err(String::from("No socket")));
+        };
+        match self.phase {
+            HttpPhase::ResolveDns(query) => {
+                let q = match query {
+                    Some(q) => q,
+                    None => match dns_start(&self.host) {
+                        Ok(q) => {
+                            self.phase = HttpPhase::ResolveDns(Some(q));
+                            q
+                        }
+                        Err(e) => return JobPoll::Done(Err(e)),
+                    },
+                };
+                match dns_poll(q) {
+                    DnsLookup::Pending => {
+                        if now_tick.saturating_sub(self.started_at) >= TIMER_HZ * 8 {
+                            return JobPoll::Done(Err(String::from("DNS timeout")));
+                        }
+                        JobPoll::Pending(format!("Resolving {}...", self.host))
                     }
-                    phase = HttpPhase::WaitDns {
-                        dns_ip: *dns_ip,
-                        dns_mac: mac,
-                        src_port,
-                        txid,
-                        last_send: now,
-                    };
-                    self.started_at = now;
-                    JobPoll::Pending(format!("Resolving {}...", self.host))
-                } else {
-                    if *last_arp == 0 || now.saturating_sub(*last_arp) >= TIMER_HZ / 3 {
-                        send_arp_request(*dns_hop, self.cfg.ip);
-                        *last_arp = now.max(1);
+                    DnsLookup::Failed => JobPoll::Done(Err(String::from("DNS lookup failed"))),
+                    DnsLookup::Ready(ip) => {
+                        self.dst_ip = ip;
+                        if let Err(e) = self.start_connect() {
+                            return JobPoll::Done(Err(e));
+                        }
+                        JobPoll::Pending(format!(
+                            "Connecting to {}:{}...",
+                            format_ip(ip.octets()),
+                            self.port
+                        ))
                     }
-                    poll();
-                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 4 {
-                        self.phase = phase;
-                        return JobPoll::Done(Err(String::from("DNS ARP failed")));
-                    }
-                    JobPoll::Pending(format!("Resolving DNS {}...", format_ip(*dns_hop)))
                 }
             }
-            HttpPhase::WaitDns { dns_ip, dns_mac, src_port, txid, last_send } => {
-                pump_rx(16);
-                let mut resolved = None;
-                for _ in 0..16 {
-                    let Some(frame) = pop_dns_frame() else {
-                        break;
-                    };
-                    if let Some(ip) = parse_dns_a_reply(&frame, *dns_ip, *src_port, *txid) {
-                        resolved = Some(ip);
-                        break;
-                    }
-                }
-                if let Some(ip) = resolved {
-                    self.dst_ip = ip;
-                    let hop_ip = next_hop(ip, self.cfg);
-                    phase = HttpPhase::WaitArp { hop_ip, last_arp: 0 };
-                    self.started_at = now;
-                    JobPoll::Pending(format!("Connecting to {}:{}...", format_ip(ip), self.port))
-                } else {
-                    if now.saturating_sub(*last_send) >= (TIMER_HZ * 3) / 2 {
-                        let _ = send_dns_query(self.cfg, *dns_ip, *dns_mac, &self.host, *src_port, *txid);
-                        *last_send = now;
-                    }
-                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 8 {
-                        self.phase = phase;
-                        return JobPoll::Done(Err(String::from("DNS timeout")));
-                    }
-                    JobPoll::Pending(format!("Resolving {}...", self.host))
-                }
-            }
-            HttpPhase::WaitArp { hop_ip, last_arp } => {
-                if let Some(mac) = NET.with(|s| s.lookup_arp(*hop_ip)) {
-                    self.dst_mac = mac;
-                    send_tcp_syn(self.cfg.ip, self.dst_ip, self.dst_mac, self.src_port, self.port, self.seq);
-                    self.seq = self.seq.wrapping_add(1);
-                    phase = HttpPhase::WaitSynAck { last_syn: now };
-                    self.started_at = now;
-                    self.last_activity = now;
-                    JobPoll::Pending(format!("Connecting to {}:{}...", format_ip(self.dst_ip), self.port))
-                } else {
-                    if *last_arp == 0 || now.saturating_sub(*last_arp) >= TIMER_HZ / 3 {
-                        send_arp_request(*hop_ip, self.cfg.ip);
-                        *last_arp = now.max(1);
-                    }
-                    poll();
-                    if now.saturating_sub(self.started_at) >= TIMER_HZ * 4 {
-                        self.phase = phase;
-                        return JobPoll::Done(Err(String::from("Gateway ARP failed")));
-                    }
-                    JobPoll::Pending(format!("Resolving {}...", format_ip(*hop_ip)))
-                }
-            }
-            HttpPhase::WaitSynAck { last_syn } => {
-                pump_rx(16);
-                let mut connected = false;
-                let mut refused = false;
-                let mut unmatched = Vec::new();
-                for _ in 0..16 {
-                    let Some(frame) = pop_tcp_frame() else {
-                        break;
-                    };
-                    if let Some((rseq, _rack, flags, _)) =
-                        parse_tcp_frame(&frame, self.dst_ip, self.port, self.src_port)
-                    {
-                        if (flags & TCP_RST) != 0 {
-                            refused = true;
-                            break;
+            HttpPhase::Connecting => {
+                let state = tcp_state(handle);
+                match state {
+                    Some(tcp::State::Established) => {
+                        if let Err(e) = self.begin_stream() {
+                            return JobPoll::Done(Err(e));
                         }
-                        if (flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) {
-                            self.ack = rseq.wrapping_add(1);
-                            send_tcp(
-                                self.cfg.ip,
-                                self.dst_ip,
-                                self.dst_mac,
-                                self.src_port,
-                                self.port,
-                                self.seq,
-                                self.ack,
-                                TCP_ACK,
-                                &[],
-                            );
-                            connected = true;
-                            break;
-                        }
-                    } else {
-                        unmatched.push(frame);
-                    }
-                }
-                if !unmatched.is_empty() {
-                    NET.with(|s| {
-                        for f in unmatched {
-                            push_bounded(&mut s.tcp_rx, f);
-                        }
-                    });
-                }
-                if refused {
-                    self.phase = phase;
-                    return JobPoll::Done(Err(String::from("Connection refused")));
-                }
-                if connected {
-                    let cookie = cookies_for_host(&self.host);
-                    let req = build_http_request(&self.host, self.port, self.use_tls, &self.path, &cookie);
-                    self.last_activity = now;
-                    if self.use_tls {
-                        match tls::TlsSession::new(&self.host, req) {
-                            Ok(mut session) => {
-                                let _ = session.step();
-                                let out = session.take_outgoing();
-                                if !out.is_empty() {
-                                    self.send_segmented(&out);
-                                }
-                                phase = HttpPhase::TlsExchange(session);
-                                JobPoll::Pending(String::from("TLS handshake..."))
-                            }
-                            Err(e) => {
-                                self.phase = phase;
-                                return JobPoll::Done(Err(e));
-                            }
-                        }
-                    } else {
-                        self.send_segmented(&req);
-                        phase = HttpPhase::ReceiveBody;
+                        self.flush_tx(handle);
                         JobPoll::Pending(format!("Waiting for {}...", self.path))
                     }
-                } else {
-                    if now.saturating_sub(*last_syn) >= (TIMER_HZ * 6) / 5 {
-                        // Retransmit SYN with original ISN (self.seq - 1).
-                        send_tcp_syn(
-                            self.cfg.ip,
-                            self.dst_ip,
-                            self.dst_mac,
-                            self.src_port,
-                            self.port,
-                            self.seq.wrapping_sub(1),
-                        );
-                        *last_syn = now;
+                    Some(tcp::State::Closed)
+                    | Some(tcp::State::TimeWait)
+                    | Some(tcp::State::SynReceived) => {
+                        JobPoll::Done(Err(String::from("Connection refused")))
                     }
-                    if now.saturating_sub(self.started_at) >= self.timeout {
-                        self.phase = phase;
-                        return JobPoll::Done(Err(String::from("TCP connect timeout")));
+                    _ => {
+                        if now_tick.saturating_sub(self.started_at) >= self.timeout {
+                            return JobPoll::Done(Err(String::from("TCP connect timeout")));
+                        }
+                        JobPoll::Pending(format!(
+                            "Connecting to {}:{}...",
+                            format_ip(self.dst_ip.octets()),
+                            self.port
+                        ))
                     }
-                    JobPoll::Pending(format!("Connecting to {}:{}...", format_ip(self.dst_ip), self.port))
                 }
             }
-            HttpPhase::ReceiveBody => {
-                pump_rx(32);
-                let mut unmatched = Vec::new();
-                for _ in 0..32 {
-                    let Some(frame) = pop_tcp_frame() else {
-                        break;
-                    };
-                    if let Some(chunk) = self.process_tcp_frame(&frame) {
-                        self.last_activity = now;
-                        if !chunk.is_empty() {
-                            if self.raw.len() + chunk.len() > MAX_HTTP_BODY {
-                                self.phase = phase;
-                                return JobPoll::Done(Err(String::from("HTTP response exceeds 16 MiB")));
+            HttpPhase::Stream => {
+                self.flush_tx(handle);
+                let mut chunk = [0u8; 4096];
+                let tls_active = self.tls.is_some();
+                if tls_active {
+                    loop {
+                        match tcp_recv(handle, &mut chunk) {
+                            Some(n) if n > 0 => {
+                                self.last_activity = now_tick;
+                                if let Some(session) = self.tls.as_mut() {
+                                    session.feed_tcp(&chunk[..n]);
+                                }
                             }
-                            self.raw.extend_from_slice(&chunk);
+                            _ => break,
                         }
-                        if self.fin_acked || self.peer_rst {
-                            break;
+                    }
+                } else {
+                    loop {
+                        match tcp_recv(handle, &mut chunk) {
+                            Some(n) if n > 0 => {
+                                self.last_activity = now_tick;
+                                if self.raw.len() + n > MAX_HTTP_BODY {
+                                    return JobPoll::Done(Err(String::from(
+                                        "HTTP response exceeds 16 MiB",
+                                    )));
+                                }
+                                self.raw.extend_from_slice(&chunk[..n]);
+                            }
+                            _ => break,
                         }
-                    } else {
-                        unmatched.push(frame);
                     }
                 }
-                if !unmatched.is_empty() {
-                    NET.with(|s| {
-                        for f in unmatched {
-                            push_bounded(&mut s.tcp_rx, f);
+                let closed = tcp_closed(handle);
+                if tls_active {
+                    let step_res = self.tls.as_mut().map(|s| s.step());
+                    let out = self.tls.as_mut().map(|s| s.take_outgoing()).unwrap_or_default();
+                    if !out.is_empty() {
+                        self.tx_pending.extend_from_slice(&out);
+                        self.flush_tx(handle);
+                    }
+                    match step_res {
+                        Some(Ok(tls::TlsStep::Done)) => {
+                            let buf = self
+                                .tls
+                                .as_ref()
+                                .map(|s| Vec::from(s.plaintext()))
+                                .unwrap_or_default();
+                            return self.finish_http(&buf);
                         }
-                    });
+                        Some(Ok(tls::TlsStep::Pending(stage))) => {
+                            let pt_len = self.tls.as_ref().map(|s| s.plaintext().len()).unwrap_or(0);
+                            let complete = self
+                                .tls
+                                .as_ref()
+                                .map(|s| http_response_complete(s.plaintext()))
+                                .unwrap_or(false);
+                            if complete || (closed && pt_len > 0) {
+                                let buf = self
+                                    .tls
+                                    .as_ref()
+                                    .map(|s| Vec::from(s.plaintext()))
+                                    .unwrap_or_default();
+                                return self.finish_http(&buf);
+                            }
+                            if closed && pt_len == 0 {
+                                return self.finish_http(&[]);
+                            }
+                            if now_tick.saturating_sub(self.last_activity) >= self.timeout {
+                                if pt_len > 0 {
+                                    let buf = self
+                                        .tls
+                                        .as_ref()
+                                        .map(|s| Vec::from(s.plaintext()))
+                                        .unwrap_or_default();
+                                    return self.finish_http(&buf);
+                                }
+                                return JobPoll::Done(Err(String::from("timeout")));
+                            }
+                            if pt_len > 0 {
+                                return JobPoll::Pending(format!(
+                                    "HTTPS receiving ({} bytes)...",
+                                    pt_len
+                                ));
+                            }
+                            return JobPoll::Pending(String::from(stage));
+                        }
+                        Some(Err(e)) => return JobPoll::Done(Err(e)),
+                        None => return JobPoll::Done(Err(String::from("TLS state lost"))),
+                    }
                 }
-                self.maybe_retransmit(now);
                 let complete = http_response_complete(&self.raw);
-                if complete || self.fin_acked || self.peer_rst || now.saturating_sub(self.last_activity) >= self.timeout {
+                if complete || closed {
                     let buf = core::mem::take(&mut self.raw);
-                    self.phase = phase;
+                    if buf.is_empty() && closed {
+                        return JobPoll::Done(Err(String::from("Connection closed")));
+                    }
                     return self.finish_http(&buf);
+                }
+                if now_tick.saturating_sub(self.last_activity) >= self.timeout {
+                    let buf = core::mem::take(&mut self.raw);
+                    if !buf.is_empty() {
+                        return self.finish_http(&buf);
+                    }
+                    return JobPoll::Done(Err(String::from("timeout")));
                 }
                 JobPoll::Pending(format!("Receiving ({} bytes)...", self.raw.len()))
             }
-            HttpPhase::TlsExchange(session) => {
-                pump_rx(32);
-                let mut unmatched = Vec::new();
-                for _ in 0..32 {
-                    let Some(frame) = pop_tcp_frame() else {
-                        break;
-                    };
-                    if let Some(chunk) = self.process_tcp_frame(&frame) {
-                        self.last_activity = now;
-                        if !chunk.is_empty() {
-                            session.feed_tcp(&chunk);
-                        }
-                    } else {
-                        unmatched.push(frame);
-                    }
-                }
-                if !unmatched.is_empty() {
-                    NET.with(|s| {
-                        for f in unmatched {
-                            push_bounded(&mut s.tcp_rx, f);
-                        }
-                    });
-                }
-
-                match session.step() {
-                    Ok(tls::TlsStep::Pending(stage)) => {
-                        let out = session.take_outgoing();
-                        if !out.is_empty() {
-                            self.send_segmented(&out);
-                        }
-                        self.maybe_retransmit(now);
-                        let pt_len = session.plaintext().len();
-                        let complete = http_response_complete(session.plaintext());
-                        if complete || self.fin_acked || self.peer_rst || now.saturating_sub(self.last_activity) >= self.timeout {
-                            let buf = Vec::from(session.plaintext());
-                            self.phase = phase;
-                            return self.finish_http(&buf);
-                        }
-                        if pt_len > 0 {
-                            JobPoll::Pending(format!("HTTPS receiving ({} bytes)...", pt_len))
-                        } else {
-                            JobPoll::Pending(String::from(stage))
-                        }
-                    }
-                    Ok(tls::TlsStep::Done) => {
-                        let out = session.take_outgoing();
-                        if !out.is_empty() {
-                            self.send_segmented(&out);
-                        }
-                        let buf = Vec::from(session.plaintext());
-                        self.phase = phase;
-                        return self.finish_http(&buf);
-                    }
-                    Err(e) => {
-                        self.phase = phase;
-                        return JobPoll::Done(Err(e));
-                    }
-                }
-            }
-        };
-        self.phase = phase;
-        result
+        }
     }
 }
 
-fn parse_dns_a_reply(
-    frame: &[u8],
-    expected_src_ip: [u8; 4],
-    expected_port: u16,
-    expected_txid: u16,
-) -> Option<[u8; 4]> {
-    if frame.len() < 14 + 20 + 8 + 12 {
-        return None;
-    }
-    if u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV4 {
-        return None;
-    }
-    let ip = &frame[14..];
-    let total_len = u16::from_be_bytes([ip[2], ip[3]]) as usize;
-    let ihl = ((ip[0] & 0x0F) as usize) * 4;
-    let frag = u16::from_be_bytes([ip[6], ip[7]]);
-    if ihl < 20
-        || ip[9] != IP_PROTO_UDP
-        || (frag & 0x3FFF) != 0
-        || total_len < ihl + 8 + 12
-        || total_len > ip.len()
-    {
-        return None;
-    }
-    // Only accept a reply from the DNS server we actually queried.
-    if ip[12..16] != expected_src_ip {
-        return None;
-    }
-    let udp = &ip[ihl..total_len];
-    if u16::from_be_bytes([udp[2], udp[3]]) != expected_port {
-        return None;
-    }
-    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-    if udp_len < 8 + 12 || udp_len > udp.len() {
-        return None;
-    }
-    let dns = &udp[8..udp_len];
-    let rid = u16::from_be_bytes([dns[0], dns[1]]);
-    let flags = u16::from_be_bytes([dns[2], dns[3]]);
-    let ancount = u16::from_be_bytes([dns[6], dns[7]]);
-    // QR must be set (response) with RCODE 0 (no error), matching our transaction ID.
-    if rid != expected_txid || (flags & 0x8000) == 0 || (flags & 0x000F) != 0 || ancount == 0 {
-        return None;
-    }
-    let mut p = 12usize;
-    while p < dns.len() && dns[p] != 0 {
-        p = p.saturating_add(1 + dns[p] as usize);
-    }
-    p = p.saturating_add(5);
-    for _ in 0..ancount {
-        if p + 12 > dns.len() {
-            break;
-        }
-        if (dns[p] & 0xC0) == 0xC0 {
-            p += 2;
-        } else {
-            while p < dns.len() && dns[p] != 0 {
-                p += 1 + dns[p] as usize;
+// --- Ring-3 socket table -----------------------------------------------------
+
+/// Creates a new application socket owned by `owner`; returns its table index.
+pub fn sock_create(owner: u32, ty: u64) -> Option<u32> {
+    NET.ensure(|s| {
+        let entry = match ty {
+            SOCK_STREAM => {
+                let socket = tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+                    tcp::SocketBuffer::new(vec![0u8; 8 * 1024]),
+                );
+                AppSocket {
+                    owner,
+                    kind: SockKind::Tcp,
+                    handle: s.sockets.add(socket),
+                    local_ip: None,
+                    local_port: 0,
+                    peer: None,
+                    listening: false,
+                    shut_rd: false,
+                    shut_wr: false,
+                }
             }
-            p += 1;
+            SOCK_DGRAM => {
+                let rx = udp::PacketBuffer::new(
+                    vec![udp::PacketMetadata::EMPTY; 8],
+                    vec![0u8; 8 * 1024],
+                );
+                let tx = udp::PacketBuffer::new(
+                    vec![udp::PacketMetadata::EMPTY; 8],
+                    vec![0u8; 8 * 1024],
+                );
+                AppSocket {
+                    owner,
+                    kind: SockKind::Udp,
+                    handle: s.sockets.add(udp::Socket::new(rx, tx)),
+                    local_ip: None,
+                    local_port: 0,
+                    peer: None,
+                    listening: false,
+                    shut_rd: false,
+                    shut_wr: false,
+                }
+            }
+            _ => return None,
+        };
+        let slot = s
+            .app_sockets
+            .iter_mut()
+            .position(|e| e.is_none())
+            .or_else(|| {
+                s.app_sockets.push(None);
+                Some(s.app_sockets.len() - 1)
+            })?;
+        s.app_sockets[slot] = Some(entry);
+        Some(slot as u32)
+    })
+    .flatten()
+}
+
+pub fn sock_bind(idx: u32, ip: Option<Ipv4Address>, port: u16) -> i32 {
+    let r = NET.ensure(|s| {
+        let port = if port == 0 { s.alloc_port() } else { port };
+        let NetState {
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        else {
+            return -1;
+        };
+        match entry.kind {
+            SockKind::Udp => {
+                let ep = IpListenEndpoint {
+                    addr: ip.map(IpAddress::Ipv4),
+                    port,
+                };
+                let sock = sockets.get_mut::<udp::Socket>(entry.handle);
+                if sock.bind(ep).is_err() {
+                    return -1;
+                }
+                entry.local_ip = ip;
+                entry.local_port = port;
+            }
+            SockKind::Tcp => {
+                entry.local_ip = ip;
+                entry.local_port = port;
+            }
         }
-        if p + 10 > dns.len() {
-            break;
+        0
+    });
+    r.unwrap_or(-1)
+}
+
+pub const SOCK_PENDING: i32 = 1;
+pub const SOCK_OK: i32 = 0;
+pub const SOCK_ERR: i32 = -1;
+pub const SOCK_ACCEPT_PENDING: i32 = -2;
+
+/// Starts a TCP connect (or records the UDP peer). Returns `SOCK_PENDING` while
+/// the TCP handshake is in progress.
+pub fn sock_connect(idx: u32, ip: Ipv4Address, port: u16) -> i32 {
+    NET.ensure(|s| {
+        let ephemeral = if s.next_port == 0 { 49152 } else { s.alloc_port() };
+        let NetState {
+            iface,
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        else {
+            return SOCK_ERR;
+        };
+        match entry.kind {
+            SockKind::Udp => {
+                entry.peer = Some(IpEndpoint::new(IpAddress::Ipv4(ip), port));
+                SOCK_OK
+            }
+            SockKind::Tcp => {
+                let state = sockets.get::<tcp::Socket>(entry.handle).state();
+                if state == tcp::State::Established {
+                    return SOCK_OK;
+                }
+                if state != tcp::State::Closed && state != tcp::State::TimeWait {
+                    return SOCK_PENDING;
+                }
+                let local_port = if entry.local_port == 0 {
+                    entry.local_port = ephemeral;
+                    ephemeral
+                } else {
+                    entry.local_port
+                };
+                let local_ip = entry.local_ip;
+                let handle = entry.handle;
+                let sock = sockets.get_mut::<tcp::Socket>(handle);
+                let remote = IpEndpoint::new(IpAddress::Ipv4(ip), port);
+                let local = IpListenEndpoint {
+                    addr: local_ip.map(IpAddress::Ipv4),
+                    port: local_port,
+                };
+                match sock.connect(iface.context(), remote, local) {
+                    Ok(()) => SOCK_PENDING,
+                    Err(_) => SOCK_ERR,
+                }
+            }
         }
-        let rtype = u16::from_be_bytes([dns[p], dns[p + 1]]);
-        let rdlen = u16::from_be_bytes([dns[p + 8], dns[p + 9]]) as usize;
-        p += 10;
-        if rtype == 1 && rdlen == 4 && p + 4 <= dns.len() {
-            return Some([dns[p], dns[p + 1], dns[p + 2], dns[p + 3]]);
+    })
+    .unwrap_or(SOCK_ERR)
+}
+
+pub fn sock_connect_poll(idx: u32) -> i32 {
+    let _ = NET.ensure(|s| s.poll_net());
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return SOCK_ERR;
+        };
+        let NetState {
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get(idx as usize)
+            .and_then(|e| e.as_ref())
+        else {
+            return SOCK_ERR;
+        };
+        match entry.kind {
+            SockKind::Udp => SOCK_OK,
+            SockKind::Tcp => match sockets.get::<tcp::Socket>(entry.handle).state() {
+                tcp::State::Established => SOCK_OK,
+                tcp::State::Closed | tcp::State::TimeWait | tcp::State::SynReceived => SOCK_ERR,
+                _ => SOCK_PENDING,
+            },
         }
-        p += rdlen;
-    }
-    None
+    })
+}
+
+pub fn sock_listen(idx: u32) -> i32 {
+    NET.ensure(|s| {
+        let ephemeral = if s.next_port == 0 { 49152 } else { s.alloc_port() };
+        let NetState {
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        else {
+            return SOCK_ERR;
+        };
+        match entry.kind {
+            SockKind::Udp => SOCK_OK,
+            SockKind::Tcp => {
+                if entry.local_port == 0 {
+                    entry.local_port = ephemeral;
+                }
+                let local = IpListenEndpoint {
+                    addr: entry.local_ip.map(IpAddress::Ipv4),
+                    port: entry.local_port,
+                };
+                let sock = sockets.get_mut::<tcp::Socket>(entry.handle);
+                if sock.listen(local).is_err() {
+                    return SOCK_ERR;
+                }
+                entry.listening = true;
+                SOCK_OK
+            }
+        }
+    })
+    .unwrap_or(SOCK_ERR)
+}
+
+/// Polls a listening TCP socket. When a connection arrives the listening handle is
+/// handed over as an accepted socket (returned index) and a fresh listener is
+/// installed in its place.
+pub fn sock_accept_poll(idx: u32) -> i32 {
+    let _ = NET.ensure(|s| s.poll_net());
+    NET.ensure(|s| {
+        let Some(ready) = ({
+            let e = s.app_sockets.get(idx as usize).and_then(|e| e.as_ref());
+            match e {
+                Some(e) if e.kind == SockKind::Tcp => Some((
+                    e.handle,
+                    e.local_ip,
+                    e.local_port,
+                    e.owner,
+                    s.sockets.get::<tcp::Socket>(e.handle).state(),
+                    s.sockets.get::<tcp::Socket>(e.handle).remote_endpoint(),
+                )),
+                Some(_) => None,
+                None => return SOCK_ERR,
+            }
+        }) else {
+            return SOCK_ERR;
+        };
+        let (accepted_handle, local_ip, local_port, owner, state, peer) = ready;
+        match state {
+            tcp::State::Established | tcp::State::CloseWait => {}
+            tcp::State::Closed | tcp::State::TimeWait => return SOCK_ERR,
+            _ => return SOCK_ACCEPT_PENDING,
+        }
+        let new_listener = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 8 * 1024]),
+        );
+        let new_handle = s.sockets.add(new_listener);
+        let local = IpListenEndpoint {
+            addr: local_ip.map(IpAddress::Ipv4),
+            port: local_port,
+        };
+        if s.sockets
+            .get_mut::<tcp::Socket>(new_handle)
+            .listen(local)
+            .is_err()
+        {
+            let _ = s.sockets.remove(new_handle);
+            return SOCK_ERR;
+        }
+        if let Some(listener) = s
+            .app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        {
+            listener.handle = new_handle;
+            listener.listening = true;
+        }
+        let accepted = AppSocket {
+            owner,
+            kind: SockKind::Tcp,
+            handle: accepted_handle,
+            local_ip,
+            local_port,
+            peer,
+            listening: false,
+            shut_rd: false,
+            shut_wr: false,
+        };
+        let slot = match s.app_sockets.iter_mut().position(|e| e.is_none()) {
+            Some(i) => i,
+            None => {
+                s.app_sockets.push(None);
+                s.app_sockets.len() - 1
+            }
+        };
+        s.app_sockets[slot] = Some(accepted);
+        slot as i32
+    })
+    .unwrap_or(SOCK_ERR)
+}
+
+pub fn sock_peer(idx: u32) -> Option<(Ipv4Address, u16)> {
+    NET.with(|slot| {
+        let s = slot.as_ref()?;
+        let entry = s.app_sockets.get(idx as usize)?.as_ref()?;
+        if let Some(ep) = entry.peer {
+            if let IpAddress::Ipv4(v) = ep.addr {
+                return Some((v, ep.port));
+            }
+        }
+        if entry.kind != SockKind::Tcp {
+            return None;
+        }
+        let sock = s.sockets.get::<tcp::Socket>(entry.handle);
+        sock.remote_endpoint().and_then(|ep| match ep.addr {
+            IpAddress::Ipv4(v) => Some((v, ep.port)),
+            _ => None,
+        })
+    })
+}
+
+/// Attempts to send; returns the number of bytes queued (0 when the socket
+/// buffer is full or not connected).
+pub fn sock_send(idx: u32, data: &[u8]) -> i32 {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return SOCK_ERR;
+        };
+        let NetState {
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        else {
+            return SOCK_ERR;
+        };
+        match entry.kind {
+            SockKind::Tcp => {
+                let sock = sockets.get_mut::<tcp::Socket>(entry.handle);
+                if !sock.can_send() {
+                    return 0;
+                }
+                match sock.send_slice(data) {
+                    Ok(n) => n as i32,
+                    Err(_) => 0,
+                }
+            }
+            SockKind::Udp => {
+                let Some(peer) = entry.peer else {
+                    return SOCK_ERR;
+                };
+                let sock = sockets.get_mut::<udp::Socket>(entry.handle);
+                match sock.send_slice(data, peer) {
+                    Ok(()) => data.len() as i32,
+                    Err(_) => SOCK_ERR,
+                }
+            }
+        }
+    })
+}
+
+pub fn sock_send_to(idx: u32, data: &[u8], ip: Ipv4Address, port: u16) -> i32 {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return SOCK_ERR;
+        };
+        let NetState {
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        else {
+            return SOCK_ERR;
+        };
+        if entry.kind == SockKind::Tcp {
+            return SOCK_ERR;
+        }
+        let peer = IpEndpoint::new(IpAddress::Ipv4(ip), port);
+        let sock = sockets.get_mut::<udp::Socket>(entry.handle);
+        match sock.send_slice(data, peer) {
+            Ok(()) => data.len() as i32,
+            Err(_) => SOCK_ERR,
+        }
+    })
+}
+
+pub enum RecvOutcome {
+    Data(usize, Option<(Ipv4Address, u16)>),
+    Eof,
+    Pending,
+    Error,
+}
+
+pub fn sock_recv(idx: u32, buf: &mut [u8]) -> RecvOutcome {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return RecvOutcome::Error;
+        };
+        let NetState {
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        else {
+            return RecvOutcome::Error;
+        };
+        if entry.shut_rd {
+            return RecvOutcome::Eof;
+        }
+        match entry.kind {
+            SockKind::Tcp => {
+                let state = sockets.get::<tcp::Socket>(entry.handle).state();
+                let sock = sockets.get_mut::<tcp::Socket>(entry.handle);
+                if sock.can_recv() {
+                    return match sock.recv_slice(buf) {
+                        Ok(n) => RecvOutcome::Data(n, None),
+                        Err(_) => RecvOutcome::Error,
+                    };
+                }
+                if matches!(
+                    state,
+                    tcp::State::Closed | tcp::State::TimeWait | tcp::State::CloseWait
+                ) {
+                    RecvOutcome::Eof
+                } else {
+                    RecvOutcome::Pending
+                }
+            }
+            SockKind::Udp => {
+                let sock = sockets.get_mut::<udp::Socket>(entry.handle);
+                if sock.can_recv() {
+                    match sock.recv_slice(buf) {
+                        Ok((n, meta)) => {
+                            let peer = match meta.endpoint.addr {
+                                IpAddress::Ipv4(v) => Some((v, meta.endpoint.port)),
+                                _ => None,
+                            };
+                            RecvOutcome::Data(n, peer)
+                        }
+                        Err(udp::RecvError::Truncated) => RecvOutcome::Error,
+                        Err(_) => RecvOutcome::Pending,
+                    }
+                } else {
+                    RecvOutcome::Pending
+                }
+            }
+        }
+    })
+}
+
+pub fn sock_shutdown(idx: u32, how: u64) -> i32 {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return SOCK_ERR;
+        };
+        let NetState {
+            sockets,
+            app_sockets,
+            ..
+        } = s;
+        let Some(entry) = app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.as_mut())
+        else {
+            return SOCK_ERR;
+        };
+        if how == 0 || how == 2 {
+            entry.shut_rd = true;
+        }
+        if how == 1 || how == 2 {
+            if entry.kind == SockKind::Tcp {
+                let sock = sockets.get_mut::<tcp::Socket>(entry.handle);
+                sock.close();
+            }
+            entry.shut_wr = true;
+        }
+        0
+    })
+}
+
+/// Releases a socket entry back to the pool (called on `close`/task exit).
+pub fn sock_close(idx: u32) {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return;
+        };
+        let Some(entry) = s
+            .app_sockets
+            .get_mut(idx as usize)
+            .and_then(|e| e.take())
+        else {
+            return;
+        };
+        if entry.kind == SockKind::Tcp {
+            let sock = s.sockets.get_mut::<tcp::Socket>(entry.handle);
+            sock.abort();
+        }
+        let _ = s.sockets.remove(entry.handle);
+    });
+}
+
+/// Closes every socket owned by `pid` (used when a task exits).
+pub fn sock_close_owner(pid: u32) {
+    NET.with(|slot| {
+        let Some(s) = slot.as_mut() else {
+            return;
+        };
+        for i in 0..s.app_sockets.len() {
+            let owned = s.app_sockets[i]
+                .as_ref()
+                .map(|e| e.owner == pid)
+                .unwrap_or(false);
+            if owned {
+                if let Some(entry) = s.app_sockets[i].take() {
+                    if entry.kind == SockKind::Tcp {
+                        s.sockets.get_mut::<tcp::Socket>(entry.handle).abort();
+                    }
+                    let _ = s.sockets.remove(entry.handle);
+                }
+            }
+        }
+    });
 }

@@ -2,7 +2,8 @@
 //!
 //! Provides:
 //! * the raw syscall surface (write/exit/yield/getpid/getticks/exec/spawn/wait/
-//!   open/read/close/readdir/unlink/mmap/munmap) and its typed wrappers,
+//!   open/read/close/readdir/unlink/mmap/munmap/socket/bind/connect/listen/accept/
+//!   send/recv/sendto/recvfrom/shutdown) and its typed wrappers,
 //! * a [`GlobalAlloc`] heap laid over `mmap`, so `no_std` programs can use
 //!   `alloc` (`Vec`, `String`, `format!`),
 //! * file helpers (read whole file, write/create/truncate, delete, directory
@@ -56,6 +57,25 @@ pub const SYS_SERVICE_CONTROL: u64 = 19;
 pub const SYS_SERVICE_POLL: u64 = 20;
 pub const SYS_KILL: u64 = 21;
 pub const SYS_TRYWAIT: u64 = 22;
+pub const SYS_SOCKET: u64 = 23;
+pub const SYS_BIND: u64 = 24;
+pub const SYS_CONNECT: u64 = 25;
+pub const SYS_LISTEN: u64 = 26;
+pub const SYS_ACCEPT: u64 = 27;
+pub const SYS_SEND: u64 = 28;
+pub const SYS_RECV: u64 = 29;
+pub const SYS_SENDTO: u64 = 30;
+pub const SYS_RECVFROM: u64 = 31;
+pub const SYS_SHUTDOWN: u64 = 32;
+
+/// Socket address families and types understood by the `socket` syscall.
+pub const AF_INET: u64 = 2;
+pub const SOCK_STREAM: u64 = 1;
+pub const SOCK_DGRAM: u64 = 2;
+/// `shutdown` directions.
+pub const SHUT_RD: u64 = 0;
+pub const SHUT_WR: u64 = 1;
+pub const SHUT_RDWR: u64 = 2;
 
 /// Service states reported to the kernel service registry.
 pub const SVC_STATE_RUNNING: u64 = 0;
@@ -366,6 +386,112 @@ pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
 pub fn close(fd: u64) -> i64 {
     let r = unsafe { syscall3(SYS_CLOSE, fd, 0, 0) };
     if r == ERR { -1 } else { 0 }
+}
+
+// --- Socket API --------------------------------------------------------------
+
+/// Wire format of the 8-byte `sockaddr_in` used by the socket syscalls:
+/// `family: u16 LE | port: u16 LE | ipv4: [u8; 4]`.
+fn encode_sockaddr(ip: [u8; 4], port: u16) -> [u8; 8] {
+    let mut raw = [0u8; 8];
+    raw[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    raw[2..4].copy_from_slice(&port.to_le_bytes());
+    raw[4..8].copy_from_slice(&ip);
+    raw
+}
+
+fn decode_sockaddr(raw: &[u8; 8]) -> ([u8; 4], u16) {
+    let port = u16::from_le_bytes([raw[2], raw[3]]);
+    ([raw[4], raw[5], raw[6], raw[7]], port)
+}
+
+/// Creates an AF_INET socket (`SOCK_STREAM` or `SOCK_DGRAM`), returning its fd.
+pub fn socket(domain: u64, ty: u64, protocol: u64) -> Result<u64> {
+    let r = unsafe { syscall3(SYS_SOCKET, domain, ty, protocol) };
+    if r == ERR { Err(SysError) } else { Ok(r) }
+}
+
+/// Binds a socket to a local IPv4 address/port (port 0 picks an ephemeral port).
+pub fn bind(fd: u64, ip: [u8; 4], port: u16) -> Result<()> {
+    let raw = encode_sockaddr(ip, port);
+    let r = unsafe { syscall3(SYS_BIND, fd, raw.as_ptr() as u64, raw.len() as u64) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+/// Connects a socket to a remote IPv4 address/port (blocks until established).
+pub fn connect(fd: u64, ip: [u8; 4], port: u16) -> Result<()> {
+    let raw = encode_sockaddr(ip, port);
+    let r = unsafe { syscall3(SYS_CONNECT, fd, raw.as_ptr() as u64, raw.len() as u64) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+/// Marks a TCP socket as listening for incoming connections.
+pub fn listen(fd: u64, backlog: u64) -> Result<()> {
+    let r = unsafe { syscall3(SYS_LISTEN, fd, backlog, 0) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+/// Accepts an incoming TCP connection; returns `(new_fd, peer_ip, peer_port)`.
+pub fn accept(fd: u64) -> Result<(u64, [u8; 4], u16)> {
+    let mut raw = [0u8; 8];
+    let r = unsafe { syscall3(SYS_ACCEPT, fd, raw.as_mut_ptr() as u64, raw.len() as u64) };
+    if r == ERR {
+        return Err(SysError);
+    }
+    let (ip, port) = decode_sockaddr(&raw);
+    Ok((r, ip, port))
+}
+
+/// Sends `data` on a connected socket; blocks until all bytes are queued.
+pub fn send(fd: u64, data: &[u8]) -> Result<usize> {
+    let r = unsafe { syscall3(SYS_SEND, fd, data.as_ptr() as u64, data.len() as u64) };
+    if r == ERR { Err(SysError) } else { Ok(r as usize) }
+}
+
+/// Receives up to `buf.len()` bytes; returns 0 on EOF.
+pub fn recv(fd: u64, buf: &mut [u8]) -> Result<usize> {
+    let r = unsafe { syscall3(SYS_RECV, fd, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    if r == ERR { Err(SysError) } else { Ok(r as usize) }
+}
+
+/// Sends one datagram to `ip:port` (UDP).
+pub fn sendto(fd: u64, data: &[u8], ip: [u8; 4], port: u16) -> Result<usize> {
+    let raw = encode_sockaddr(ip, port);
+    let r = unsafe {
+        syscall4(
+            SYS_SENDTO,
+            fd,
+            data.as_ptr() as u64,
+            data.len() as u64,
+            raw.as_ptr() as u64,
+        )
+    };
+    if r == ERR { Err(SysError) } else { Ok(r as usize) }
+}
+
+/// Receives one datagram and its sender address.
+pub fn recvfrom(fd: u64, buf: &mut [u8]) -> Result<(usize, [u8; 4], u16)> {
+    let mut raw = [0u8; 8];
+    let r = unsafe {
+        syscall4(
+            SYS_RECVFROM,
+            fd,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            raw.as_mut_ptr() as u64,
+        )
+    };
+    if r == ERR {
+        return Err(SysError);
+    }
+    let (ip, port) = decode_sockaddr(&raw);
+    Ok((r as usize, ip, port))
+}
+
+/// Shuts down a socket direction (`SHUT_RD`, `SHUT_WR` or `SHUT_RDWR`).
+pub fn shutdown(fd: u64, how: u64) -> Result<()> {
+    let r = unsafe { syscall3(SYS_SHUTDOWN, fd, how, 0) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
 }
 
 /// Lists a directory of the boot volume into `buf`. Returns the number of bytes

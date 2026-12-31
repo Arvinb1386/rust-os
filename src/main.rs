@@ -322,6 +322,7 @@ pub extern "C" fn _start() -> ! {
                 "user:init" => setup_payload.user_init = bytes,
                 "user:svc" => setup_payload.user_svc = bytes,
                 "user:idle" => setup_payload.user_idle = bytes,
+                "user:wget" => setup_payload.user_wget = bytes,
                 _ => {}
             }
         }

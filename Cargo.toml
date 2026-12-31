@@ -20,6 +20,7 @@ spin = { version = "0.9", default-features = false, features = ["mutex", "spin_m
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 acpi = { version = "5", default-features = false }
 unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
+smoltcp = { version = "0.14", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp", "socket-icmp", "socket-dhcpv4", "proto-dns", "socket-dns"] }
 
 [profile.dev]
 panic = "abort"

@@ -56,6 +56,9 @@ pub const WAIT_STILL_RUNNING: u64 = u64::MAX - 1;
 /// Open file descriptors per task (fds 3..=6; 0/1/2 are stdin/stdout/stderr).
 pub const MAX_FILES: usize = 4;
 pub const FIRST_FILE_FD: u64 = 3;
+/// Socket descriptors per task, starting right after the file descriptor range.
+pub const MAX_SOCKET_FDS: usize = 4;
+pub const FIRST_SOCKET_FD: u64 = FIRST_FILE_FD + MAX_FILES as u64;
 pub const MAX_ARGS: usize = 16;
 pub const MAX_ARG_LEN: usize = 256;
 pub const MMAP_BASE: u64 = 0x0000_0000_5000_0000;
@@ -153,6 +156,7 @@ struct Task {
     #[allow(dead_code)]
     is_thread: bool,
     files: [Option<OpenFile>; MAX_FILES],
+    sockets: [Option<u32>; MAX_SOCKET_FDS],
 }
 
 unsafe impl Send for Task {}
@@ -445,6 +449,7 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
             tgid: id,
             is_thread: false,
             files: [const { None }; MAX_FILES],
+            sockets: [None; MAX_SOCKET_FDS],
         });
         s.active = true;
         Ok(id)
@@ -509,6 +514,11 @@ pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut Interr
             // Close every file descriptor except stdin/stdout/stderr.
             for f in t.files.iter_mut() {
                 *f = None;
+            }
+            for s in t.sockets.iter_mut() {
+                if let Some(idx) = s.take() {
+                    crate::net::sock_close(idx);
+                }
             }
             if teb_addr != 0 {
                 crate::win_abi::set_teb_pid(&space, t.id as u64);
@@ -745,6 +755,7 @@ pub fn yield_current(frame: &mut InterruptFrame) -> *mut InterruptFrame {
 
 /// Frees a finished task's user frames, page tables, kernel stack and open files.
 fn destroy_task(t: Task) -> TaskSummary {
+    crate::net::sock_close_owner(t.id);
     let summary = TaskSummary {
         id: t.id,
         name: t.name,

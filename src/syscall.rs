@@ -27,6 +27,18 @@
 //!   20 svc_poll(buf, cap)                  -> bytes written (0 = queue empty)
 //!   21 kill(pid)                           -> 0 or u64::MAX (caller's children only)
 //!   22 try_wait(pid)                       -> wait status, WAIT_STILL_RUNNING or u64::MAX
+//!   23 socket(domain, type, protocol)      -> fd or u64::MAX (AF_INET=2, SOCK_STREAM=1, SOCK_DGRAM=2)
+//!   24 bind(fd, addr_ptr)                  -> 0 or u64::MAX
+//!   25 connect(fd, addr_ptr)               -> 0 or u64::MAX
+//!   26 listen(fd, backlog)                 -> 0 or u64::MAX
+//!   27 accept(fd, addr_ptr)                -> new fd or u64::MAX (peer sockaddr written to addr_ptr)
+//!   28 send(fd, buf, len)                  -> bytes sent or u64::MAX
+//!   29 recv(fd, buf, len)                  -> bytes read (0 = EOF) or u64::MAX
+//!   30 sendto(fd, buf, len, addr_ptr)      -> bytes sent or u64::MAX
+//!   31 recvfrom(fd, buf, len, addr_ptr)    -> bytes read (0 = EOF) or u64::MAX
+//!   32 shutdown(fd, how)                   -> 0 or u64::MAX (0=read, 1=write, 2=both)
+//!
+//! A socket address is 8 bytes: family u16 LE (AF_INET=2), port u16 LE, IPv4 [u8; 4].
 //!
 //! `argv` is an array of `{ ptr: u64, len: u64 }` entries in user memory. Wait status is
 //! the exit code, or `WAIT_FAULT_BIT | vector` when the child was killed by a fault.
@@ -66,6 +78,16 @@ pub const SYS_SERVICE_CONTROL: u64 = 19;
 pub const SYS_SERVICE_POLL: u64 = 20;
 pub const SYS_KILL: u64 = 21;
 pub const SYS_TRYWAIT: u64 = 22;
+pub const SYS_SOCKET: u64 = 23;
+pub const SYS_BIND: u64 = 24;
+pub const SYS_CONNECT: u64 = 25;
+pub const SYS_LISTEN: u64 = 26;
+pub const SYS_ACCEPT: u64 = 27;
+pub const SYS_SEND: u64 = 28;
+pub const SYS_RECV: u64 = 29;
+pub const SYS_SENDTO: u64 = 30;
+pub const SYS_RECVFROM: u64 = 31;
+pub const SYS_SHUTDOWN: u64 = 32;
 
 /// User RSP captured at `syscall` entry (single CPU, interrupts are off until it is saved).
 #[unsafe(no_mangle)]
@@ -247,6 +269,16 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         SYS_TRYWAIT => {
             return task::try_wait_current(a0, frame);
         }
+        SYS_SOCKET => sys_socket(a0, a1),
+        SYS_BIND => sys_bind(a0, a1),
+        SYS_CONNECT => sys_connect(a0, a1),
+        SYS_LISTEN => sys_listen(a0, a1),
+        SYS_ACCEPT => sys_accept(a0, a1),
+        SYS_SEND => sys_send(a0, a1, a2, None),
+        SYS_RECV => sys_recv(a0, a1, a2, 0, false),
+        SYS_SENDTO => sys_sendto(a0, a1, a2, a3),
+        SYS_RECVFROM => sys_recv(a0, a1, a2, a3, true),
+        SYS_SHUTDOWN => sys_shutdown(a0, a1),
         _ => u64::MAX, // ENOSYS
     };
 
@@ -434,4 +466,236 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
     serial::push_output(&tmp[..len]);
     task::capture_output(&tmp[..len]);
     len as u64
+}
+
+// --- Socket syscalls ---------------------------------------------------------
+
+const AF_INET: u16 = 2;
+
+fn net_wait_tick() {
+    // Let the timer IRQ advance ticks and the scheduler run other tasks while
+    // a socket call waits for the network.
+    unsafe {
+        core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+    }
+}
+
+fn sock_deadline() -> u64 {
+    ticks().saturating_add(crate::interrupts::TIMER_HZ * 15)
+}
+
+fn read_sockaddr(ptr: u64) -> Option<(smoltcp::wire::Ipv4Address, u16)> {
+    let mut raw = [0u8; 8];
+    if ptr == 0 || !task::copy_from_current(ptr, &mut raw) {
+        return None;
+    }
+    let family = u16::from_le_bytes([raw[0], raw[1]]);
+    if family != AF_INET {
+        return None;
+    }
+    let port = u16::from_le_bytes([raw[2], raw[3]]);
+    Some((smoltcp::wire::Ipv4Address::new(raw[4], raw[5], raw[6], raw[7]), port))
+}
+
+fn write_sockaddr(ptr: u64, ip: smoltcp::wire::Ipv4Address, port: u16) {
+    if ptr == 0 {
+        return;
+    }
+    let mut raw = [0u8; 8];
+    raw[0..2].copy_from_slice(&AF_INET.to_le_bytes());
+    raw[2..4].copy_from_slice(&port.to_le_bytes());
+    raw[4..8].copy_from_slice(&ip.octets());
+    let _ = task::copy_to_current(ptr, &raw);
+}
+
+fn sys_socket(domain: u64, ty: u64) -> u64 {
+    if domain != crate::net::AF_INET as u64 {
+        return u64::MAX;
+    }
+    if ty != crate::net::SOCK_STREAM && ty != crate::net::SOCK_DGRAM {
+        return u64::MAX;
+    }
+    task::socket_fd_current(ty)
+}
+
+fn sys_bind(fd: u64, addr_ptr: u64) -> u64 {
+    let Some(idx) = task::socket_index_current(fd) else {
+        return u64::MAX;
+    };
+    let Some((ip, port)) = read_sockaddr(addr_ptr) else {
+        return u64::MAX;
+    };
+    let ip_opt = if ip.is_unspecified() { None } else { Some(ip) };
+    if crate::net::sock_bind(idx, ip_opt, port) == 0 {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_connect(fd: u64, addr_ptr: u64) -> u64 {
+    let Some(idx) = task::socket_index_current(fd) else {
+        return u64::MAX;
+    };
+    let Some((ip, port)) = read_sockaddr(addr_ptr) else {
+        return u64::MAX;
+    };
+    let mut r = crate::net::sock_connect(idx, ip, port);
+    if r == crate::net::SOCK_PENDING {
+        let deadline = sock_deadline();
+        loop {
+            crate::net::poll();
+            r = crate::net::sock_connect_poll(idx);
+            if r != crate::net::SOCK_PENDING {
+                break;
+            }
+            if ticks() >= deadline {
+                r = crate::net::SOCK_ERR;
+                break;
+            }
+            net_wait_tick();
+        }
+    }
+    if r == crate::net::SOCK_OK { 0 } else { u64::MAX }
+}
+
+fn sys_listen(fd: u64, _backlog: u64) -> u64 {
+    let Some(idx) = task::socket_index_current(fd) else {
+        return u64::MAX;
+    };
+    if crate::net::sock_listen(idx) == 0 {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_accept(fd: u64, addr_ptr: u64) -> u64 {
+    let Some(idx) = task::socket_index_current(fd) else {
+        return u64::MAX;
+    };
+    let deadline = sock_deadline();
+    loop {
+        let r = crate::net::sock_accept_poll(idx);
+        if r >= 0 {
+            let new_idx = r as u32;
+            let new_fd = task::socket_fd_from_index(new_idx);
+            if new_fd == u64::MAX {
+                crate::net::sock_close(new_idx);
+                return u64::MAX;
+            }
+            if addr_ptr != 0 {
+                if let Some((ip, port)) = crate::net::sock_peer(new_idx) {
+                    write_sockaddr(addr_ptr, ip, port);
+                }
+            }
+            return new_fd;
+        }
+        if r == crate::net::SOCK_ERR {
+            return u64::MAX;
+        }
+        if ticks() >= deadline {
+            return u64::MAX;
+        }
+        net_wait_tick();
+    }
+}
+
+fn sys_send(fd: u64, buf: u64, len: u64, dest: Option<(smoltcp::wire::Ipv4Address, u16)>) -> u64 {
+    let Some(idx) = task::socket_index_current(fd) else {
+        return u64::MAX;
+    };
+    if len == 0 {
+        return 0;
+    }
+    let deadline = sock_deadline();
+    let mut sent = 0usize;
+    let total = len as usize;
+    let mut tmp = [0u8; 4096];
+    while sent < total {
+        let chunk = (total - sent).min(tmp.len());
+        if !task::copy_from_current(buf + sent as u64, &mut tmp[..chunk]) {
+            return u64::MAX;
+        }
+        let mut off = 0usize;
+        while off < chunk {
+            crate::net::poll();
+            let n = match dest {
+                Some((ip, port)) => crate::net::sock_send_to(idx, &tmp[off..chunk], ip, port),
+                None => crate::net::sock_send(idx, &tmp[off..chunk]),
+            };
+            if n > 0 {
+                off += n as usize;
+                continue;
+            }
+            if n < 0 {
+                return if sent > 0 { sent as u64 } else { u64::MAX };
+            }
+            if ticks() >= deadline {
+                return if sent > 0 { sent as u64 } else { u64::MAX };
+            }
+            net_wait_tick();
+        }
+        sent += chunk;
+    }
+    sent as u64
+}
+
+fn sys_sendto(fd: u64, buf: u64, len: u64, addr_ptr: u64) -> u64 {
+    let dest = if addr_ptr != 0 {
+        let Some(a) = read_sockaddr(addr_ptr) else {
+            return u64::MAX;
+        };
+        Some(a)
+    } else {
+        None
+    };
+    sys_send(fd, buf, len, dest)
+}
+
+fn sys_recv(fd: u64, buf: u64, len: u64, addr_ptr: u64, with_addr: bool) -> u64 {
+    let Some(idx) = task::socket_index_current(fd) else {
+        return u64::MAX;
+    };
+    if len == 0 {
+        return 0;
+    }
+    let deadline = sock_deadline();
+    let want = (len as usize).min(4096);
+    let mut tmp = [0u8; 4096];
+    loop {
+        crate::net::poll();
+        match crate::net::sock_recv(idx, &mut tmp[..want]) {
+            crate::net::RecvOutcome::Data(n, peer) => {
+                if !task::copy_to_current(buf, &tmp[..n]) {
+                    return u64::MAX;
+                }
+                if with_addr && addr_ptr != 0 {
+                    if let Some((ip, port)) = peer {
+                        write_sockaddr(addr_ptr, ip, port);
+                    }
+                }
+                return n as u64;
+            }
+            crate::net::RecvOutcome::Eof => return 0,
+            crate::net::RecvOutcome::Error => return u64::MAX,
+            crate::net::RecvOutcome::Pending => {
+                if ticks() >= deadline {
+                    return u64::MAX;
+                }
+                net_wait_tick();
+            }
+        }
+    }
+}
+
+fn sys_shutdown(fd: u64, how: u64) -> u64 {
+    let Some(idx) = task::socket_index_current(fd) else {
+        return u64::MAX;
+    };
+    if crate::net::sock_shutdown(idx, how) == 0 {
+        0
+    } else {
+        u64::MAX
+    }
 }

@@ -82,6 +82,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(MANIFEST)))
             self.end_headers()
             self.wfile.write(MANIFEST)
+        elif self.path == "/net.txt":
+            body = b"SOCKET-OK\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/js-test.html":
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")

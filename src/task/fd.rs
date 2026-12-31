@@ -4,8 +4,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{
-    FIRST_FILE_FD, MAX_FILES, MAX_WRITE_FILE_SIZE, OPEN_CREATE, OPEN_TRUNC, OPEN_WRITE, OpenFile,
-    SCHED, copy_from_current, copy_to_current,
+    FIRST_FILE_FD, FIRST_SOCKET_FD, MAX_FILES, MAX_SOCKET_FDS, MAX_WRITE_FILE_SIZE, OPEN_CREATE,
+    OPEN_TRUNC, OPEN_WRITE, OpenFile, SCHED, copy_from_current, copy_to_current,
 };
 
 /// `open` syscall: loads `path` from the boot FAT32 volume into a new file descriptor.
@@ -116,6 +116,23 @@ pub fn read_current(fd: u64, buf: u64, len: u64) -> u64 {
 
 /// `close` syscall for file descriptors. Dirty writable files are flushed to FAT32.
 pub fn close_current(fd: u64) -> u64 {
+    if fd >= FIRST_SOCKET_FD {
+        let sidx = (fd - FIRST_SOCKET_FD) as usize;
+        if sidx >= MAX_SOCKET_FDS {
+            return u64::MAX;
+        }
+        let removed = SCHED.with(|s| {
+            let t = s.current.and_then(|i| s.tasks[i].as_mut())?;
+            t.sockets[sidx].take()
+        });
+        return match removed {
+            Some(idx) => {
+                crate::net::sock_close(idx);
+                0
+            }
+            None => u64::MAX,
+        };
+    }
     if fd < FIRST_FILE_FD {
         return u64::MAX;
     }
@@ -138,4 +155,56 @@ pub fn close_current(fd: u64) -> u64 {
         }
         None => u64::MAX,
     }
+}
+
+/// `socket` syscall: creates a smoltcp-backed socket and binds it to a new per-task fd.
+pub fn socket_fd_current(ty: u64) -> u64 {
+    let pid = super::current_id();
+    let Some(idx) = crate::net::sock_create(pid, ty) else {
+        return u64::MAX;
+    };
+    let fd = SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
+            return u64::MAX;
+        };
+        let Some(slot) = t.sockets.iter().position(|x| x.is_none()) else {
+            return u64::MAX;
+        };
+        t.sockets[slot] = Some(idx);
+        FIRST_SOCKET_FD + slot as u64
+    });
+    if fd == u64::MAX {
+        crate::net::sock_close(idx);
+    }
+    fd
+}
+
+/// Maps a task socket fd back to the global socket table index.
+pub fn socket_index_current(fd: u64) -> Option<u32> {
+    if fd < FIRST_SOCKET_FD {
+        return None;
+    }
+    let idx = (fd - FIRST_SOCKET_FD) as usize;
+    if idx >= MAX_SOCKET_FDS {
+        return None;
+    }
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .and_then(|t| t.sockets[idx])
+    })
+}
+
+/// Installs an already-created socket table index into a fresh task fd (accept).
+pub fn socket_fd_from_index(sock_idx: u32) -> u64 {
+    SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
+            return u64::MAX;
+        };
+        let Some(slot) = t.sockets.iter().position(|x| x.is_none()) else {
+            return u64::MAX;
+        };
+        t.sockets[slot] = Some(sock_idx);
+        FIRST_SOCKET_FD + slot as u64
+    })
 }

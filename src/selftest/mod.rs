@@ -50,6 +50,8 @@ pub struct SmokeConfig {
     pub browser_url: Option<String>,
     /// Optional URL whose scripts are executed by the browser engine (smoke_js=<url>).
     pub js_url: Option<String>,
+    /// Optional URL fetched by the ring-3 /bin/wget tool (smoke_net=<url>).
+    pub net_url: Option<String>,
 }
 
 fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
@@ -74,11 +76,15 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
     let js_url = cmdline_value(cmdline, "smoke_js")
         .filter(|u| !u.is_empty())
         .map(String::from);
+    let net_url = cmdline_value(cmdline, "smoke_net")
+        .filter(|u| !u.is_empty())
+        .map(String::from);
     Some(SmokeConfig {
         manifest_url,
         ping_target,
         browser_url,
         js_url,
+        net_url,
     })
 }
 
@@ -1465,6 +1471,50 @@ fn run_init(t: &mut Tally) {
     }
 }
 
+/// Ring-3 socket check (cmdline token smoke_net=<url>): spawns /bin/wget, which
+/// opens a smoltcp-backed TCP socket through the socket syscalls, connects to the
+/// local test server and prints the HTTP body.
+fn run_socket_r3(t: &mut Tally, url: &str) {
+    if !program::has_boot_volume() {
+        t.skip("socket", "reason=no-boot-volume");
+        return;
+    }
+    task::clear_output();
+    if let Err(e) = program::spawn_path_named("wget", "/bin/wget", &["wget", url], None) {
+        t.fail("socket", &format!("error=spawn-wget {}", one_line(e)));
+        return;
+    }
+    let summaries = match wait_all_tasks(TIMER_HZ * 20) {
+        Ok(s) => s,
+        Err(e) => {
+            t.fail("socket", &format!("error={}", one_line(&e)));
+            return;
+        }
+    };
+    let out = String::from_utf8_lossy(&task::output_copy()).into_owned();
+    let code = summaries
+        .iter()
+        .find(|s| s.name == "wget")
+        .map(|s| s.exit_code)
+        .unwrap_or(-1);
+    if code == 0 && out.contains("SOCKET-OK") {
+        t.pass(
+            "socket",
+            &format!("tool=wget bytes={} body=SOCKET-OK url={}", out.len(), one_line(url)),
+        );
+    } else {
+        t.fail(
+            "socket",
+            &format!(
+                "tool=wget exit={} output={} url={}",
+                code,
+                one_line(&out),
+                one_line(url)
+            ),
+        );
+    }
+}
+
 /// Runs the smoke-test sequence and shuts the machine down; never returns.
 pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     let n = nic::info();
@@ -1499,6 +1549,11 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
             t.fail("ping", "error=no gateway in DHCP lease");
         } else {
             run_ping(&mut t, target);
+        }
+        if let Some(url) = &cfg.net_url {
+            run_socket_r3(&mut t, url);
+        } else {
+            t.skip("socket", "reason=no-smoke_net");
         }
         run_update(&mut t, &cfg.manifest_url, ramfs);
         if let Some(url) = &cfg.browser_url {

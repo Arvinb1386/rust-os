@@ -57,6 +57,10 @@ path = "src/bin/svc.rs"
 name = "idle"
 path = "src/bin/idle.rs"
 
+[[bin]]
+name = "wget"
+path = "src/bin/wget.rs"
+
 [profile.dev]
 panic = "abort"
 
