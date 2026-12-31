@@ -3,12 +3,28 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
-## [Unreleased]
+## [0.42.0] - 2026-12-31
 ### Added
-- **Syscall fuzzing (`src/selftest/fuzz.rs`, `userland/src/bin/sysfuzz.rs`, `src/rng.rs`):**
+- **Memory hardening (`src/cpu.rs`, `src/elf.rs`, `src/memory.rs`, `src/vmm.rs`, `src/pe.rs`, `src/program.rs`, `src/task/mmap.rs`, `src/task/mod.rs`, `src/selftest/mod.rs`, `scripts/make_pe_exe.py`, `scripts/make_reg_exe.py`):**
+  - ASLR for the user stack, `mmap` base and PIE load bias; the kernel heap base and PMM start are randomized at boot. Verified by `SMOKE: aslr`.
+  - W^X enforcement in the ELF loader, PE loader, VMM and `mmap`: write+exec segments and mappings are rejected (`ElfError::WriteExecSegment`), verified by `SMOKE: wx`.
+  - SMEP and SMAP enabled in `CR4` when supported by CPUID, verified by `SMOKE: cpu`.
+- **Verified boot (`src/verify.rs`, `src/main.rs`, `src/program.rs`, `src/selftest/signing.rs`, `scripts/sign_binary.py`, `scripts/build_iso.py`, `scripts/smoke_test.py`, `keys/dev.ed25519`, `keys/dev.ed25519.pub`, `docs/verified-boot.md`, `Makefile`, `Cargo.toml`):**
+  - Ed25519 (ed25519-dalek) signatures for the kernel image and userland/PE binaries; boot verifies the kernel and loads only signed binaries, verified by `SMOKE: signing`.
+  - `scripts/sign_binary.py` signs the kernel, userland ELFs and PE test binaries; `docs/verified-boot.md` documents key management, signature format and the verification flow.
+- **Per-task sandbox (`src/sandbox.rs`, `src/task/mod.rs`, `src/program.rs`, `src/syscall.rs`, `src/selftest/mod.rs`, `userland/src/lib.rs`, `userland/src/bin/sandbox.rs`):**
+  - A per-task 10-bit capability mask filters syscalls; new syscalls `spawn_caps`, `exec_caps`, `caps_get`, `caps_drop` and `tasks`.
+  - `/bin/sandbox` spawns a child under a capability set (`-c fs-read,fs-write,...`) and reports allowed/denied operations, capability drops and the audit counter; verified by `SMOKE: sandbox`.
+- **Disk encryption (`src/disk_crypto.rs`, `src/syscall.rs`, `src/selftest/vault.rs`, `src/sandbox.rs`, `src/main.rs`, `userland/src/lib.rs`, `userland/src/bin/vault.rs`, `Cargo.toml`):**
+  - ChaCha20-Poly1305 AEAD with PBKDF2 key derivation for an encrypted `/vault.dat` on the boot volume; syscalls 44..50 (`vault_create`, `vault_unlock`, `vault_read`, `vault_write`, `vault_list`, `vault_lock`, `vault_delete`) and the `/bin/vault` tool, gated by `CAP_VAULT`.
+  - `SMOKE: vault` verifies create/unlock/read/write, tamper rejection and the capability check.
+- **Syscall fuzzing (`src/selftest/fuzz.rs`, `userland/src/bin/sysfuzz.rs`, `src/rng.rs`, `src/task/mmap.rs`, `scripts/smoke_test.py`, `.github/workflows/ci.yml`):**
   - Deterministic PCG32 generator and a kernel-side fuzz self-test that drives the syscall dispatcher over random syscall numbers and boundary arguments, asserting capability denials, `ENOSYS` for unknown numbers, sane return codes and no frame leaks; prints `SMOKE: fuzz PASS iterations=N seed=...`.
   - Ring-3 `/bin/sysfuzz [seed] [iterations]` tool for raw syscall fuzzing from a child task, wired into the Setup ISO, installer payload and smoke disk.
   - `scripts/smoke_test.py --fuzz-seed` passes a fresh random seed via `smoke_seed=` on every run; CI picks a new seed per push.
+- **Ring-3 window/surface API (`src/window.rs`, `src/gui/mod.rs`, `src/syscall.rs`, `src/task/mmap.rs`, `src/task/mod.rs`, `src/ui/canvas.rs`, `src/selftest/gui_app.rs`, `userland/src/lib.rs`, `userland/src/bin/guihello.rs`):**
+  - Syscalls 51..56 (`win_create`, `win_surface`, `win_present`, `win_close`, `win_title`, `win_poll`) let a ring-3 task own a surface-backed window, gated by `CAP_GUI`; the compositor draws task windows with focus, dragging and z-order.
+  - Window resize and maximize/restore delivered via `EV_RESIZE`, double-buffered present, `/bin/guihello` demo app and new "Ring-3 GUI Apps" sections in `README.md` and `README.fa.md`; verified by `SMOKE: gui_app`.
 ### Security
 - `munmap` rejects ranges larger than 1024 pages (matching `mmap`), fixing a ring-3 hang/DoS found by the syscall fuzzer.
 - Added `SECURITY.md`, `docs/security-process.md` and `.github/ISSUE_TEMPLATE/security-fix.md` for private vulnerability reporting, triage, fix, backport and disclosure.
