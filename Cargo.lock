@@ -509,14 +509,17 @@ name = "kernel"
 version = "0.41.0"
 dependencies = [
  "acpi",
+ "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "hmac",
  "libm",
  "log",
  "rustls",
  "rustls-pki-types",
  "rustls-rustcrypto",
  "rustls-webpki",
+ "sha2",
  "smoltcp",
  "spin",
  "unicode-bidi",

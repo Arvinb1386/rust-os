@@ -69,6 +69,10 @@ path = "src/bin/beep.rs"
 name = "sandbox"
 path = "src/bin/sandbox.rs"
 
+[[bin]]
+name = "vault"
+path = "src/bin/vault.rs"
+
 [profile.dev]
 panic = "abort"
 

@@ -22,6 +22,7 @@ mod storage;
 mod sync_smp;
 mod text_render;
 mod ui_widgets;
+mod vault;
 mod win32;
 mod win_abi;
 
@@ -1672,7 +1673,7 @@ fn sandbox_checks() -> Result<String, String> {
         "sandbox: probe net=denied code=err_cap_denied",
         "sandbox: probe caps-drop=ok",
         "sandbox: probe caps=0x1 [fs-read]", // caps unchanged after dropping an absent bit
-        "sandbox: caps=0x3ff [all]",         // normal (unsandboxed) task keeps all caps
+        "sandbox: caps=0x7ff [all]",         // normal (unsandboxed) task keeps all caps
     ] {
         if !probe_lc.contains(needle) {
             return Err(format!(
@@ -1717,7 +1718,7 @@ fn sandbox_checks() -> Result<String, String> {
         return Err(format!("reason=sandbox-audit-count denials={}", denials));
     }
     Ok(format!(
-        "caps=10 permit=ok deny=fs-write+net code=ERR_CAP_DENIED probe=ok list=ok normal=ok audit_denied={} switches={}",
+        "caps=11 permit=ok deny=fs-write+net code=ERR_CAP_DENIED probe=ok list=ok normal=ok audit_denied={} switches={}",
         denials,
         task::switches()
     ))
@@ -2092,6 +2093,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     win_abi::run_win_abi(&mut t);
     win32::run_win32(&mut t);
     registry::run_registry(&mut t);
+    vault::run_vault(&mut t);
     run_task(&mut t);
     signing::run_signing(&mut t);
     run_shell(&mut t);

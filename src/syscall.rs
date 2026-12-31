@@ -122,6 +122,20 @@ pub const SYS_EXEC_CAPS: u64 = 40;
 pub const SYS_CAPS_GET: u64 = 41;
 pub const SYS_CAPS_DROP: u64 = 42;
 pub const SYS_TASKS: u64 = 43;
+pub const SYS_VAULT_CREATE: u64 = 44;
+pub const SYS_VAULT_UNLOCK: u64 = 45;
+pub const SYS_VAULT_READ: u64 = 46;
+pub const SYS_VAULT_WRITE: u64 = 47;
+pub const SYS_VAULT_LIST: u64 = 48;
+pub const SYS_VAULT_LOCK: u64 = 49;
+pub const SYS_VAULT_DELETE: u64 = 50;
+
+/// Wrong passphrase or tampered vault header/ciphertext (AEAD tag mismatch).
+pub const ERR_VAULT_AUTH: u64 = u64::MAX - 20;
+/// Vault state error: locked, already unlocked, or vault already exists.
+pub const ERR_VAULT_STATE: u64 = u64::MAX - 21;
+/// Destination buffer too small for the decrypted entry.
+pub const ERR_VAULT_TOO_SMALL: u64 = u64::MAX - 22;
 /// `SYS_WIN32_BASE + stub id` dispatches a `kernel32.dll` call (see `src/win32`).
 pub const SYS_WIN32_BASE: u64 = 0x1000;
 
@@ -378,6 +392,13 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         SYS_REG_SET => sys_reg_set(a0),
         SYS_REG_LIST => sys_reg_list(a0),
         SYS_REG_DELETE => sys_reg_delete(a0),
+        SYS_VAULT_CREATE => sys_vault_create(a0, a1, a2),
+        SYS_VAULT_UNLOCK => sys_vault_unlock(a0, a1),
+        SYS_VAULT_READ => sys_vault_read(a0, a1, a2, a3),
+        SYS_VAULT_WRITE => sys_vault_write(a0, a1, a2, a3),
+        SYS_VAULT_LIST => sys_vault_list(a0, a1),
+        SYS_VAULT_LOCK => vault_error(crate::disk_crypto::lock()),
+        SYS_VAULT_DELETE => sys_vault_delete(a0, a1),
         n if n >= SYS_WIN32_BASE => {
             match crate::win32::api::dispatch((n - SYS_WIN32_BASE) as u32, frame) {
                 crate::win32::api::Win32Action::Exit(code) => {
@@ -573,6 +594,96 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
     serial::push_output(&tmp[..len]);
     task::capture_output(&tmp[..len]);
     len as u64
+}
+
+// --- Vault syscalls ----------------------------------------------------------
+
+fn vault_error(r: Result<(), &'static str>) -> u64 {
+    match r {
+        Ok(()) => 0,
+        Err("bad-passphrase") => ERR_VAULT_AUTH,
+        Err("exists") | Err("already-unlocked") | Err("locked") => ERR_VAULT_STATE,
+        Err(_) => u64::MAX,
+    }
+}
+
+/// Copies `len` bytes from user memory, refusing lengths above `max`.
+fn read_user_bytes(ptr: u64, len: u64, max: usize) -> Result<Vec<u8>, &'static str> {
+    if len > max as u64 {
+        return Err("too-large");
+    }
+    let mut buf = alloc::vec![0u8; len as usize];
+    if !task::copy_from_current(ptr, &mut buf) {
+        return Err("bad-ptr");
+    }
+    Ok(buf)
+}
+
+fn sys_vault_create(pass_ptr: u64, pass_len: u64, iterations: u64) -> u64 {
+    let Ok(pass) = read_user_str(pass_ptr, pass_len, 128) else {
+        return u64::MAX;
+    };
+    let iters = if iterations == 0 {
+        crate::disk_crypto::DEFAULT_ITERATIONS
+    } else {
+        iterations as u32
+    };
+    vault_error(crate::disk_crypto::create(&pass, iters))
+}
+
+fn sys_vault_unlock(pass_ptr: u64, pass_len: u64) -> u64 {
+    let Ok(pass) = read_user_str(pass_ptr, pass_len, 128) else {
+        return ERR_VAULT_AUTH;
+    };
+    vault_error(crate::disk_crypto::unlock(&pass))
+}
+
+fn sys_vault_read(name_ptr: u64, name_len: u64, buf: u64, cap: u64) -> u64 {
+    let Ok(name) = read_user_str(name_ptr, name_len, crate::disk_crypto::MAX_NAME_LEN) else {
+        return u64::MAX;
+    };
+    let Ok(data) = crate::disk_crypto::read_entry(&name) else {
+        return u64::MAX;
+    };
+    if data.len() as u64 > cap {
+        return ERR_VAULT_TOO_SMALL;
+    }
+    if !task::copy_to_current(buf, &data) {
+        return u64::MAX;
+    }
+    data.len() as u64
+}
+
+fn sys_vault_write(name_ptr: u64, name_len: u64, data_ptr: u64, data_len: u64) -> u64 {
+    let Ok(name) = read_user_str(name_ptr, name_len, crate::disk_crypto::MAX_NAME_LEN) else {
+        return u64::MAX;
+    };
+    let Ok(data) = read_user_bytes(data_ptr, data_len, crate::disk_crypto::MAX_DATA_LEN) else {
+        return u64::MAX;
+    };
+    vault_error(crate::disk_crypto::write_entry(&name, &data))
+}
+
+fn sys_vault_list(buf: u64, cap: u64) -> u64 {
+    let Ok(text) = crate::disk_crypto::list_entries() else {
+        return u64::MAX;
+    };
+    let bytes = text.as_bytes();
+    let mut n = bytes.len().min(cap.min(8192) as usize);
+    while n > 0 && !text.is_char_boundary(n) {
+        n -= 1;
+    }
+    if !task::copy_to_current(buf, &bytes[..n]) {
+        return u64::MAX;
+    }
+    n as u64
+}
+
+fn sys_vault_delete(name_ptr: u64, name_len: u64) -> u64 {
+    let Ok(name) = read_user_str(name_ptr, name_len, crate::disk_crypto::MAX_NAME_LEN) else {
+        return u64::MAX;
+    };
+    vault_error(crate::disk_crypto::delete_entry(&name))
 }
 
 // --- Registry syscalls -------------------------------------------------------

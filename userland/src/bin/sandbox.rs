@@ -16,7 +16,7 @@ use user::*;
 ///
 /// `<caps>` is a comma-separated list (`all`, `none`, or names built from
 /// fs-read, fs-write, fs-delete, net, spawn, registry, audio, kill, win32,
-/// sysinfo; `-` and `_` are interchangeable, e.g. `-c fs-read,net`).
+/// sysinfo, vault; `-` and `_` are interchangeable, e.g. `-c fs-read,net`).
 #[unsafe(no_mangle)]
 pub extern "C" fn user_main(argc: i64, argv: *const *const u8) -> i64 {
     let a = |i: i64| -> &'static str { if i < argc { unsafe { arg(argc, argv, i) } } else { "" } };
@@ -86,7 +86,7 @@ fn usage() {
         "usage: sandbox -c <caps> <program> [args...]\n\
          \x20      sandbox enter -c <caps> <program> [args...]\n\
          \x20      sandbox caps | list | probe\n\
-         \x20caps: all, none, or comma list of fs-read,fs-write,fs-delete,net,spawn,registry,audio,kill,win32,sysinfo\n",
+         \x20caps: all, none, or comma list of fs-read,fs-write,fs-delete,net,spawn,registry,audio,kill,win32,sysinfo,vault\n",
     );
 }
 

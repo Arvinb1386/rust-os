@@ -78,6 +78,13 @@ pub const SYS_EXEC_CAPS: u64 = 40;
 pub const SYS_CAPS_GET: u64 = 41;
 pub const SYS_CAPS_DROP: u64 = 42;
 pub const SYS_TASKS: u64 = 43;
+pub const SYS_VAULT_CREATE: u64 = 44;
+pub const SYS_VAULT_UNLOCK: u64 = 45;
+pub const SYS_VAULT_READ: u64 = 46;
+pub const SYS_VAULT_WRITE: u64 = 47;
+pub const SYS_VAULT_LIST: u64 = 48;
+pub const SYS_VAULT_LOCK: u64 = 49;
+pub const SYS_VAULT_DELETE: u64 = 50;
 
 /// Capability bits enforced by the kernel syscall dispatcher (`src/sandbox.rs`).
 pub const CAP_FS_READ: u32 = 1 << 0;
@@ -90,9 +97,10 @@ pub const CAP_AUDIO: u32 = 1 << 6;
 pub const CAP_PROCESS_KILL: u32 = 1 << 7;
 pub const CAP_WIN32: u32 = 1 << 8;
 pub const CAP_SYSINFO: u32 = 1 << 9;
-pub const CAP_ALL: u32 = (1 << 10) - 1;
+pub const CAP_VAULT: u32 = 1 << 10;
+pub const CAP_ALL: u32 = (1 << 11) - 1;
 
-pub const CAP_NAMES: [(u32, &str); 10] = [
+pub const CAP_NAMES: [(u32, &str); 11] = [
     (CAP_FS_READ, "fs-read"),
     (CAP_FS_WRITE, "fs-write"),
     (CAP_FS_DELETE, "fs-delete"),
@@ -103,6 +111,7 @@ pub const CAP_NAMES: [(u32, &str); 10] = [
     (CAP_PROCESS_KILL, "kill"),
     (CAP_WIN32, "win32"),
     (CAP_SYSINFO, "sysinfo"),
+    (CAP_VAULT, "vault"),
 ];
 
 /// Registry value types (Windows `REG_*` codes).
@@ -178,6 +187,13 @@ pub fn failed(r: u64) -> bool {
 /// Return value of a syscall denied by the task's capability mask (`u64::MAX - 2`,
 /// i.e. `-3` / `-EPERM`).
 pub const ERR_CAP_DENIED: u64 = u64::MAX - 2;
+/// Vault errors returned by the vault syscalls: wrong passphrase or tampered
+/// ciphertext, invalid state (locked/exists), destination buffer too small.
+pub const ERR_VAULT_AUTH: u64 = u64::MAX - 20;
+pub const ERR_VAULT_STATE: u64 = u64::MAX - 21;
+pub const ERR_VAULT_TOO_SMALL: u64 = u64::MAX - 22;
+/// Default PBKDF2 iteration count used by the vault when none is given.
+pub const VAULT_DEFAULT_ITERATIONS: u32 = 100_000;
 /// High bit of a wait status: the child died from a fault; low bits hold the vector.
 pub const WAIT_FAULT_BIT: u64 = 1 << 63;
 
@@ -454,6 +470,7 @@ pub fn parse_caps(text: &str) -> core::result::Result<u32, ()> {
             "kill" | "process-kill" => CAP_PROCESS_KILL,
             "win32" => CAP_WIN32,
             "sysinfo" => CAP_SYSINFO,
+            "vault" => CAP_VAULT,
             _ => return Err(()),
         };
         mask |= bit;
@@ -823,6 +840,91 @@ pub fn reg_delete_key(key: &str) -> Result<()> {
     let req: [u64; 4] = [key.as_ptr() as u64, key.len() as u64, 0, 0];
     let r = unsafe { syscall3(SYS_REG_DELETE, req.as_ptr() as u64, 0, 0) };
     if failed(r) { Err(SysError) } else { Ok(()) }
+}
+
+// --- Encrypted vault ---------------------------------------------------------
+
+/// Result type of the vault wrappers: on failure the kernel error code is kept
+/// (`ERR`, `ERR_CAP_DENIED`, `ERR_VAULT_AUTH`, ...).
+pub type VaultResult<T> = core::result::Result<T, u64>;
+
+/// Creates `/vault.dat` protected by `pass` (fails if it already exists).
+pub fn vault_create(pass: &str, iterations: u32) -> VaultResult<()> {
+    if pass.is_empty() {
+        return Err(ERR);
+    }
+    let r = unsafe {
+        syscall3(
+            SYS_VAULT_CREATE,
+            pass.as_ptr() as u64,
+            pass.len() as u64,
+            iterations as u64,
+        )
+    };
+    if r == 0 { Ok(()) } else { Err(r) }
+}
+
+/// Unlocks the vault with `pass`. `Err(ERR_VAULT_AUTH)` means wrong passphrase or
+/// tampered data.
+pub fn vault_unlock(pass: &str) -> VaultResult<()> {
+    let r = unsafe { syscall3(SYS_VAULT_UNLOCK, pass.as_ptr() as u64, pass.len() as u64, 0) };
+    if r == 0 { Ok(()) } else { Err(r) }
+}
+
+/// Locks the vault, wiping the key and cached plaintext.
+pub fn vault_lock() -> VaultResult<()> {
+    let r = unsafe { syscall0(SYS_VAULT_LOCK) };
+    if r == 0 { Ok(()) } else { Err(r) }
+}
+
+/// Writes (creates or replaces) an entry in the unlocked vault.
+pub fn vault_write(name: &str, data: &[u8]) -> VaultResult<()> {
+    let r = unsafe {
+        syscall4(
+            SYS_VAULT_WRITE,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            data.as_ptr() as u64,
+            data.len() as u64,
+        )
+    };
+    if r == 0 { Ok(()) } else { Err(r) }
+}
+
+/// Reads an entry from the unlocked vault.
+pub fn vault_read(name: &str) -> VaultResult<Vec<u8>> {
+    let mut buf = alloc::vec![0u8; 96 * 1024];
+    let r = unsafe {
+        syscall4(
+            SYS_VAULT_READ,
+            name.as_ptr() as u64,
+            name.len() as u64,
+            buf.as_ptr() as u64,
+            buf.len() as u64,
+        )
+    };
+    if failed(r) || r == ERR_VAULT_TOO_SMALL {
+        return Err(r);
+    }
+    buf.truncate(r as usize);
+    Ok(buf)
+}
+
+/// Lists entries as `name<TAB>size` lines.
+pub fn vault_list() -> VaultResult<String> {
+    let mut buf = alloc::vec![0u8; 8192];
+    let r = unsafe { syscall3(SYS_VAULT_LIST, buf.as_ptr() as u64, buf.len() as u64, 0) };
+    if failed(r) {
+        return Err(r);
+    }
+    let n = (r as usize).min(buf.len());
+    Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// Deletes an entry from the unlocked vault.
+pub fn vault_delete(name: &str) -> VaultResult<()> {
+    let r = unsafe { syscall3(SYS_VAULT_DELETE, name.as_ptr() as u64, name.len() as u64, 0) };
+    if r == 0 { Ok(()) } else { Err(r) }
 }
 
 // --- High-level file helpers -------------------------------------------------

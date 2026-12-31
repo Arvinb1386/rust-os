@@ -14,6 +14,7 @@ mod browser;
 mod console;
 mod cpu;
 mod disk;
+mod disk_crypto;
 mod driver;
 mod e1000;
 mod elf;
@@ -423,6 +424,7 @@ pub extern "C" fn _start() -> ! {
                 "user:beep" => setup_payload.user_beep = bytes,
                 "user:reg" => setup_payload.user_reg = bytes,
                 "user:sandbox" => setup_payload.user_sandbox = bytes,
+                "user:vault" => setup_payload.user_vault = bytes,
                 _ => {}
             }
         }
