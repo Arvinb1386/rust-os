@@ -28,6 +28,7 @@ const PSEUDO_PROCESS_HANDLE: u64 = u64::MAX;
 const PSEUDO_THREAD_HANDLE: u64 = u64::MAX - 1;
 const PROCESS_HEAP: u64 = 0x0000_0000_6000_0000;
 const KERNEL32_BASE: u64 = 0x0000_7FFE_0000_0000;
+const ADVAPI32_BASE: u64 = 0x0000_7FFE_0001_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -108,21 +109,21 @@ fn lookup_alloc(addr: u64) -> Option<WinAlloc> {
     })
 }
 
-fn rd_bytes(addr: u64, buf: &mut [u8]) -> bool {
+pub(super) fn rd_bytes(addr: u64, buf: &mut [u8]) -> bool {
     if addr == 0 {
         return false;
     }
     task::copy_from_current(addr, buf)
 }
 
-fn wr_bytes(addr: u64, data: &[u8]) -> bool {
+pub(super) fn wr_bytes(addr: u64, data: &[u8]) -> bool {
     if addr == 0 && !data.is_empty() {
         return false;
     }
     task::copy_to_current(addr, data)
 }
 
-fn rd_u32(addr: u64) -> Option<u32> {
+pub(super) fn rd_u32(addr: u64) -> Option<u32> {
     let mut b = [0u8; 4];
     if rd_bytes(addr, &mut b) {
         Some(u32::from_le_bytes(b))
@@ -131,21 +132,21 @@ fn rd_u32(addr: u64) -> Option<u32> {
     }
 }
 
-fn wr_u32(addr: u64, v: u32) -> bool {
+pub(super) fn wr_u32(addr: u64, v: u32) -> bool {
     if addr == 0 {
         return false;
     }
     wr_bytes(addr, &v.to_le_bytes())
 }
 
-fn wr_u64(addr: u64, v: u64) -> bool {
+pub(super) fn wr_u64(addr: u64, v: u64) -> bool {
     if addr == 0 {
         return false;
     }
     wr_bytes(addr, &v.to_le_bytes())
 }
 
-fn rd_cstr(addr: u64, max: usize) -> Option<Vec<u8>> {
+pub(super) fn rd_cstr(addr: u64, max: usize) -> Option<Vec<u8>> {
     if addr == 0 {
         return None;
     }
@@ -168,7 +169,7 @@ fn rd_cstr(addr: u64, max: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn rd_wide(addr: u64, max_chars: usize) -> Option<String> {
+pub(super) fn rd_wide(addr: u64, max_chars: usize) -> Option<String> {
     if addr == 0 {
         return None;
     }
@@ -187,7 +188,7 @@ fn rd_wide(addr: u64, max_chars: usize) -> Option<String> {
     Some(out)
 }
 
-fn last_error() -> u32 {
+pub(super) fn last_error() -> u32 {
     let mut b = [0u8; 4];
     if rd_bytes(crate::win_abi::TEB_ADDR + crate::win_abi::TEB_OFF_LAST_ERROR as u64, &mut b) {
         u32::from_le_bytes(b)
@@ -196,7 +197,7 @@ fn last_error() -> u32 {
     }
 }
 
-fn set_last_error(e: u32) {
+pub(super) fn set_last_error(e: u32) {
     let _ = wr_bytes(
         crate::win_abi::TEB_ADDR + crate::win_abi::TEB_OFF_LAST_ERROR as u64,
         &e.to_le_bytes(),
@@ -268,6 +269,11 @@ fn mmap_to_win_prot(bits: u64) -> u32 {
 fn is_kernel32(name: &str) -> bool {
     let n = name.trim_end_matches('\0');
     n.eq_ignore_ascii_case("kernel32.dll") || n.eq_ignore_ascii_case("kernel32")
+}
+
+fn is_advapi32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("advapi32.dll") || n.eq_ignore_ascii_case("advapi32")
 }
 
 fn module_handle_for(name: &str) -> u64 {
@@ -533,6 +539,9 @@ fn dispatch_sleep(ms: u64) {
 /// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
 /// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
 pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    if stub_id >= crate::win32::registry::ADVAPI_ID_BASE {
+        return crate::win32::registry::dispatch(stub_id, frame);
+    }
     let a0 = frame.r10;
     let a1 = frame.rdx;
     let a2 = frame.r8;
@@ -713,6 +722,8 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
                 let name = core::str::from_utf8(&raw).unwrap_or("");
                 if is_kernel32(name) {
                     KERNEL32_BASE
+                } else if is_advapi32(name) {
+                    ADVAPI32_BASE
                 } else {
                     set_last_error(ERROR_MOD_NOT_FOUND);
                     0
@@ -727,7 +738,9 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
                 return Win32Action::Value(0);
             };
             let name = core::str::from_utf8(&raw).unwrap_or("");
-            match stubs::lookup("kernel32.dll", name) {
+            match stubs::lookup("kernel32.dll", name)
+                .or_else(|| stubs::lookup("advapi32.dll", name))
+            {
                 Some(va) => va,
                 None => {
                     set_last_error(ERROR_PROC_NOT_FOUND);

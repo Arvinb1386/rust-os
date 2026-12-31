@@ -151,13 +151,23 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
     n
 }
 
-/// Returns the virtual address for stub `name` inside `dll` (case-insensitive DLL match).
-pub fn lookup(dll: &str, name: &str) -> Option<u64> {
-    STUBS.iter().enumerate().find_map(|(i, s)| {
+/// Base of the second stub page, holding the `advapi32.dll` registry stubs.
+pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x1000;
+
+fn lookup_in(defs: &[StubDef], base: u64, dll: &str, name: &str) -> Option<u64> {
+    defs.iter().enumerate().find_map(|(i, s)| {
         if s.dll.eq_ignore_ascii_case(dll) && s.name == name {
-            Some(WIN32_STUB_BASE + (i * STUB_SLOT) as u64)
+            Some(base + (i * STUB_SLOT) as u64)
         } else {
             None
         }
     })
+}
+
+/// Returns the virtual address for stub `name` inside `dll` (case-insensitive DLL
+/// match). `kernel32.dll` stubs live on the first stub page, `advapi32.dll` stubs on
+/// the second.
+pub fn lookup(dll: &str, name: &str) -> Option<u64> {
+    lookup_in(STUBS, WIN32_STUB_BASE, dll, name)
+        .or_else(|| lookup_in(crate::win32::registry::ADVAPI_STUBS, ADVAPI_STUB_BASE, dll, name))
 }

@@ -16,6 +16,7 @@ use core::arch::asm;
 mod ipc_sec;
 mod mem_stress;
 mod pe;
+mod registry;
 mod storage;
 mod sync_smp;
 mod text_render;
@@ -1674,6 +1675,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     pe::run_pe(&mut t);
     win_abi::run_win_abi(&mut t);
     win32::run_win32(&mut t);
+    registry::run_registry(&mut t);
     run_task(&mut t);
     run_shell(&mut t);
     win32::run_exe(&mut t);

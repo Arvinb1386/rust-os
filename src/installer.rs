@@ -35,6 +35,7 @@ pub struct SetupPayload {
     pub user_idle: &'static [u8],
     pub user_wget: &'static [u8],
     pub user_beep: &'static [u8],
+    pub user_reg: &'static [u8],
 }
 
 impl SetupPayload {
@@ -59,11 +60,12 @@ impl SetupPayload {
             user_idle: &[],
             user_wget: &[],
             user_beep: &[],
+            user_reg: &[],
         }
     }
 
     /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
-    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 14] {
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 15] {
         [
             ("/bin/sh", self.user_sh),
             ("/bin/hello", self.user_hello),
@@ -79,6 +81,7 @@ impl SetupPayload {
             ("/bin/idle", self.user_idle),
             ("/bin/wget", self.user_wget),
             ("/bin/beep", self.user_beep),
+            ("/bin/reg", self.user_reg),
         ]
     }
 

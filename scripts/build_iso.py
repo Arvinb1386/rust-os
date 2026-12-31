@@ -33,7 +33,7 @@ LIMINE_DIR = ROOT / "limine"
 KERNEL_ELF = ROOT / "target" / "x86_64-unknown-none" / "release" / "kernel"
 USERLAND_DIR = ROOT / "userland"
 USERLAND_ELF_DIR = USERLAND_DIR / "target" / "x86_64-unknown-none" / "release"
-USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget", "beep"]
+USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget", "beep", "reg"]
 USERLAND_RUSTFLAGS = (
     "-C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib "
     "-C link-arg=-z -C link-arg=max-page-size=0x1000"
@@ -191,6 +191,8 @@ def main() -> int:
         shutil.copyfile(USERLAND_ELF_DIR / b, ISO_ROOT / "boot" / "bin" / b)
     run([sys.executable, str(ROOT / "scripts" / "make_pe_exe.py"),
          str(ISO_ROOT / "boot" / "bin" / "pehello.exe")])
+    run([sys.executable, str(ROOT / "scripts" / "make_reg_exe.py"),
+         str(ISO_ROOT / "boot" / "bin" / "regtest.exe")])
 
     install_limine_bios_mbr(limine)
 

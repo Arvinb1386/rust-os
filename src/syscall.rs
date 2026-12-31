@@ -39,6 +39,17 @@
 //!   32 shutdown(fd, how)                   -> 0 or u64::MAX (0=read, 1=write, 2=both)
 //!   33 audio_tone(freq_hz, duration_ms)   -> 0 or u64::MAX (blocking AC'97 tone playback)
 //!   34 audio_pcm(ptr, count)              -> 0 or u64::MAX (mono i16 samples at 48 kHz from user memory)
+//!   35 reg_get(&req)                      -> bytes written or u64::MAX (req: 6 u64s)
+//!   36 reg_set(&req)                      -> 0 or u64::MAX (req: 7 u64s)
+//!   37 reg_list(&req)                     -> bytes written or u64::MAX (req: 4 u64s)
+//!   38 reg_delete(&req)                   -> 0 or u64::MAX (req: 4 u64s)
+//!
+//! Registry requests are arrays of little-endian u64 fields in user memory:
+//!   reg_get    [key_ptr, key_len, val_ptr, val_len, out_ptr, out_cap]
+//!   reg_set    [key_ptr, key_len, val_ptr, val_len, data_ptr, data_len, type]
+//!   reg_list   [key_ptr, key_len, out_ptr, out_cap]
+//!   reg_delete [key_ptr, key_len, val_ptr, val_len]  (val_len == 0 deletes the key)
+//! `type` is REG_SZ=1, REG_BINARY=3 or REG_DWORD=4; DWORD data is 4 little-endian bytes.
 //!
 //! A socket address is 8 bytes: family u16 LE (AF_INET=2), port u16 LE, IPv4 [u8; 4].
 //!
@@ -92,6 +103,10 @@ pub const SYS_RECVFROM: u64 = 31;
 pub const SYS_SHUTDOWN: u64 = 32;
 pub const SYS_AUDIO_TONE: u64 = 33;
 pub const SYS_AUDIO_PCM: u64 = 34;
+pub const SYS_REG_GET: u64 = 35;
+pub const SYS_REG_SET: u64 = 36;
+pub const SYS_REG_LIST: u64 = 37;
+pub const SYS_REG_DELETE: u64 = 38;
 /// `SYS_WIN32_BASE + stub id` dispatches a `kernel32.dll` call (see `src/win32`).
 pub const SYS_WIN32_BASE: u64 = 0x1000;
 
@@ -287,6 +302,10 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         SYS_SHUTDOWN => sys_shutdown(a0, a1),
         SYS_AUDIO_TONE => sys_audio_tone(a0, a1),
         SYS_AUDIO_PCM => sys_audio_pcm(a0, a1),
+        SYS_REG_GET => sys_reg_get(a0),
+        SYS_REG_SET => sys_reg_set(a0),
+        SYS_REG_LIST => sys_reg_list(a0),
+        SYS_REG_DELETE => sys_reg_delete(a0),
         n if n >= SYS_WIN32_BASE => {
             match crate::win32::api::dispatch((n - SYS_WIN32_BASE) as u32, frame) {
                 crate::win32::api::Win32Action::Exit(code) => {
@@ -482,6 +501,122 @@ fn sys_write(fd: u64, buf: u64, len: u64) -> u64 {
     serial::push_output(&tmp[..len]);
     task::capture_output(&tmp[..len]);
     len as u64
+}
+
+// --- Registry syscalls -------------------------------------------------------
+
+fn read_reg_fields(ptr: u64, count: usize) -> Option<Vec<u64>> {
+    if ptr == 0 || count > 8 {
+        return None;
+    }
+    let mut raw = [0u8; 64];
+    if !task::copy_from_current(ptr, &mut raw[..count * 8]) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+        out.push(u64::from_le_bytes(b));
+    }
+    Some(out)
+}
+
+/// Reads a key/value name; a zero-length field yields an empty name (default value).
+fn read_reg_name(ptr: u64, len: u64) -> Option<String> {
+    if len == 0 {
+        return Some(String::new());
+    }
+    read_user_str(ptr, len, 128).ok()
+}
+
+fn sys_reg_get(req_ptr: u64) -> u64 {
+    let Some(f) = read_reg_fields(req_ptr, 6) else {
+        return u64::MAX;
+    };
+    let (Some(key), Some(name)) = (
+        read_reg_name(f[0], f[1]),
+        read_reg_name(f[2], f[3]),
+    ) else {
+        return u64::MAX;
+    };
+    match crate::registry::get_value(&key, &name) {
+        Ok(v) => sys_copy_text(f[4], f[5], &v.wire_text()),
+        Err(_) => u64::MAX,
+    }
+}
+
+fn sys_reg_set(req_ptr: u64) -> u64 {
+    let Some(f) = read_reg_fields(req_ptr, 7) else {
+        return u64::MAX;
+    };
+    let (Some(key), Some(name)) = (
+        read_reg_name(f[0], f[1]),
+        read_reg_name(f[2], f[3]),
+    ) else {
+        return u64::MAX;
+    };
+    let len = f[5] as usize;
+    if len > 2048 {
+        return u64::MAX;
+    }
+    let mut data = alloc::vec![0u8; len];
+    if len > 0 && (f[4] == 0 || !task::copy_from_current(f[4], &mut data)) {
+        return u64::MAX;
+    }
+    let value = match f[6] as u32 {
+        crate::registry::REG_SZ | crate::registry::REG_EXPAND_SZ => {
+            let text = String::from_utf8_lossy(&data);
+            crate::registry::Value::Sz(text.trim_end_matches('\0').into())
+        }
+        crate::registry::REG_DWORD => {
+            if data.len() < 4 {
+                return u64::MAX;
+            }
+            crate::registry::Value::Dword(u32::from_le_bytes([data[0], data[1], data[2], data[3]]))
+        }
+        crate::registry::REG_BINARY => crate::registry::Value::Binary(data),
+        _ => return u64::MAX,
+    };
+    if crate::registry::create_key(&key).is_err() {
+        return u64::MAX;
+    }
+    if crate::registry::set_value(&key, &name, value).is_ok() {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn sys_reg_list(req_ptr: u64) -> u64 {
+    let Some(f) = read_reg_fields(req_ptr, 4) else {
+        return u64::MAX;
+    };
+    let Some(key) = read_reg_name(f[0], f[1]) else {
+        return u64::MAX;
+    };
+    match crate::registry::list_text(&key) {
+        Ok(text) => sys_copy_text(f[2], f[3], &text),
+        Err(_) => u64::MAX,
+    }
+}
+
+fn sys_reg_delete(req_ptr: u64) -> u64 {
+    let Some(f) = read_reg_fields(req_ptr, 4) else {
+        return u64::MAX;
+    };
+    let Some(key) = read_reg_name(f[0], f[1]) else {
+        return u64::MAX;
+    };
+    let result = if f[3] == 0 {
+        crate::registry::delete_key(&key)
+    } else {
+        let Some(name) = read_reg_name(f[2], f[3]) else {
+            return u64::MAX;
+        };
+        crate::registry::delete_value(&key, &name)
+    };
+    if result.is_ok() { 0 } else { u64::MAX }
 }
 
 // --- Socket syscalls ---------------------------------------------------------

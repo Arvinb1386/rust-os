@@ -44,6 +44,7 @@ mod pic;
 mod power;
 mod program;
 mod ramfs;
+mod registry;
 mod rng;
 mod rtc;
 mod rtl8139;
@@ -363,6 +364,7 @@ pub extern "C" fn _start() -> ! {
                 "user:idle" => setup_payload.user_idle = bytes,
                 "user:wget" => setup_payload.user_wget = bytes,
                 "user:beep" => setup_payload.user_beep = bytes,
+                "user:reg" => setup_payload.user_reg = bytes,
                 _ => {}
             }
         }
@@ -383,6 +385,8 @@ pub extern "C" fn _start() -> ! {
             break;
         }
     }
+    // Built-in registry defaults plus /registry.dat from the boot volume when present.
+    registry::init();
 
     // Normal boot (not the Setup ISO, not headless smoke): start /bin/init as the
     // first user process when the boot volume carries it.

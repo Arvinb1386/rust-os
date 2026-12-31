@@ -6,6 +6,7 @@
 //! `FirstThunk` (IAT) entries to point directly at those stubs.
 
 pub mod api;
+pub mod registry;
 pub mod stubs;
 
 use alloc::string::String;
@@ -79,13 +80,13 @@ fn read_cstr(space: &AddressSpace, va: u64, max_len: usize) -> Option<String> {
 }
 
 /// Allocates and maps the read-execute trampoline page at `WIN32_STUB_BASE`.
-pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
+fn map_stub_table(space: &AddressSpace, base: u64, defs: &[stubs::StubDef]) -> Result<(), &'static str> {
     let hhdm = memory::hhdm_offset();
     let frame = memory::alloc_frame().ok_or("win32-stub-oom")?;
     unsafe {
         let dst = (hhdm + frame) as *mut u8;
         ptr::write_bytes(dst, 0xCC, vmm::PAGE as usize); // INT3 fill for safety
-        for (i, stub) in stubs::STUBS.iter().enumerate() {
+        for (i, stub) in defs.iter().enumerate() {
             let off = i * stubs::STUB_SLOT;
             let mut code = [0u8; stubs::TRAMPOLINE_LEN];
             let n = stubs::write_trampoline(stub.id, &mut code);
@@ -95,10 +96,16 @@ pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
         }
     }
     // User RX page (flags = 0 -> user, read-only, executable).
-    if space.map(WIN32_STUB_BASE, frame, 0).is_err() {
+    if space.map(base, frame, 0).is_err() {
         memory::free_frame(frame);
         return Err("win32-stub-map-failed");
     }
+    Ok(())
+}
+
+pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
+    map_stub_table(space, WIN32_STUB_BASE, stubs::STUBS)?;
+    map_stub_table(space, stubs::ADVAPI_STUB_BASE, registry::ADVAPI_STUBS)?;
     Ok(WIN32_STUB_BASE)
 }
 

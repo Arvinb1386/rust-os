@@ -69,6 +69,15 @@ pub const SYS_RECVFROM: u64 = 31;
 pub const SYS_SHUTDOWN: u64 = 32;
 pub const SYS_AUDIO_TONE: u64 = 33;
 pub const SYS_AUDIO_PCM: u64 = 34;
+pub const SYS_REG_GET: u64 = 35;
+pub const SYS_REG_SET: u64 = 36;
+pub const SYS_REG_LIST: u64 = 37;
+pub const SYS_REG_DELETE: u64 = 38;
+
+/// Registry value types (Windows `REG_*` codes).
+pub const REG_SZ: u64 = 1;
+pub const REG_BINARY: u64 = 3;
+pub const REG_DWORD: u64 = 4;
 
 /// Socket address families and types understood by the `socket` syscall.
 pub const AF_INET: u64 = 2;
@@ -549,6 +558,81 @@ pub fn munmap(addr: *mut u8, len: usize) -> Result<()> {
         return Err(SysError);
     }
     let r = unsafe { syscall3(SYS_MUNMAP, addr as u64, len as u64, 0) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+// --- Registry ----------------------------------------------------------------
+
+/// Reads a value from the kernel registry. Returns the wire text of the value
+/// (`sz:<text>`, `dword:<n>` or `bin:<hex>`).
+pub fn reg_get(key: &str, value: &str) -> Result<String> {
+    let mut out = alloc::vec![0u8; 4096];
+    let req: [u64; 6] = [
+        key.as_ptr() as u64,
+        key.len() as u64,
+        value.as_ptr() as u64,
+        value.len() as u64,
+        out.as_ptr() as u64,
+        out.len() as u64,
+    ];
+    let r = unsafe { syscall3(SYS_REG_GET, req.as_ptr() as u64, 0, 0) };
+    if r == ERR {
+        return Err(SysError);
+    }
+    let n = (r as usize).min(out.len());
+    Ok(String::from_utf8_lossy(&out[..n]).into_owned())
+}
+
+/// Creates `key` (if needed) and stores `data` as a value of type `ty` (`REG_SZ`,
+/// `REG_DWORD` with 4 little-endian bytes, or `REG_BINARY`).
+pub fn reg_set(key: &str, value: &str, ty: u64, data: &[u8]) -> Result<()> {
+    let req: [u64; 7] = [
+        key.as_ptr() as u64,
+        key.len() as u64,
+        value.as_ptr() as u64,
+        value.len() as u64,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        ty,
+    ];
+    let r = unsafe { syscall3(SYS_REG_SET, req.as_ptr() as u64, 0, 0) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+/// Lists a key: one `key <name>` line per subkey and one `value <name> = <data>`
+/// line per value.
+pub fn reg_list(key: &str) -> Result<String> {
+    let mut out = alloc::vec![0u8; 4096];
+    let req: [u64; 4] = [
+        key.as_ptr() as u64,
+        key.len() as u64,
+        out.as_ptr() as u64,
+        out.len() as u64,
+    ];
+    let r = unsafe { syscall3(SYS_REG_LIST, req.as_ptr() as u64, 0, 0) };
+    if r == ERR {
+        return Err(SysError);
+    }
+    let n = (r as usize).min(out.len());
+    Ok(String::from_utf8_lossy(&out[..n]).into_owned())
+}
+
+/// Deletes one value from a key.
+pub fn reg_delete_value(key: &str, value: &str) -> Result<()> {
+    let req: [u64; 4] = [
+        key.as_ptr() as u64,
+        key.len() as u64,
+        value.as_ptr() as u64,
+        value.len() as u64,
+    ];
+    let r = unsafe { syscall3(SYS_REG_DELETE, req.as_ptr() as u64, 0, 0) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+/// Deletes an empty key (a key that still has subkeys cannot be deleted).
+pub fn reg_delete_key(key: &str) -> Result<()> {
+    let req: [u64; 4] = [key.as_ptr() as u64, key.len() as u64, 0, 0];
+    let r = unsafe { syscall3(SYS_REG_DELETE, req.as_ptr() as u64, 0, 0) };
     if r == ERR { Err(SysError) } else { Ok(()) }
 }
 
