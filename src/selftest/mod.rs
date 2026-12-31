@@ -1516,6 +1516,44 @@ fn run_socket_r3(t: &mut Tally, url: &str) {
 }
 
 /// Runs the smoke-test sequence and shuts the machine down; never returns.
+fn run_power(t: &mut Tally) {
+    let Some(info) = crate::power::info() else {
+        t.fail("power", "reason=no-acpi-power-info");
+        return;
+    };
+    let states = crate::power::states_label();
+    if info.pm1a_cnt != 0 && info.states[5] {
+        t.pass(
+            "power",
+            &format!(
+                "s5=ready pm1a_cnt={:#x} slp_typ={} src={} pm1b={} reset={} pwrbtn={} idle={} states=[{}]",
+                info.pm1a_cnt,
+                info.slp_typ_a,
+                if info.slp_typ_from_dsdt { "dsdt" } else { "default" },
+                match info.pm1b_cnt {
+                    Some(a) => format!("{:#x}", a),
+                    None => String::from("none"),
+                },
+                match info.reset_addr {
+                    Some(a) => format!("{:#x}/val={:#x}", a, info.reset_value),
+                    None => String::from("none"),
+                },
+                if info.power_button_armed { "armed" } else { "off" },
+                info.idle_policy,
+                states
+            ),
+        );
+    } else {
+        t.fail(
+            "power",
+            &format!(
+                "reason=no-s5-pm1a_cnt={:#x} slp_typ={} states=[{}]",
+                info.pm1a_cnt, info.slp_typ_a, states
+            ),
+        );
+    }
+}
+
 pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     let n = nic::info();
     marker(&format!(
@@ -1533,6 +1571,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     sync_smp::run_sync_smp(&mut t);
     ipc_sec::run_ipc_sec(&mut t);
     storage::run_storage(&mut t);
+    run_power(&mut t);
     pe::run_pe(&mut t);
     win_abi::run_win_abi(&mut t);
     win32::run_win32(&mut t);

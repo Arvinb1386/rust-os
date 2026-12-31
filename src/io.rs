@@ -26,6 +26,15 @@ pub unsafe fn outw(port: u16, val: u16) {
 }
 
 #[inline]
+pub unsafe fn inw(port: u16) -> u16 {
+    let ret: u16;
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") ret, options(nomem, nostack, preserves_flags));
+    }
+    ret
+}
+
+#[inline]
 pub unsafe fn io_wait() {
     // Writing to unused port 0x80 introduces a tiny ~1us delay for legacy PIC/PS2 hardware.
     unsafe {

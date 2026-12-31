@@ -1,11 +1,7 @@
-//! Hardware info (CPUID) and VM power management helpers (Reboot / Shutdown).
+//! Hardware info (CPUID) and VM power management entry points (Reboot / Shutdown).
 
 use alloc::string::String;
-use core::arch::asm;
 use core::arch::x86_64::__cpuid;
-
-use crate::io::{outb, outw};
-use crate::serial;
 
 pub fn cpu_brand_string() -> String {
     let max_ext = __cpuid(0x8000_0000).eax;
@@ -43,29 +39,9 @@ pub fn cpu_vendor_string() -> &'static str {
 }
 
 pub fn power_reboot() -> ! {
-    serial::_print(format_args!("[SYS] Rebooting VM...\n"));
-    unsafe {
-        // Primary: 8042 keyboard controller CPU reset pulse.
-        outb(0x64, 0xFE);
-        for _ in 0..1_000_000 {
-            core::hint::spin_loop();
-        }
-        // Fallback: PCI reset control register (cold/system reset) for UEFI/modern chipsets.
-        outb(0xCF9, 0x06);
-        loop {
-            asm!("cli; hlt", options(nomem, nostack));
-        }
-    }
+    crate::power::reboot();
 }
 
 pub fn power_shutdown() -> ! {
-    serial::_print(format_args!("[SYS] Shutting down VM...\n"));
-    unsafe {
-        outw(0x604, 0x2000);  // QEMU ACPI
-        outw(0xB004, 0x2000); // Bochs / older QEMU
-        outw(0x4004, 0x3400); // VirtualBox
-        loop {
-            asm!("cli; hlt", options(nomem, nostack));
-        }
-    }
+    crate::power::shutdown();
 }

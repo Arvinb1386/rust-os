@@ -38,6 +38,7 @@ mod pci;
 mod pcnet;
 mod pe;
 mod pic;
+mod power;
 mod program;
 mod ramfs;
 mod rng;
@@ -66,7 +67,6 @@ mod vmm;
 mod win32;
 mod win_abi;
 
-use core::arch::asm;
 use core::panic::PanicInfo;
 
 use limine::{
@@ -120,11 +120,7 @@ static MODULE_REQUEST: ModuleRequest = ModuleRequest::default();
 static _REQUESTS_END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
 fn hlt_loop() -> ! {
-    loop {
-        unsafe {
-            asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
-    }
+    power::idle_loop()
 }
 
 fn firmware_label() -> &'static str {
@@ -231,6 +227,7 @@ pub extern "C" fn _start() -> ! {
                     smp::online_cpus(),
                     smp::current_cpu_id()
                 );
+                power::init(info.rsdp_phys, hhdm_offset);
             }
             None => log::warn!("ACPI tables unavailable"),
         }

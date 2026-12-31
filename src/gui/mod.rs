@@ -11,7 +11,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::arch::asm;
 
 use crate::fat32::Fat32Volume;
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
@@ -288,11 +287,7 @@ pub fn run(
         Some(dims) => dims,
         None => {
             serial::_print(format_args!("[FAIL] No framebuffer available for GUI.\n"));
-            loop {
-                unsafe {
-                    asm!("hlt", options(nomem, nostack));
-                }
-            }
+            crate::power::idle_loop();
         }
     };
 
@@ -1781,6 +1776,8 @@ pub fn run(
                             TEXT_DIM,
                             max_x,
                         );
+                        comp.draw_text(bx, iy + 22, "Power", TEXT_PRIMARY, max_x);
+                        comp.draw_text(bx, iy + 42, &crate::power::summary_line(), TEXT_DIM, max_x);
                     }
                     WIN_FILES => {
                         let tb_y = win.y + TITLEBAR_H + 10;
@@ -2752,8 +2749,6 @@ pub fn run(
             console::blit_frame(comp.pixels());
         }
 
-        unsafe {
-            asm!("hlt", options(nomem, nostack, preserves_flags));
-        }
+        crate::power::idle_once();
     }
 }

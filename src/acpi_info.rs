@@ -28,8 +28,17 @@ pub struct AcpiSummary {
 static ACPI_SUMMARY: Once<AcpiSummary> = Once::new();
 
 #[derive(Clone, Copy)]
-struct HhdmAcpiHandler {
+pub(crate) struct HhdmAcpiHandler {
     hhdm_offset: u64,
+}
+
+/// Re-opens the ACPI tables from a physical RSDP address (used by `power`).
+pub(crate) fn tables(rsdp_phys: u64, hhdm_offset: u64) -> Option<AcpiTables<HhdmAcpiHandler>> {
+    if rsdp_phys == 0 || hhdm_offset == 0 {
+        return None;
+    }
+    let handler = HhdmAcpiHandler { hhdm_offset };
+    unsafe { AcpiTables::from_rsdp(handler, rsdp_phys as usize) }.ok()
 }
 
 impl AcpiHandler for HhdmAcpiHandler {
