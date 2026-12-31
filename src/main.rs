@@ -425,6 +425,7 @@ pub extern "C" fn _start() -> ! {
                 "user:reg" => setup_payload.user_reg = bytes,
                 "user:sandbox" => setup_payload.user_sandbox = bytes,
                 "user:vault" => setup_payload.user_vault = bytes,
+                "user:sysfuzz" => setup_payload.user_sysfuzz = bytes,
                 _ => {}
             }
         }

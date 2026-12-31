@@ -80,6 +80,11 @@ pub fn munmap_current(addr: u64, len: u64) -> u64 {
     if end > vmm::USER_LIMIT {
         return u64::MAX;
     }
+    // Match `mmap`'s per-call limit: an unbounded range would spin over every
+    // page in [addr, end), letting a ring-3 task hang the kernel.
+    if aligned_len / vmm::PAGE > 1024 {
+        return u64::MAX;
+    }
     SCHED.with(|s| {
         let Some(t) = s.current.and_then(|i| s.tasks[i].as_ref()) else {
             return u64::MAX;

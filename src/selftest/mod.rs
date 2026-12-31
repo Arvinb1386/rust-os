@@ -13,6 +13,7 @@
 //! followed by `SMOKE: DONE pass=N fail=M` and an ACPI power-off so QEMU exits.
 
 use core::arch::asm;
+mod fuzz;
 mod ipc_sec;
 mod mem_stress;
 mod pe;
@@ -55,12 +56,22 @@ pub struct SmokeConfig {
     pub js_url: Option<String>,
     /// Optional URL fetched by the ring-3 /bin/wget tool (smoke_net=<url>).
     pub net_url: Option<String>,
+    /// Optional fixed fuzz seed (smoke_seed=<decimal|0xhex>); random when absent.
+    pub fuzz_seed: Option<u64>,
 }
 
 fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
     cmdline
         .split_whitespace()
         .find_map(|tok| tok.strip_prefix(key)?.strip_prefix('='))
+}
+
+fn parse_fuzz_seed(text: &str) -> Option<u64> {
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        text.parse::<u64>().ok()
+    }
 }
 
 /// Returns `Some(config)` when the kernel cmdline contains the token `smoke=1`.
@@ -82,12 +93,14 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
     let net_url = cmdline_value(cmdline, "smoke_net")
         .filter(|u| !u.is_empty())
         .map(String::from);
+    let fuzz_seed = cmdline_value(cmdline, "smoke_seed").and_then(parse_fuzz_seed);
     Some(SmokeConfig {
         manifest_url,
         ping_target,
         browser_url,
         js_url,
         net_url,
+        fuzz_seed,
     })
 }
 
@@ -2079,6 +2092,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     ));
 
     let mut t = Tally { pass: 0, fail: 0 };
+    let fuzz_seed = cfg.fuzz_seed.unwrap_or_else(crate::rng::next_u64);
 
     // CPU-side checks first: they need no network and run before DHCP touches the NIC.
     run_vmm(&mut t);
@@ -2098,6 +2112,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     signing::run_signing(&mut t);
     run_shell(&mut t);
     run_sandbox(&mut t);
+    fuzz::run_fuzz(&mut t, fuzz_seed);
     run_aslr(&mut t);
     run_wx(&mut t);
     run_cpu(&mut t);

@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import secrets
 import shutil
 import socket
 import struct
@@ -38,7 +39,7 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "pehello.exe", "regtest.exe"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "pehello.exe", "regtest.exe"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
 SMOKE_HELLO_TEXT = "HELLO:FROM:FAT32\n"
@@ -399,7 +400,11 @@ def run_qemu(cmd: list[str], qemu_log: Path, timeout: int) -> bool:
 
 
 def analyze(
-    log_text: str, expect_download: bool, expect_browser: bool = False, expect_js: bool = False
+    log_text: str,
+    expect_download: bool,
+    expect_browser: bool = False,
+    expect_js: bool = False,
+    expected_seed: int | None = None,
 ) -> tuple[list[str], list[str]]:
     smoke_lines = [ln.strip() for ln in log_text.splitlines() if "SMOKE:" in ln]
     problems: list[str] = []
@@ -411,9 +416,19 @@ def analyze(
     if "[ OK ] verified boot: kernel signature ok" not in log_text:
         problems.append("missing '[ OK ] verified boot: kernel signature ok' in boot log")
 
-    for name in ("vmm", "task", "signing", "shell", "sandbox", "vault", "aslr", "wx", "cpu", "exe", "init", "text_render", "ui_widgets", "audio", "dhcp", "ping", "update_check"):
+    for name in ("vmm", "task", "signing", "shell", "sandbox", "vault", "fuzz", "aslr", "wx", "cpu", "exe", "init", "text_render", "ui_widgets", "audio", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
+    fuzz_line = next((ln for ln in smoke_lines if "SMOKE: fuzz PASS" in ln), None)
+    if fuzz_line is not None:
+        fm = re.search(r"SMOKE: fuzz PASS iterations=(\d+) seed=(\d+)", fuzz_line)
+        if not fm:
+            problems.append("malformed 'SMOKE: fuzz PASS' line (expected 'iterations=N seed=S ...')")
+        else:
+            if int(fm.group(1)) < 2000:
+                problems.append(f"fuzz iterations too low: iterations={fm.group(1)} (expected >= 2000)")
+            if expected_seed is not None and int(fm.group(2)) != expected_seed:
+                problems.append(f"fuzz seed mismatch: seed={fm.group(2)} expected={expected_seed}")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
     if expect_download and not any("SMOKE: socket PASS" in ln for ln in smoke_lines):
@@ -455,6 +470,7 @@ def main() -> int:
     ap.add_argument("--browser-url", default=None, help="also fetch and parse this URL with the browser engine (smoke_browser=)")
     ap.add_argument("--js-test", action="store_true", help="also run the browser JavaScript page check against the local server (smoke_js=)")
     ap.add_argument("--timeout", type=int, default=240, help="seconds to wait for the VM to power off (default: 240)")
+    ap.add_argument("--fuzz-seed", type=int, default=None, help="seed for the syscall fuzz self-test (default: fresh random)")
     ap.add_argument("--skip-build", action="store_true", help="reuse the existing build/iso_root instead of running 'make iso'")
     ap.add_argument("--qemu", default=None, help="path to qemu-system-x86_64")
     ap.add_argument("--ovmf-code", default=None, help="path to OVMF CODE firmware")
@@ -479,7 +495,8 @@ def main() -> int:
         else:
             manifest_url = args.manifest_url
 
-        smoke_cmdline = f"smoke=1 smoke_manifest={manifest_url}"
+        fuzz_seed = args.fuzz_seed if args.fuzz_seed is not None else secrets.randbits(63)
+        smoke_cmdline = f"smoke=1 smoke_manifest={manifest_url} smoke_seed={fuzz_seed}"
         if expect_download:
             smoke_cmdline += f" smoke_net=http://10.0.2.2:{port}/net.txt"
         if args.browser_url:
@@ -500,14 +517,16 @@ def main() -> int:
         timed_out = run_qemu(cmd, qemu_log, args.timeout)
 
         text = serial_log.read_text(encoding="utf-8", errors="replace") if serial_log.exists() else ""
-        smoke_lines, problems = analyze(text, expect_download, args.browser_url is not None, args.js_test)
+        smoke_lines, problems = analyze(
+            text, expect_download, args.browser_url is not None, args.js_test, expected_seed=fuzz_seed
+        )
         if timed_out:
             problems.insert(0, f"QEMU did not power off within {args.timeout}s (killed)")
 
         print()
         browser_note = f" / browser={args.browser_url}" if args.browser_url else ""
         js_note = " / js-test" if args.js_test else ""
-        print(f"=== {version} / {args.mode} / nic={args.nic} / manifest={manifest_url}{browser_note}{js_note} ===")
+        print(f"=== {version} / {args.mode} / nic={args.nic} / manifest={manifest_url} / fuzz_seed={fuzz_seed}{browser_note}{js_note} ===")
         for ln in smoke_lines:
             print("  " + ln)
         if problems:

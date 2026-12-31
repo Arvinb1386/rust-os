@@ -3,6 +3,16 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [Unreleased]
+### Added
+- **Syscall fuzzing (`src/selftest/fuzz.rs`, `userland/src/bin/sysfuzz.rs`, `src/rng.rs`):**
+  - Deterministic PCG32 generator and a kernel-side fuzz self-test that drives the syscall dispatcher over random syscall numbers and boundary arguments, asserting capability denials, `ENOSYS` for unknown numbers, sane return codes and no frame leaks; prints `SMOKE: fuzz PASS iterations=N seed=...`.
+  - Ring-3 `/bin/sysfuzz [seed] [iterations]` tool for raw syscall fuzzing from a child task, wired into the Setup ISO, installer payload and smoke disk.
+  - `scripts/smoke_test.py --fuzz-seed` passes a fresh random seed via `smoke_seed=` on every run; CI picks a new seed per push.
+### Security
+- `munmap` rejects ranges larger than 1024 pages (matching `mmap`), fixing a ring-3 hang/DoS found by the syscall fuzzer.
+- Added `SECURITY.md`, `docs/security-process.md` and `.github/ISSUE_TEMPLATE/security-fix.md` for private vulnerability reporting, triage, fix, backport and disclosure.
+
 ## [0.41.0] - 2026-12-31
 ### Added
 - **smoltcp TCP/IP stack and ring-3 socket API (`src/net.rs`, `src/syscall.rs`, `src/task/fd.rs`, `src/task/mod.rs`, `Cargo.toml`, `userland/src/lib.rs`, `userland/src/bin/wget.rs`, `scripts/update_server.py`):**

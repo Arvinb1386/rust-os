@@ -94,6 +94,48 @@ pub fn next_u64() -> u64 {
     splitmix64(mixed ^ rdtsc().rotate_right(13) ^ hw.rotate_left(29))
 }
 
+/// Deterministic PCG32 generator (64-bit LCG state, XSH-RR output) for the
+/// syscall fuzz harness: a seed replays the exact same sequence.
+pub struct Pcg32 {
+    state: u64,
+    inc: u64,
+}
+
+impl Pcg32 {
+    pub fn new(seed: u64) -> Self {
+        let mut g = Self {
+            state: 0,
+            inc: (seed ^ 0xDA3E_39CB_94B9_5BDB) | 1,
+        };
+        g.next_u32();
+        g.state = g.state.wrapping_add(seed);
+        g.next_u32();
+        g
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        let old = self.state;
+        self.state = old
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(self.inc);
+        let xorshifted = (((old >> 18) ^ old) >> 27) as u32;
+        let rot = (old >> 59) as u32;
+        xorshifted.rotate_right(rot)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        ((self.next_u32() as u64) << 32) | self.next_u32() as u64
+    }
+
+    /// Uniform value in `[0, bound)` (returns 0 for `bound <= 1`).
+    pub fn below(&mut self, bound: u64) -> u64 {
+        if bound <= 1 {
+            return 0;
+        }
+        ((self.next_u64() as u128 * bound as u128) >> 64) as u64
+    }
+}
+
 pub fn seed() {
     let ts = rtc::unix_timestamp();
     let tsc = rdtsc();

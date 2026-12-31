@@ -44,8 +44,12 @@ jobs:
           make -C limine
           ls -la limine/limine limine/BOOTX64.EFI limine/limine-bios.sys
 
-      - name: Smoke test - UEFI + local OTA (DHCP, ping, HTTP, SHA-256, ELF staging)
-        run: python3 scripts/smoke_test.py --mode uefi --timeout 240
+      - name: Pick per-run syscall fuzz seed
+        id: fuzz
+        run: echo "seed=$(python3 -c 'import secrets; print(secrets.randbits(63))')" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test - UEFI + local OTA (DHCP, ping, HTTP, SHA-256, ELF staging + syscall fuzz)
+        run: python3 scripts/smoke_test.py --mode uefi --timeout 240 --fuzz-seed "${{ steps.fuzz.outputs.seed }}"
 
       - name: Smoke test - BIOS (reuses the ISO built above)
         run: python3 scripts/smoke_test.py --mode bios --timeout 240 --skip-build
