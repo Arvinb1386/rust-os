@@ -1,4 +1,10 @@
-//! Region-scoped blur compositor, SDF rounded rectangles, clay widgets & text rendering.
+//! Software drawing surface: SDF rounded rectangles, frosted-glass blur, clay
+//! surfaces, progress indicators, glyph rendering and cursor sprites.
+//!
+//! [`Canvas`] owns the framebuffer-sized pixel buffer (`0x00RRGGBB` pixels) plus
+//! the cached wallpaper. Call [`Canvas::reset_frame`] before each composited
+//! frame, draw with the primitives below (or the widgets in
+//! [`super::widgets`]), then blit [`Canvas::pixels`] to the screen.
 
 use alloc::string::String;
 use alloc::vec;
@@ -8,28 +14,38 @@ use crate::text_bidi;
 use super::selection::TextSpan;
 use super::theme::*;
 
+/// Mouse cursor sprite selected by the window manager for the current pointer
+/// position or drag edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CursorKind {
+pub enum CursorKind {
+    /// Standard arrow pointer.
     Arrow,
+    /// Diagonal NW-SE resize arrow.
     ResizeNwSe,
+    /// Diagonal NE-SW resize arrow.
     ResizeNeSw,
+    /// Horizontal E-W resize arrow.
     ResizeEw,
+    /// Vertical N-S resize arrow.
     ResizeNs,
+    /// Text I-beam cursor.
     IBeam,
 }
 
-pub(super) struct Compositor {
+/// Off-screen software rendering surface for the Alpha desktop UI.
+pub struct Canvas {
     w: usize,
     h: usize,
     wallpaper: Vec<u32>,
-    pub(super) pixels: Vec<u32>,
+    pixels: Vec<u32>,
     blur_tmp: Vec<u32>,
-    pub(super) text_spans: Vec<TextSpan>,
-    pub(super) record_text: bool,
+    text_spans: Vec<TextSpan>,
+    record_text: bool,
 }
 
-impl Compositor {
-    pub(super) fn new(w: usize, h: usize) -> Self {
+impl Canvas {
+    /// Creates a canvas of `w × h` pixels filled with the default wallpaper.
+    pub fn new(w: usize, h: usize) -> Self {
         let mut comp = Self {
             w,
             h,
@@ -43,9 +59,39 @@ impl Compositor {
         comp
     }
 
+    /// Canvas width in pixels.
+    pub fn width(&self) -> usize {
+        self.w
+    }
+
+    /// Canvas height in pixels.
+    pub fn height(&self) -> usize {
+        self.h
+    }
+
+    /// The composited frame buffer (`0x00RRGGBB` pixels, row-major).
+    pub fn pixels(&self) -> &[u32] {
+        &self.pixels
+    }
+
+    /// Text spans recorded during the current frame, used by global selection.
+    pub fn text_spans(&self) -> &[TextSpan] {
+        &self.text_spans
+    }
+
+    /// Whether [`Canvas::draw_text`] currently records selectable text spans.
+    pub fn recording_text(&self) -> bool {
+        self.record_text
+    }
+
+    /// Enables or disables text-span recording (chrome and labels disable it).
+    pub fn set_recording_text(&mut self, on: bool) {
+        self.record_text = on;
+    }
+
     /// Generates a calm, sculpted monochrome dark backdrop with soft light orbs
     /// and a subtle matte-clay arch/ring so frosted glass blur visibly shines through.
-    pub(super) fn generate_wallpaper(&mut self) {
+    pub fn generate_wallpaper(&mut self) {
         let w = self.w;
         let h = self.h;
         let wi = w as i64;
@@ -127,21 +173,24 @@ impl Compositor {
         }
     }
 
-    pub(super) fn reset_frame(&mut self) {
+    /// Copies the cached wallpaper into the frame buffer and clears text spans.
+    pub fn reset_frame(&mut self) {
         self.pixels.copy_from_slice(&self.wallpaper);
         self.text_spans.clear();
         self.record_text = true;
     }
 
     #[inline]
-    pub(super) fn set_px(&mut self, x: i32, y: i32, color: u32) {
+    /// Writes one opaque pixel, clipping silently to the canvas bounds.
+    pub fn set_px(&mut self, x: i32, y: i32, color: u32) {
         if x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h {
             self.pixels[(y as usize) * self.w + (x as usize)] = color;
         }
     }
 
     #[inline]
-    pub(super) fn blend_px(&mut self, x: i32, y: i32, fg: u32, alpha: u8) {
+    /// Alpha-blends one pixel over the current frame, clipping to bounds.
+    pub fn blend_px(&mut self, x: i32, y: i32, fg: u32, alpha: u8) {
         if alpha == 0 {
             return;
         }
@@ -156,7 +205,7 @@ impl Compositor {
     }
 
     /// Applies a fast 2x-downsampled frosted blur to a bounded region for silky-smooth glassmorphism.
-    pub(super) fn blur_region(&mut self, x: i32, y: i32, w: i32, h: i32, _radius: usize) {
+    pub fn blur_region(&mut self, x: i32, y: i32, w: i32, h: i32, _radius: usize) {
         let x0 = x.clamp(0, self.w as i32) as usize;
         let y0 = y.clamp(0, self.h as i32) as usize;
         let x1 = x.saturating_add(w).clamp(0, self.w as i32) as usize;
@@ -232,7 +281,8 @@ impl Compositor {
         }
     }
 
-    pub(super) fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha: u8) {
+    /// Fills an anti-aliased rounded rectangle with `color` at coverage `alpha`.
+    pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha: u8) {
         if w <= 0 || h <= 0 || alpha == 0 {
             return;
         }
@@ -254,7 +304,8 @@ impl Compositor {
         }
     }
 
-    pub(super) fn draw_rounded_border(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha_top: u8, alpha_bot: u8) {
+    /// Strokes a 1px rounded outline fading from `alpha_top` to `alpha_bot`.
+    pub fn draw_rounded_border(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, color: u32, alpha_top: u8, alpha_bot: u8) {
         if w <= 2 || h <= 2 {
             return;
         }
@@ -285,14 +336,14 @@ impl Compositor {
     }
 
     /// Soft multi-layer ambient shadow for floating clay & glass elements.
-    pub(super) fn draw_soft_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, depth: i32) {
+    pub fn draw_soft_shadow(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, depth: i32) {
         self.fill_rounded_rect(x - depth, y + depth / 2 + 2, w + depth * 2, h + depth, r + depth, SHADOW_COLOR, 28);
         self.fill_rounded_rect(x - depth / 2, y + depth / 2 + 1, w + depth, h + depth / 2, r + depth / 2, SHADOW_COLOR, 42);
         self.fill_rounded_rect(x, y + 3, w, h, r, SHADOW_COLOR, 65);
     }
 
     /// Frosted glass panel: shadow + live blur behind + dark tint + specular rim highlight.
-    pub(super) fn draw_glass_panel(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, tint: u32, tint_alpha: u8, active: bool) {
+    pub fn draw_glass_panel(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, tint: u32, tint_alpha: u8, active: bool) {
         self.draw_soft_shadow(x, y, w, h, r, if active { 14 } else { 9 });
         // Fast frosted blur behind the panel
         self.blur_region(x, y, w, h, 8);
@@ -313,7 +364,7 @@ impl Compositor {
     }
 
     /// Tactile pillowy clay button/card with soft gradient, shadow, and inner bevel.
-    pub(super) fn draw_clay_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, top_c: u32, bot_c: u32, highlight_alpha: u8, shadow: bool) {
+    pub fn draw_clay_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, top_c: u32, bot_c: u32, highlight_alpha: u8, shadow: bool) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -341,13 +392,15 @@ impl Compositor {
         self.draw_rounded_border(x, y, w, h, r, GLASS_TOP_RIM, highlight_alpha, 8);
     }
 
-    pub(super) fn draw_recessed_well(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32) {
+    /// Draws an inset recessed well used for inputs, list backgrounds and tracks.
+    pub fn draw_recessed_well(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32) {
         self.fill_rounded_rect(x, y, w, h, r, CLAY_WELL, 215);
         self.draw_rounded_border(x, y, w, h, r, SHADOW_COLOR, 110, 20);
         self.draw_rounded_border(x, y, w, h, r, GLASS_TOP_RIM, 6, 22);
     }
 
-    pub(super) fn draw_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize) {
+    /// Draws a recessed progress track with a pearl clay fill up to `pct` (0..=100).
+    pub fn draw_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize) {
         let r = h / 2;
         self.draw_recessed_well(x, y, w, h, r);
         let filled = ((w.saturating_sub(4).max(0) as usize) * pct.min(100)) / 100;
@@ -357,7 +410,8 @@ impl Compositor {
     }
 
     /// Smoothly gliding indeterminate progress pill inside a recessed clay track.
-    pub(super) fn draw_colored_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize, top: u32, bot: u32) {
+    /// Like [`Canvas::draw_progress_bar`] with a custom top/bottom fill color.
+    pub fn draw_colored_progress_bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: usize, top: u32, bot: u32) {
         let r = h / 2;
         self.draw_recessed_well(x, y, w, h, r);
         let inner_w = (w - 4).max(0);
@@ -367,7 +421,8 @@ impl Compositor {
         }
     }
 
-    pub(super) fn draw_indeterminate_bar(&mut self, x: i32, y: i32, w: i32, h: i32, tick: u64) {
+    /// Draws a gliding indeterminate pill driven by the PIT tick counter.
+    pub fn draw_indeterminate_bar(&mut self, x: i32, y: i32, w: i32, h: i32, tick: u64) {
         let r = h / 2;
         self.draw_recessed_well(x, y, w, h, r);
         let inner_w = (w - 4).max(10);
@@ -391,7 +446,7 @@ impl Compositor {
     }
 
     /// Crisp 8-dot rotating spinner (pure integer offsets, zero floating point).
-    pub(super) fn draw_spinner(&mut self, cx: i32, cy: i32, r: i32, tick: u64, color: u32) {
+    pub fn draw_spinner(&mut self, cx: i32, cy: i32, r: i32, tick: u64, color: u32) {
         const DIRS: [(i32, i32); 8] = [
             (0, -100),
             (71, -71),
@@ -421,11 +476,13 @@ impl Compositor {
         }
     }
 
-    pub(super) fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32, alpha: u8) {
+    /// Fills an anti-aliased circle centered at `(cx, cy)`.
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: u32, alpha: u8) {
         self.fill_rounded_rect(cx - r, cy - r, r * 2 + 1, r * 2 + 1, r, color, alpha);
     }
 
-    pub(super) fn draw_hline(&mut self, x: i32, y: i32, w: i32, color: u32, alpha: u8) {
+    /// Draws a horizontal hairline of `w` pixels.
+    pub fn draw_hline(&mut self, x: i32, y: i32, w: i32, color: u32, alpha: u8) {
         let x0 = x.clamp(0, self.w as i32);
         let x1 = x.saturating_add(w).clamp(0, self.w as i32);
         for px in x0..x1 {
@@ -472,7 +529,9 @@ impl Compositor {
         drawn_chars
     }
 
-    pub(super) fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, max_x: i32) {
+    /// Draws `text` from `(x, y)` clipped before `max_x`, shaping/reordering RTL runs
+    /// and recording a selectable span unless recording is disabled.
+    pub fn draw_text(&mut self, x: i32, y: i32, text: &str, color: u32, max_x: i32) {
         if !text_bidi::contains_rtl(text) {
             self.draw_run(x, y, text, color, max_x);
             return;
@@ -481,7 +540,8 @@ impl Compositor {
         self.draw_run(x, y, &display, color, max_x);
     }
 
-    pub(super) fn draw_text_centered(&mut self, rect: (i32, i32, i32, i32), text: &str, color: u32) {
+    /// Draws `text` centered inside `(x, y, w, h)` without recording a text span.
+    pub fn draw_text_centered(&mut self, rect: (i32, i32, i32, i32), text: &str, color: u32) {
         let (x, y, w, h) = rect;
         let cols = text_bidi::display_char_count(text);
         let tw = (cols * GLYPH_WIDTH) as i32;
@@ -494,7 +554,9 @@ impl Compositor {
         self.record_text = prev;
     }
 
-    pub(super) fn generate_wallpaper_variant(&mut self, variant: u8) {
+    /// Regenerates the cached wallpaper with one of the three built-in styles
+    /// (`0` obsidian, `1` slate, `2` graphite).
+    pub fn generate_wallpaper_variant(&mut self, variant: u8) {
         let (top_c, bot_c, orb1, orb2, orb3) = match variant {
             1 => (rgb(12, 18, 28), rgb(22, 32, 48), rgb(78, 114, 152), rgb(84, 102, 134), rgb(118, 148, 184)),
             2 => (rgb(18, 18, 20), rgb(34, 34, 38), rgb(112, 112, 118), rgb(96, 94, 98), rgb(156, 156, 162)),
@@ -569,7 +631,8 @@ impl Compositor {
         }
     }
 
-    pub(super) fn draw_cursor_kind(&mut self, mx: i32, my: i32, kind: CursorKind) {
+    /// Draws the requested cursor sprite anchored to the pointer position.
+    pub fn draw_cursor_kind(&mut self, mx: i32, my: i32, kind: CursorKind) {
         let (rows, ox, oy): (&[&str], i32, i32) = match kind {
             CursorKind::Arrow => (&CURSOR_SPRITE, 0, 0),
             CursorKind::ResizeNwSe => (&RESIZE_CURSOR_SPRITE, 6, 6),
@@ -597,7 +660,7 @@ pub(crate) fn text_render_probe(text: &str) -> Result<String, String> {
     use alloc::format;
     let w = 160usize;
     let h = 32usize;
-    let mut comp = Compositor::new(w, h);
+    let mut comp = Canvas::new(w, h);
     comp.reset_frame();
     comp.record_text = true;
     comp.draw_text(2, 4, text, 0xFFFF_FFFF, w as i32);

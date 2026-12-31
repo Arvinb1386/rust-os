@@ -24,25 +24,23 @@ use crate::updater::{self, UpdateJob, UpdateState};
 use crate::{console, disk, memory, mouse, net, nic, serial, sysinfo, version};
 
 
-mod motion;
-mod selection;
 mod settings;
-mod text_input;
-mod theme;
-mod widgets;
 
-/// Renders a sample Persian/mixed string through the compositor text path for the
+/// Renders a sample Persian/mixed string through the canvas text path for the
 /// headless self-test (`SMOKE: text_render`).
 pub(crate) fn text_render_check(text: &str) -> Result<alloc::string::String, alloc::string::String> {
-    widgets::text_render_probe(text)
+    crate::ui::canvas::text_render_probe(text)
 }
 
-use motion::RectAnim;
-use selection::GlobalSelection;
 use settings::{SettingsAction, SettingsState};
-use text_input::TextInput;
-use theme::*;
-use widgets::{Compositor, CursorKind};
+use crate::ui::theme::*;
+use crate::ui::{
+    draw_glass_panel, draw_list_row, draw_text_field, draw_window_chrome, hit_rect, list_row_rect,
+    progress,
+    window_control_hit,
+    Button, ButtonKind, Canvas, CursorKind, GlobalSelection, Rect, RectAnim, TextField,
+    WindowControl,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResizeEdge {
@@ -78,18 +76,8 @@ struct Window {
 }
 
 impl Window {
-    fn close_dot(&self) -> (i32, i32) {
-        (self.x + self.w - 22, self.y + TITLEBAR_H / 2)
-    }
-
-    fn max_dot(&self) -> (i32, i32) {
-        (self.x + self.w - 46, self.y + TITLEBAR_H / 2)
-    }
-
-    fn hit_circle(mx: i32, my: i32, center: (i32, i32), r: i32) -> bool {
-        let dx = mx - center.0;
-        let dy = my - center.1;
-        dx * dx + dy * dy <= r * r
+    fn rect(&self) -> Rect {
+        Rect::new(self.x, self.y, self.w, self.h)
     }
 
     fn in_titlebar(&self, mx: i32, my: i32) -> bool {
@@ -97,7 +85,7 @@ impl Window {
     }
 
     fn in_bounds(&self, mx: i32, my: i32) -> bool {
-        mx >= self.x && mx < self.x + self.w && my >= self.y && my < self.y + self.h
+        self.rect().contains(mx, my)
     }
 
     fn resize_hit(&self, mx: i32, my: i32) -> Option<ResizeEdge> {
@@ -245,7 +233,7 @@ impl CalcState {
 
 struct EditorState {
     filename: String,
-    input: TextInput,
+    input: TextField,
     modified: bool,
     status: String,
 }
@@ -276,11 +264,6 @@ impl EditorState {
             self.status = format!("Saved {}B (RAM)", self.input.text.len());
         }
     }
-}
-
-fn hit_rect(mx: i32, my: i32, rect: (i32, i32, i32, i32)) -> bool {
-    let (x, y, w, h) = rect;
-    mx >= x && mx < x + w && my >= y && my < y + h
 }
 
 fn bring_to_front(order: &mut [usize; WIN_COUNT], target: usize) {
@@ -321,7 +304,7 @@ pub fn run(
         sh
     ));
 
-    let mut comp = Compositor::new(sw, sh);
+    let mut comp = Canvas::new(sw, sh);
 
     let sw_i = sw as i32;
     let sh_i = sh as i32;
@@ -487,7 +470,7 @@ pub fn run(
     let mut new_file_counter: usize = 1;
     let mut editor = EditorState {
         filename: String::from("readme.txt"),
-        input: TextInput::new(4096, true),
+        input: TextField::new(4096, true),
         modified: false,
         status: String::from("Saved"),
     };
@@ -504,9 +487,9 @@ pub fn run(
     );
     let mut fm = crate::file_manager::FileManager::new();
     fm.refresh(mounted_vol.as_ref(), ramfs);
-    let mut filter_input = TextInput::new(32, false);
+    let mut filter_input = TextField::new(32, false);
     let mut browser = crate::browser::Browser::new();
-    let mut url_input = TextInput::new(160, false);
+    let mut url_input = TextField::new(160, false);
     url_input.set_text(&browser.url_input);
     let mut browser_links: Vec<((i32, i32, i32, i32), String, Option<usize>)> = Vec::new();
     let mut url_selecting = false;
@@ -624,7 +607,7 @@ pub fn run(
                 {
                     if let Some(id) = top_open {
                         let w = &windows[id];
-                        global_sel.select_rect((w.x, w.y, w.w, w.h), &comp.text_spans);
+                        global_sel.select_rect((w.x, w.y, w.w, w.h), comp.text_spans());
                         dirty = true;
                     }
                 }
@@ -806,7 +789,7 @@ pub fn run(
                             eff_win,
                             Some(WIN_BROWSER) | Some(WIN_FILES) | Some(WIN_EDITOR) | Some(WIN_TERMINAL)
                         ) && !clipboard.is_empty();
-                        let can_sel_all = has_input_text || !comp.text_spans.is_empty();
+                        let can_sel_all = has_input_text || !comp.text_spans().is_empty();
 
                         match rel_y / item_h {
                             0 if can_cut => match eff_win {
@@ -868,10 +851,10 @@ pub fn run(
                                 Some(WIN_EDITOR) if !editor.input.text.is_empty() => editor.input.select_all(),
                                 Some(id) => {
                                     let w = &windows[id];
-                                    global_sel.select_rect((w.x, w.y, w.w, w.h), &comp.text_spans);
+                                    global_sel.select_rect((w.x, w.y, w.w, w.h), comp.text_spans());
                                 }
                                 None => {
-                                    global_sel.select_rect((0, 0, sw_i, sh_i), &comp.text_spans);
+                                    global_sel.select_rect((0, 0, sw_i, sh_i), comp.text_spans());
                                 }
                             },
                             _ => {}
@@ -990,13 +973,12 @@ pub fn run(
                     }
                     if let Some(idx) = hit_idx {
                         bring_to_front(&mut order, idx);
-                        let close_c = windows[idx].close_dot();
-                        let max_c = windows[idx].max_dot();
-                        if Window::hit_circle(m.x, m.y, close_c, 10) {
+                        let control = window_control_hit(windows[idx].rect(), m.x, m.y);
+                        if control == Some(WindowControl::Close) {
                             windows[idx].open = false;
                             dragging = None;
                             resizing = None;
-                        } else if Window::hit_circle(m.x, m.y, max_c, 10) {
+                        } else if control == Some(WindowControl::Maximize) {
                             let from = (windows[idx].x, windows[idx].y, windows[idx].w, windows[idx].h);
                             windows[idx].toggle_maximize(sw_i, dock_y);
                             let to = (windows[idx].x, windows[idx].y, windows[idx].w, windows[idx].h);
@@ -1475,14 +1457,14 @@ pub fn run(
                     global_sel.focus = Some((m.x, m.y));
                     global_sel.dragging = true;
                     global_sel.pending_anchor = None;
-                    global_sel.recompute(&comp.text_spans);
+                    global_sel.recompute(comp.text_spans());
                     dirty = true;
                 }
             } else if global_sel.dragging {
                 let next = Some((m.x, m.y));
                 if global_sel.focus != next {
                     global_sel.focus = next;
-                    global_sel.recompute(&comp.text_spans);
+                    global_sel.recompute(comp.text_spans());
                     dirty = true;
                 }
             }
@@ -1616,11 +1598,11 @@ pub fn run(
                 }
             }
         }
-        if menu_open && motion::progress(now, menu_open_tick, 14) < 256 {
+        if menu_open && progress(now, menu_open_tick, 14) < 256 {
             animating = true;
             dirty = true;
         }
-        if ctx_menu.is_some() && motion::progress(now, ctx_open_tick, 10) < 256 {
+        if ctx_menu.is_some() && progress(now, ctx_open_tick, 10) < 256 {
             animating = true;
             dirty = true;
         }
@@ -1655,7 +1637,7 @@ pub fn run(
             let dt = crate::rtc::read_datetime();
 
             // --- Minimal Frosted Top Status Bar (system chrome: non-selectable) ---
-            comp.record_text = false;
+            comp.set_recording_text(false);
             comp.blur_region(0, 0, sw_i, TOPBAR_H, 6);
             comp.fill_rounded_rect(0, 0, sw_i, TOPBAR_H, 0, GLASS_BAR_TINT, 178);
             comp.draw_hline(0, TOPBAR_H - 1, sw_i, GLASS_TOP_RIM, 24);
@@ -1725,11 +1707,6 @@ pub fn run(
                 let active = Some(idx) == active_id;
                 let base_alpha = settings.glass_alpha();
                 let win_alpha = if active { base_alpha } else { base_alpha.saturating_sub(24) };
-                comp.draw_glass_panel(win.x, win.y, win.w, win.h, 18, GLASS_TINT, win_alpha, active);
-
-                // Subtle titlebar divider
-                comp.draw_hline(win.x + 18, win.y + TITLEBAR_H, win.w - 36, GLASS_TOP_RIM, if active { 22 } else { 12 });
-
                 let title_text = if win.id == WIN_EDITOR {
                     if editor.modified {
                         format!("Editor  |  {}*", editor.filename)
@@ -1739,21 +1716,8 @@ pub fn run(
                 } else {
                     String::from(win.title)
                 };
-                comp.record_text = false;
-                comp.draw_text(
-                    win.x + 20,
-                    win.y + 9,
-                    &title_text,
-                    if active { TEXT_PRIMARY } else { TEXT_MUTED },
-                    win.x + win.w - 72,
-                );
-
-                // Tactile minimal circular window controls
-                comp.record_text = true;
-                let max_c = win.max_dot();
-                let close_c = win.close_dot();
-                comp.fill_circle(max_c.0, max_c.1, 6, DOT_MAX, if active { 215 } else { 130 });
-                comp.fill_circle(close_c.0, close_c.1, 6, DOT_CLOSE, if active { 235 } else { 145 });
+                draw_window_chrome(&mut comp, win.rect(), &title_text, active, win_alpha, 18);
+                comp.set_recording_text(true);
 
                 let bx = win.x + 20;
                 let by = win.y + TITLEBAR_H + 16;
@@ -1825,20 +1789,15 @@ pub fn run(
                         let btn_open = (win.x + 124, tb_y, 58, 26);
                         let btn_del = (win.x + 188, tb_y, 48, 26);
                         let btn_view = (win.x + 242, tb_y, 56, 26);
-                        comp.draw_clay_rect(btn_up.0, btn_up.1, btn_up.2, btn_up.3, 9, CLAY_TOP, CLAY_BOTTOM, 30, true);
-                        comp.draw_text_centered(btn_up, "Up", if fm.cwd == "/" { TEXT_DIM } else { TEXT_PRIMARY });
-                        comp.draw_clay_rect(btn_new.0, btn_new.1, btn_new.2, btn_new.3, 9, CLAY_TOP, CLAY_BOTTOM, 34, true);
-                        comp.draw_text_centered(btn_new, "New", TEXT_PRIMARY);
-                        comp.draw_clay_rect(btn_open.0, btn_open.1, btn_open.2, btn_open.3, 9, CLAY_TOP, CLAY_BOTTOM, 34, true);
-                        comp.draw_text_centered(btn_open, "Open", TEXT_PRIMARY);
-                        comp.draw_clay_rect(btn_del.0, btn_del.1, btn_del.2, btn_del.3, 9, CLAY_TOP, CLAY_BOTTOM, 26, true);
-                        comp.draw_text_centered(btn_del, "Del", TEXT_MUTED);
+                        Button::new(Rect::from_tuple(btn_up), "Up").enabled(fm.cwd != "/").draw(&mut comp);
+                        Button::new(Rect::from_tuple(btn_new), "New").draw(&mut comp);
+                        Button::new(Rect::from_tuple(btn_open), "Open").draw(&mut comp);
+                        Button::new(Rect::from_tuple(btn_del), "Del").kind(ButtonKind::Muted).draw(&mut comp);
                         let view_lbl = match fm.view {
                             crate::file_manager::ViewMode::List => "Grid",
                             crate::file_manager::ViewMode::Grid => "List",
                         };
-                        comp.draw_clay_rect(btn_view.0, btn_view.1, btn_view.2, btn_view.3, 9, CLAY_TOP, CLAY_BOTTOM, 30, true);
-                        comp.draw_text_centered(btn_view, view_lbl, TEXT_PRIMARY);
+                        Button::new(Rect::from_tuple(btn_view), view_lbl).draw(&mut comp);
 
                         let storage_lbl = if mounted_vol.is_some() { "FAT32" } else { "RamFS" };
                         let storage_dot = if mounted_vol.is_some() { STATUS_SAGE } else { TEXT_DIM };
@@ -1867,6 +1826,7 @@ pub fn run(
                         let body_h = (win.y + win.h - 14 - body_y).max(60);
                         let sb_x = win.x + 16;
                         let sb_w = 82;
+                        let sidebar_rect = Rect::new(sb_x, body_y, sb_w, body_h);
                         comp.draw_recessed_well(sb_x, body_y, sb_w, body_h, 11);
                         for (i, &(label, path)) in crate::file_manager::QUICK_ACCESS.iter().enumerate() {
                             let ry = body_y + 6 + (i as i32) * 28;
@@ -1874,14 +1834,14 @@ pub fn run(
                                 break;
                             }
                             let is_cur = fm.cwd.eq_ignore_ascii_case(path);
-                            if is_cur {
-                                comp.draw_clay_rect(sb_x + 4, ry, sb_w - 8, 24, 7, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 44, false);
-                            }
+                            let row_rect = list_row_rect(sidebar_rect, i, 28, 24, 4);
+                            draw_list_row(&mut comp, row_rect, is_cur, false);
                             comp.draw_text(sb_x + 12, ry + 3, label, if is_cur { TEXT_PRIMARY } else { TEXT_MUTED }, sb_x + sb_w - 6);
                         }
 
                         let list_x = sb_x + sb_w + 8;
                         let list_w = ((win.w - sb_w - 48) * 52 / 100).max(150);
+                        let list_rect = Rect::new(list_x, body_y, list_w, body_h);
                         comp.draw_recessed_well(list_x, body_y, list_w, body_h, 12);
 
                         let items = fm.filtered();
@@ -1893,7 +1853,12 @@ pub fn run(
                                         break;
                                     }
                                     if i == fm.selected {
-                                        comp.draw_clay_rect(list_x + 4, ry, list_w - 8, 24, 7, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 46, false);
+                                        draw_list_row(
+                                            &mut comp,
+                                            list_row_rect(list_rect, i, 28, 24, 4),
+                                            true,
+                                            false,
+                                        );
                                     }
                                     let (glyph_ch, badge_col) = item.badge();
                                     comp.fill_rounded_rect(list_x + 10, ry + 3, 18, 18, 5, badge_col, 210);
@@ -1980,10 +1945,13 @@ pub fn run(
                         let tb_y = win.y + TITLEBAR_H + 10;
                         let btn_save = (win.x + 16, tb_y, 72, 26);
                         let btn_new_ed = (win.x + 96, tb_y, 64, 26);
-                        comp.draw_clay_rect(btn_save.0, btn_save.1, btn_save.2, btn_save.3, 10, PEARL_TOP, PEARL_BOT, 90, true);
-                        comp.draw_text_centered(btn_save, "Save", TEXT_DARK);
-                        comp.draw_clay_rect(btn_new_ed.0, btn_new_ed.1, btn_new_ed.2, btn_new_ed.3, 10, CLAY_TOP, CLAY_BOTTOM, 34, true);
-                        comp.draw_text_centered(btn_new_ed, "New", TEXT_PRIMARY);
+                        Button::new(Rect::from_tuple(btn_save), "Save")
+                            .kind(ButtonKind::Pearl)
+                            .radius(10)
+                            .draw(&mut comp);
+                        Button::new(Rect::from_tuple(btn_new_ed), "New")
+                            .radius(10)
+                            .draw(&mut comp);
 
                         let dot_color = if editor.modified { TEXT_PRIMARY } else { STATUS_SAGE };
                         comp.fill_circle(win.x + 180, tb_y + 13, 3, dot_color, 230);
@@ -2404,24 +2372,26 @@ pub fn run(
                         let btn_go = (win.x + win.w - 58, tb_y, 46, 26);
                         let url_x = win.x + 124;
                         let url_w = (btn_go.0 - url_x - 6).max(80);
-                        comp.draw_clay_rect(btn_back.0, btn_back.1, btn_back.2, btn_back.3, 8, CLAY_TOP, CLAY_BOTTOM, 30, true);
-                        comp.draw_text_centered(btn_back, "Back", if browser.history.is_empty() { TEXT_DIM } else { TEXT_PRIMARY });
-                        comp.draw_clay_rect(btn_home.0, btn_home.1, btn_home.2, btn_home.3, 8, CLAY_TOP, CLAY_BOTTOM, 30, true);
-                        comp.draw_text_centered(btn_home, "Home", TEXT_PRIMARY);
-                        comp.draw_recessed_well(url_x, tb_y, url_w, 26, 8);
+                        Button::new(Rect::from_tuple(btn_back), "Back")
+                            .radius(8)
+                            .enabled(!browser.history.is_empty())
+                            .draw(&mut comp);
+                        Button::new(Rect::from_tuple(btn_home), "Home")
+                            .radius(8)
+                            .draw(&mut comp);
                         let show_caret = active && (now / (TIMER_HZ / 2)) % 2 == 0;
-                        url_input.draw_single_line(
+                        draw_text_field(
                             &mut comp,
-                            url_x,
-                            tb_y,
-                            url_w,
-                            26,
+                            &mut url_input,
+                            Rect::new(url_x, tb_y, url_w, 26),
                             active,
                             show_caret,
                             "Enter URL...",
                         );
-                        comp.draw_clay_rect(btn_go.0, btn_go.1, btn_go.2, btn_go.3, 8, PEARL_TOP, PEARL_BOT, 88, true);
-                        comp.draw_text_centered(btn_go, "Go", TEXT_DARK);
+                        Button::new(Rect::from_tuple(btn_go), "Go")
+                            .kind(ButtonKind::Pearl)
+                            .radius(8)
+                            .draw(&mut comp);
 
                         let view_y = win.y + TITLEBAR_H + 42;
                         let view_h = (win.y + win.h - 26 - view_y).max(60);
@@ -2450,7 +2420,7 @@ pub fn run(
                             let max_cols = (inner_w as usize) / GLYPH_WIDTH;
                             let has_box = st.bg.is_some() || st.border_color.is_some();
 
-                            let draw_aligned = |comp: &mut Compositor, y: i32, text: &str, col: u32| -> i32 {
+                            let draw_aligned = |comp: &mut Canvas, y: i32, text: &str, col: u32| -> i32 {
                                 let tw = (text.chars().count() * GLYPH_WIDTH).min(inner_w as usize) as i32;
                                 let tx = match st.align {
                                     crate::browser::TextAlign::Center => px + ((inner_w - tw).max(0)) / 2,
@@ -2550,9 +2520,9 @@ pub fn run(
                         comp.draw_text(win.x + 16, win.y + win.h - 22, &format!("{}  |  {}", browser.title, browser.status), TEXT_DIM, win.x + win.w - 16);
                     }
                     WIN_SETTINGS => {
-                        comp.record_text = false;
+                        comp.set_recording_text(false);
                         settings::draw(&mut comp, &settings, win.x, win.y, win.w, win.h);
-                        comp.record_text = true;
+                        comp.set_recording_text(true);
                     }
                     WIN_INSTALLER => {
                         let card_w = win.w - 40;
@@ -2630,8 +2600,8 @@ pub fn run(
             }
 
             // --- Centered Floating Glass-Clay Dock (system chrome: non-selectable) ---
-            comp.record_text = false;
-            comp.draw_glass_panel(dock_x, dock_y, dock_w, DOCK_H, 22, GLASS_BAR_TINT, 196, true);
+            comp.set_recording_text(false);
+            draw_glass_panel(&mut comp, Rect::new(dock_x, dock_y, dock_w, DOCK_H), GLASS_BAR_TINT, 196, true, 22);
             let dock_specs: [((i32, i32, i32, i32), &str, bool); 8] = [
                 (dock_apps, "Apps", menu_open),
                 (dock_web, "Web", windows[WIN_BROWSER].open),
@@ -2650,15 +2620,18 @@ pub fn run(
                     dirty = true;
                 }
                 let lift_rect = (rect.0, rect.1 + dock_lifts[di], rect.2, rect.3);
-                let (top_c, bot_c, fg) = if is_open && label == "Apps" {
-                    (PEARL_TOP, PEARL_BOT, TEXT_DARK)
+                let kind = if is_open && label == "Apps" {
+                    ButtonKind::Pearl
                 } else if hovered || is_open {
-                    (CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, TEXT_PRIMARY)
+                    ButtonKind::Active
                 } else {
-                    (CLAY_TOP, CLAY_BOTTOM, TEXT_MUTED)
+                    ButtonKind::Muted
                 };
-                comp.draw_clay_rect(lift_rect.0, lift_rect.1, lift_rect.2, lift_rect.3, 13, top_c, bot_c, if hovered { 68 } else if is_open { 52 } else { 28 }, true);
-                comp.draw_text_centered(lift_rect, label, fg);
+                Button::new(Rect::from_tuple(lift_rect), label)
+                    .kind(kind)
+                    .radius(13)
+                    .hovered(hovered)
+                    .draw(&mut comp);
                 if is_open && label != "Apps" {
                     comp.fill_rounded_rect(
                         lift_rect.0 + lift_rect.2 / 2 - 7,
@@ -2673,14 +2646,14 @@ pub fn run(
             }
 
             // --- Global Text Selection Highlights ---
-            comp.record_text = false;
+            comp.set_recording_text(false);
             for &(hx, hy, hw, hh) in &global_sel.highlights {
                 comp.fill_rounded_rect(hx, hy, hw, hh, 2, SEL_BG, 128);
             }
 
             // --- Frosted Popover Menu (animated slide-up + fade) ---
             if menu_open {
-                let p = motion::progress(now, menu_open_tick, 14);
+                let p = progress(now, menu_open_tick, 14);
                 let slide_y = ((256 - p) as i32 * 14) / 256;
                 let my_anim = menu_y + slide_y;
                 let m_alpha = ((218 * p) / 256) as u8;
@@ -2693,9 +2666,7 @@ pub fn run(
                     if i == 7 {
                         comp.draw_hline(menu_x + 18, iy - 2, menu_w - 36, DIVIDER, 130);
                     }
-                    if hit_rect(m.x, m.y, item_rect) {
-                        comp.draw_clay_rect(item_rect.0, item_rect.1, item_rect.2, item_rect.3, 9, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 42, false);
-                    }
+                    draw_list_row(&mut comp, Rect::from_tuple(item_rect), false, hit_rect(m.x, m.y, item_rect));
                     comp.draw_text(
                         menu_x + 22,
                         iy + 4,
@@ -2708,7 +2679,7 @@ pub fn run(
 
             // --- Right-Click Context Menu (animated pop-in + fade) ---
             if let Some((cx, cy, target_win)) = ctx_menu {
-                let p = motion::progress(now, ctx_open_tick, 10);
+                let p = progress(now, ctx_open_tick, 10);
                 let cy_anim = cy - ((256 - p) as i32 * 8) / 256;
                 let c_alpha = ((224 * p) / 256) as u8;
                 let eff_win = target_win.or(active_id);
@@ -2731,7 +2702,7 @@ pub fn run(
                         eff_win,
                         Some(WIN_BROWSER) | Some(WIN_FILES) | Some(WIN_EDITOR) | Some(WIN_TERMINAL)
                     ) && !clipboard.is_empty(),
-                    has_input_text || !comp.text_spans.is_empty(),
+                    has_input_text || !comp.text_spans().is_empty(),
                 ];
                 let cw = 136;
                 let item_h = 26;
@@ -2742,9 +2713,7 @@ pub fn run(
                 for i in 0..4 {
                     let iy = cy_anim + 4 + (i as i32) * item_h;
                     let rect = (cx + 4, iy, cw - 8, item_h - 2);
-                    if enabled[i] && hit_rect(m.x, m.y, rect) {
-                        comp.draw_clay_rect(rect.0, rect.1, rect.2, rect.3, 6, CLAY_ACTIVE_TOP, CLAY_ACTIVE_BOT, 42, false);
-                    }
+                    draw_list_row(&mut comp, Rect::from_tuple(rect), false, enabled[i] && hit_rect(m.x, m.y, rect));
                     let fg = if enabled[i] { TEXT_PRIMARY } else { TEXT_DIM };
                     comp.draw_text(cx + 12, iy + 4, labels[i], fg, cx + cw - 34);
                     comp.draw_text(cx + cw - 28, iy + 4, hints[i], TEXT_DIM, cx + cw - 6);
@@ -2780,7 +2749,7 @@ pub fn run(
                 CursorKind::Arrow
             };
             comp.draw_cursor_kind(m.x, m.y, cursor_kind);
-            console::blit_frame(&comp.pixels);
+            console::blit_frame(comp.pixels());
         }
 
         unsafe {

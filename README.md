@@ -16,10 +16,11 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 4. [Build & Run (QEMU)](#build--run-qemu)
 5. [Running in Oracle VirtualBox](#running-in-oracle-virtualbox)
 6. [Using the Desktop & Built-in Apps](#using-the-desktop--built-in-apps)
-7. [Direct GitHub HTTPS OTA Updates & Local Test Server](#direct-github-https-ota-updates--local-test-server)
-8. [Versioning Rules](#versioning-rules)
-9. [Troubleshooting](#troubleshooting)
-10. [Known Limitations & Roadmap](#known-limitations--roadmap)
+7. [UI Library (`src/ui/`)](#ui-library-srcui)
+8. [Direct GitHub HTTPS OTA Updates & Local Test Server](#direct-github-https-ota-updates--local-test-server)
+9. [Versioning Rules](#versioning-rules)
+10. [Troubleshooting](#troubleshooting)
+11. [Known Limitations & Roadmap](#known-limitations--roadmap)
 
 ---
 
@@ -138,7 +139,8 @@ rust-os/
     ├── net.rs            # Non-blocking ETH/ARP/IPv4/ICMP/UDP/DHCP/DNS/TCP/HTTP
     ├── tls.rs            # Non-blocking rustls TLS 1.3 / 1.2 sans-I/O client
     ├── updater.rs        # GitHub Releases / latest.json OTA updater + SHA-256
-    └── gui.rs            # Dark Clay + Glassmorphism desktop & all 5 apps
+    ├── ui/               # Public UI library: Canvas, theme tokens, widgets
+    └── gui/              # Dark Clay + Glassmorphism desktop, window manager & apps
 ```
 
 ---
@@ -281,6 +283,38 @@ The smoke test runs `SMOKE: task PASS ...` (ELF validation, two tasks with exit 
   - `Enter` inside the **Update** URL field triggers a non-blocking update check.
   - Only one network job runs at a time: starting DHCP, Ping, Check or Download stops a conflicting job or is rejected while another transfer is running.
 - **Menu Actions:** Launch any app, **Reboot**, or **Shutdown** (QEMU/VirtualBox ACPI power-off).
+
+---
+
+## UI Library (`src/ui/`)
+
+The desktop's Dark Clay + Frosted Glass toolkit is a documented, crate-public module under `src/ui/` (the GUI and apps consume it directly instead of reaching into drawing internals):
+
+- **`geometry`** — integer `Rect` layout plus pure hit-test helpers (`Rect::contains`, `Rect::inset`, `Rect::split_row`/`split_col`, `hit_circle`, `hit_rect`).
+- **`theme`** — palette tokens (`CLAY_TOP`, `CLAY_ACTIVE_TOP`, `CLAY_WELL`, `PEARL_TOP`, `GLASS_TINT`, `TEXT_PRIMARY`, `STATUS_SAGE`, `SEL_BG`, ...), metrics (`TOPBAR_H`, `DOCK_H`, `TITLEBAR_H`) and color math (`rgb`, `blend`, `rounded_rect_alpha`).
+- **`canvas`** — the `Canvas` drawing surface (formerly the internal `Compositor`): SDF rounded rectangles, frosted-glass blur, soft shadows, clay surfaces, recessed wells, progress bars, spinners, shaped/RTL text with span recording, and cursor sprites.
+- **`widgets`** — reusable widgets built on `Canvas`:
+  - `Button::new(rect, label).kind(ButtonKind::Pearl).draw(&mut canvas)` (Clay, Pearl, Danger, Muted, Active styles)
+  - `draw_toggle(canvas, rect, on, focused)` and pure `toggle_knob_rect(rect, on)`
+  - `draw_list_row(canvas, rect, selected, hovered)` and `list_row_rect(list, index, stride, height, inset)`
+  - `draw_text_field(canvas, &mut field, rect, focused, show_caret, placeholder)` over a `TextField`
+  - `draw_glass_panel(...)` and `draw_window_chrome(canvas, rect, title, active, alpha, radius)`
+  - pure `window_controls(rect)` / `window_control_hit(rect, x, y)` for the close/maximize dots
+- **`text_input`** — `TextField` editing state (caret, selection, clipboard, UTF-8-safe input).
+- **`selection`** — `TextSpan` recording and `GlobalSelection`.
+- **`motion`** — integer `ease_out_cubic`, `progress` and `RectAnim` transitions.
+
+```rust
+use crate::ui::{Button, ButtonKind, Canvas, Rect};
+
+let mut canvas = Canvas::new(1280, 800);
+canvas.reset_frame();
+Button::new(Rect::new(16, 16, 96, 28), "Open")
+    .kind(ButtonKind::Pearl)
+    .draw(&mut canvas);
+```
+
+The module docs (`src/ui/mod.rs`) describe each layer, and the headless self-test `SMOKE: ui_widgets` validates the pure layout/hit-test helpers plus an off-screen render of every widget.
 
 ---
 

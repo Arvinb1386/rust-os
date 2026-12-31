@@ -2,7 +2,7 @@
 
 /// Cubic ease-out mapping `t` in `0..=256` to `0..=256` (zero floating point).
 #[inline]
-pub(super) fn ease_out_cubic(t_256: u32) -> u32 {
+pub fn ease_out_cubic(t_256: u32) -> u32 {
     let t = t_256.min(256);
     let inv = 256 - t;
     let inv3 = (inv * inv * inv) >> 16; // 0..=256
@@ -11,7 +11,7 @@ pub(super) fn ease_out_cubic(t_256: u32) -> u32 {
 
 /// Animates a single `i32` property from `start` to `target` over `duration` ticks.
 #[derive(Clone, Copy)]
-pub(super) struct RectAnim {
+pub struct RectAnim {
     sx: i32,
     sy: i32,
     sw: i32,
@@ -26,7 +26,7 @@ pub(super) struct RectAnim {
 }
 
 impl RectAnim {
-    pub(super) const fn idle() -> Self {
+    pub const fn idle() -> Self {
         Self {
             sx: 0,
             sy: 0,
@@ -42,7 +42,7 @@ impl RectAnim {
         }
     }
 
-    pub(super) fn start(
+    pub fn start(
         &mut self,
         from: (i32, i32, i32, i32),
         to: (i32, i32, i32, i32),
@@ -63,7 +63,7 @@ impl RectAnim {
     }
 
     /// Steps the animation, returning `Some((x, y, w, h))` while in progress.
-    pub(super) fn step(&mut self, now: u64) -> Option<(i32, i32, i32, i32)> {
+    pub fn step(&mut self, now: u64) -> Option<(i32, i32, i32, i32)> {
         if !self.active {
             return None;
         }
@@ -86,14 +86,14 @@ impl RectAnim {
     }
 
     #[inline]
-    pub(super) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.active
     }
 }
 
 /// Returns eased progress in `0..=256` starting at `start_tick` over `dur` ticks.
 #[inline]
-pub(super) fn progress(now: u64, start_tick: u64, dur: u64) -> u32 {
+pub fn progress(now: u64, start_tick: u64, dur: u64) -> u32 {
     if dur == 0 {
         return 256;
     }

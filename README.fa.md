@@ -206,3 +206,30 @@ http://10.0.2.2:8000/latest.json
   - پایپ، ریدایرکت، quote و ابزارهای بیشتر (مثل `mkdir`، `rm`، `cp`) در shell روی پایهٔ `open`/`read`/`close`/`readdir`.
   - درایور صدا (`AC97` / `Intel HDA`).
   - اضافه کردن پشتیبانی از فونت یونیکد/فارسی در دسکتاپ.
+
+---
+
+## ۸. کتابخانهٔ رابط کاربری (`src/ui/`)
+
+ابزارهای گرافیکی دسکتاپ (تم Dark Clay + Frosted Glass) اکنون در ماژول عمومی و مستند `src/ui/` قرار دارند و خود دسکتاپ و برنامه‌ها از آن استفاده می‌کنند:
+
+- **`geometry`** — مستطیل صحیح `Rect` و توابع خالص تشخیص برخورد (`Rect::contains`، `Rect::inset`، `Rect::split_row`/`split_col`، `hit_circle`).
+- **`theme`** — رنگ‌های پالت (`CLAY_TOP`، `CLAY_ACTIVE_TOP`، `CLAY_WELL`، `PEARL_TOP`، `GLASS_TINT`، `TEXT_PRIMARY`، `STATUS_SAGE`، `SEL_BG` و ...)، اندازه‌ها (`TOPBAR_H`، `DOCK_H`، `TITLEBAR_H`) و توابع رنگ (`rgb`، `blend`، `rounded_rect_alpha`).
+- **`canvas`** — سطح ترسیم `Canvas` (همان `Compositor` داخلی سابق): مستطیل‌های گرد ضدپله، بلور شیشه‌ای، سایه‌های نرم، سطوح سفالی، چاهک‌های فرورفته، نوار پیشرفت، اسپینر، متن شکل‌یافته/راست‌به‌چپ با ثبت بازه‌های متنی و نشانگر ماوس.
+- **`widgets`** — ویجت‌های قابل استفادهٔ مجدد: `Button` (سبک‌های Clay/Pearl/Danger/Muted/Active)، `draw_toggle` و `toggle_knob_rect`، `draw_list_row` و `list_row_rect`، `draw_text_field` روی `TextField`، `draw_glass_panel` و `draw_window_chrome` به‌همراه `window_controls`/`window_control_hit` برای دکمه‌های بستن و بزرگ‌کردن پنجره.
+- **`text_input`** — وضعیت ویرایش `TextField` (مکان‌نما، انتخاب، کلیپ‌بورد و ورودی امن UTF-8).
+- **`selection`** — ثبت `TextSpan` و انتخاب سراسری `GlobalSelection`.
+- **`motion`** — انیمیشن‌های صحیح `ease_out_cubic`، `progress` و `RectAnim`.
+
+```rust
+use crate::ui::{Button, ButtonKind, Canvas, Rect};
+
+let mut canvas = Canvas::new(1280, 800);
+canvas.reset_frame();
+Button::new(Rect::new(16, 16, 96, 28), "Open")
+    .kind(ButtonKind::Pearl)
+    .draw(&mut canvas);
+```
+
+مستندات ماژول در `src/ui/mod.rs` هر لایه را توضیح می‌دهد و تست خودکار `SMOKE: ui_widgets` توابع خالص چیدمان/برخورد و رندر آفلاین همهٔ ویجت‌ها را بررسی می‌کند.
+

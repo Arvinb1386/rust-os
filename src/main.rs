@@ -56,6 +56,7 @@ mod task;
 mod terminal;
 mod text_bidi;
 mod tls;
+mod ui;
 mod updater;
 mod version;
 mod vfs;

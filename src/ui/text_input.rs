@@ -1,4 +1,9 @@
-//! Reusable text editing widget with caret movement, selection, and clipboard ops.
+//! Single-line / multi-line text field widget with caret movement, selection,
+//! clipboard operations, and rendering onto a [`Canvas`](super::canvas::Canvas).
+//!
+//! [`TextField`] owns only editing state; call [`TextField::handle_key`] for
+//! keyboard input and [`TextField::draw_single_line`] (or
+//! [`super::widgets::draw_text_field`]) to render it.
 
 use alloc::string::String;
 
@@ -6,9 +11,10 @@ use crate::font::GLYPH_WIDTH;
 use crate::keyboard::KeyEvent;
 
 use super::theme::{PEARL_TOP, SEL_BG, TEXT_DIM, TEXT_PRIMARY};
-use super::widgets::Compositor;
+use super::canvas::Canvas;
 
-pub(super) struct TextInput {
+/// Editable text state for a single-line or multi-line text field.
+pub struct TextField {
     pub text: String,
     pub caret: usize,
     pub sel_anchor: Option<usize>,
@@ -17,8 +23,9 @@ pub(super) struct TextInput {
     pub multiline: bool,
 }
 
-impl TextInput {
-    pub(super) fn new(max_len: usize, multiline: bool) -> Self {
+impl TextField {
+    /// Creates an empty text field with a byte limit and optional multi-line mode.
+    pub fn new(max_len: usize, multiline: bool) -> Self {
         Self {
             text: String::new(),
             caret: 0,
@@ -29,7 +36,8 @@ impl TextInput {
         }
     }
 
-    pub(super) fn set_text(&mut self, s: &str) {
+    /// Replaces the contents and moves the caret to the end.
+    pub fn set_text(&mut self, s: &str) {
         self.text = String::from(s);
         self.caret = self.char_len();
         self.sel_anchor = None;
@@ -37,11 +45,13 @@ impl TextInput {
     }
 
     #[inline]
-    pub(super) fn char_len(&self) -> usize {
+    /// Number of Unicode scalar values in the field.
+    pub fn char_len(&self) -> usize {
         self.text.chars().count()
     }
 
-    pub(super) fn byte_index(&self, char_idx: usize) -> usize {
+    /// Byte offset for a character index (clamped to the string end).
+    pub fn byte_index(&self, char_idx: usize) -> usize {
         self.text
             .char_indices()
             .nth(char_idx)
@@ -49,7 +59,8 @@ impl TextInput {
             .unwrap_or(self.text.len())
     }
 
-    pub(super) fn selected_range(&self) -> Option<(usize, usize)> {
+    /// Normalized `(start, end)` character range of the current selection.
+    pub fn selected_range(&self) -> Option<(usize, usize)> {
         let anchor = self.sel_anchor?;
         if anchor == self.caret {
             None
@@ -60,7 +71,8 @@ impl TextInput {
         }
     }
 
-    pub(super) fn selected_text(&self) -> &str {
+    /// Borrows the currently selected substring (empty when nothing is selected).
+    pub fn selected_text(&self) -> &str {
         if let Some((a, b)) = self.selected_range() {
             let ba = self.byte_index(a);
             let bb = self.byte_index(b);
@@ -70,7 +82,8 @@ impl TextInput {
         }
     }
 
-    pub(super) fn select_all(&mut self) {
+    /// Selects the whole field.
+    pub fn select_all(&mut self) {
         let len = self.char_len();
         if len > 0 {
             self.sel_anchor = Some(0);
@@ -78,7 +91,7 @@ impl TextInput {
         }
     }
 
-    pub(super) fn delete_selection(&mut self) -> bool {
+    pub fn delete_selection(&mut self) -> bool {
         let Some((a, b)) = self.selected_range() else {
             return false;
         };
@@ -102,7 +115,8 @@ impl TextInput {
         self.caret = clamped;
     }
 
-    pub(super) fn move_left(&mut self, shift: bool) {
+    /// Moves the caret left, extending the selection when `shift` is set.
+    pub fn move_left(&mut self, shift: bool) {
         if !shift && let Some((a, _)) = self.selected_range() {
             self.caret = a;
             self.sel_anchor = None;
@@ -112,7 +126,8 @@ impl TextInput {
         self.move_to(next, shift);
     }
 
-    pub(super) fn move_right(&mut self, shift: bool) {
+    /// Moves the caret right, extending the selection when `shift` is set.
+    pub fn move_right(&mut self, shift: bool) {
         if !shift && let Some((_, b)) = self.selected_range() {
             self.caret = b;
             self.sel_anchor = None;
@@ -122,7 +137,8 @@ impl TextInput {
         self.move_to(next, shift);
     }
 
-    pub(super) fn move_home(&mut self, shift: bool) {
+    /// Moves the caret to the start of the line, extending when `shift` is set.
+    pub fn move_home(&mut self, shift: bool) {
         if self.multiline {
             let b = self.byte_index(self.caret);
             let line_start_byte = self.text[..b].rfind('\n').map(|p| p + 1).unwrap_or(0);
@@ -133,7 +149,8 @@ impl TextInput {
         }
     }
 
-    pub(super) fn move_end(&mut self, shift: bool) {
+    /// Moves the caret to the end of the line, extending when `shift` is set.
+    pub fn move_end(&mut self, shift: bool) {
         if self.multiline {
             let b = self.byte_index(self.caret);
             let line_end_byte = self.text[b..].find('\n').map(|p| b + p).unwrap_or(self.text.len());
@@ -145,14 +162,16 @@ impl TextInput {
         }
     }
 
-    pub(super) fn set_caret_from_click(&mut self, click_x: i32, text_x: i32, select: bool) {
+    /// Places the caret from a click at `click_x` relative to the text origin `text_x`.
+    pub fn set_caret_from_click(&mut self, click_x: i32, text_x: i32, select: bool) {
         let rel = (click_x - text_x).max(0) as usize;
         let col = (rel + GLYPH_WIDTH / 2) / GLYPH_WIDTH;
         let pos = (self.scroll_chars + col).min(self.char_len());
         self.move_to(pos, select);
     }
 
-    pub(super) fn insert_char(&mut self, ch: char) -> bool {
+    /// Inserts a character at the caret; returns `false` when over `max_len`.
+    pub fn insert_char(&mut self, ch: char) -> bool {
         self.delete_selection();
         let ch_len = ch.len_utf8();
         if self.text.len() + ch_len > self.max_len {
@@ -164,7 +183,8 @@ impl TextInput {
         true
     }
 
-    pub(super) fn insert_str(&mut self, s: &str) -> bool {
+    /// Inserts a string at the caret, filtering control characters.
+    pub fn insert_str(&mut self, s: &str) -> bool {
         if s.is_empty() {
             return false;
         }
@@ -189,7 +209,8 @@ impl TextInput {
         inserted > 0
     }
 
-    pub(super) fn backspace(&mut self) -> bool {
+    /// Deletes the selection or the character before the caret.
+    pub fn backspace(&mut self) -> bool {
         if self.delete_selection() {
             return true;
         }
@@ -204,7 +225,8 @@ impl TextInput {
         true
     }
 
-    pub(super) fn delete_fwd(&mut self) -> bool {
+    /// Deletes the selection or the character after the caret.
+    pub fn delete_fwd(&mut self) -> bool {
         if self.delete_selection() {
             return true;
         }
@@ -217,7 +239,8 @@ impl TextInput {
         true
     }
 
-    pub(super) fn copy(&self, clipboard: &mut String) -> bool {
+    /// Copies the selection into `clipboard`.
+    pub fn copy(&self, clipboard: &mut String) -> bool {
         let sel = self.selected_text();
         if !sel.is_empty() {
             clipboard.clear();
@@ -228,7 +251,8 @@ impl TextInput {
         }
     }
 
-    pub(super) fn cut(&mut self, clipboard: &mut String) -> bool {
+    /// Cuts the selection into `clipboard`.
+    pub fn cut(&mut self, clipboard: &mut String) -> bool {
         if self.copy(clipboard) {
             self.delete_selection()
         } else {
@@ -236,12 +260,13 @@ impl TextInput {
         }
     }
 
-    pub(super) fn paste(&mut self, clipboard: &str) -> bool {
+    /// Pastes `clipboard` at the caret.
+    pub fn paste(&mut self, clipboard: &str) -> bool {
         self.insert_str(clipboard)
     }
 
     /// Handles common text-editing keys. Returns `(handled, text_modified)`.
-    pub(super) fn handle_key(&mut self, ev: KeyEvent, clipboard: &mut String) -> (bool, bool) {
+    pub fn handle_key(&mut self, ev: KeyEvent, clipboard: &mut String) -> (bool, bool) {
         match ev {
             KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
                 (true, self.insert_char(ch))
@@ -296,7 +321,8 @@ impl TextInput {
         }
     }
 
-    pub(super) fn ensure_visible(&mut self, max_cols: usize) {
+    /// Scrolls horizontally so the caret stays inside `max_cols` visible cells.
+    pub fn ensure_visible(&mut self, max_cols: usize) {
         let cols = max_cols.max(1);
         if self.caret < self.scroll_chars {
             self.scroll_chars = self.caret;
@@ -306,9 +332,9 @@ impl TextInput {
     }
 
     /// Renders a single-line input inside `(x, y, w, h)` with selection highlight and caret.
-    pub(super) fn draw_single_line(
+    pub fn draw_single_line(
         &mut self,
-        comp: &mut Compositor,
+        comp: &mut Canvas,
         x: i32,
         y: i32,
         w: i32,

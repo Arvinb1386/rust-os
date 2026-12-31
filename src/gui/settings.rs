@@ -1,11 +1,13 @@
 //! Modular Settings app state, click handler, and renderer.
+//!
+//! Uses the [`crate::ui`] widget library for segmented buttons, the clock
+//! seconds toggle, and footer actions.
 
 use alloc::format;
 
+use crate::ui::theme::*;
+use crate::ui::{draw_toggle, hit_rect, Button, ButtonKind, Canvas, Rect};
 use crate::version;
-
-use super::theme::*;
-use super::widgets::Compositor;
 
 pub(super) struct SettingsState {
     pub show_seconds: bool,
@@ -56,6 +58,13 @@ impl SettingsState {
             format!("{:02}:{:02}", hour, minute)
         }
     }
+
+    /// Geometry of the "Clock Seconds" toggle switch inside the settings panel.
+    pub(super) fn seconds_toggle_rect(&self, wx: i32, wy: i32, ww: i32) -> Rect {
+        let rx = wx + ww - 222;
+        let y1 = wy + TITLEBAR_H + 22 + 44;
+        Rect::new(rx, y1 + 1, 46, 24)
+    }
 }
 
 pub(super) enum SettingsAction {
@@ -66,10 +75,6 @@ pub(super) enum SettingsAction {
     OpenUpdater,
     Reboot,
     Shutdown,
-}
-
-fn hit(mx: i32, my: i32, r: (i32, i32, i32, i32)) -> bool {
-    mx >= r.0 && mx < r.0 + r.2 && my >= r.1 && my < r.1 + r.3
 }
 
 pub(super) fn handle_click(
@@ -87,25 +92,19 @@ pub(super) fn handle_click(
     // Row 1: Clock format (24h / 12h)
     let r_24 = (rx, y0, 96, 26);
     let r_12 = (rx + 104, y0, 96, 26);
-    if hit(mx, my, r_24) {
+    if hit_rect(mx, my, r_24) {
         state.hour_12 = false;
         return SettingsAction::Changed;
     }
-    if hit(mx, my, r_12) {
+    if hit_rect(mx, my, r_12) {
         state.hour_12 = true;
         return SettingsAction::Changed;
     }
 
-    // Row 2: Show seconds
+    // Row 2: Show seconds toggle (clicking the switch or its row label toggles)
     let y1 = y0 + 44;
-    let r_sec_on = (rx, y1, 96, 26);
-    let r_sec_off = (rx + 104, y1, 96, 26);
-    if hit(mx, my, r_sec_on) {
-        state.show_seconds = true;
-        return SettingsAction::Changed;
-    }
-    if hit(mx, my, r_sec_off) {
-        state.show_seconds = false;
+    if hit_rect(mx, my, (rx, y1, 200, 26)) {
+        state.show_seconds = !state.show_seconds;
         return SettingsAction::Changed;
     }
 
@@ -113,7 +112,7 @@ pub(super) fn handle_click(
     let y2 = y1 + 44;
     for i in 0..3u8 {
         let btn = (wx + ww - 246 + (i as i32) * 76, y2, 70, 26);
-        if hit(mx, my, btn) {
+        if hit_rect(mx, my, btn) {
             state.wallpaper_style = i;
             return SettingsAction::WallpaperChanged(i);
         }
@@ -123,7 +122,7 @@ pub(super) fn handle_click(
     let y3 = y2 + 44;
     for i in 0..3u8 {
         let btn = (wx + ww - 246 + (i as i32) * 76, y3, 70, 26);
-        if hit(mx, my, btn) {
+        if hit_rect(mx, my, btn) {
             state.glass_level = i;
             return SettingsAction::Changed;
         }
@@ -133,7 +132,7 @@ pub(super) fn handle_click(
     let y4 = y3 + 44;
     for i in 0..3u8 {
         let btn = (wx + ww - 246 + (i as i32) * 76, y4, 70, 26);
-        if hit(mx, my, btn) {
+        if hit_rect(mx, my, btn) {
             state.mouse_speed = i + 1;
             return SettingsAction::MouseSpeedChanged(i + 1);
         }
@@ -141,31 +140,33 @@ pub(super) fn handle_click(
 
     // Footer action buttons
     let fy = wy + wh - 50;
-    if hit(mx, my, (wx + 20, fy, 128, 30)) {
+    if hit_rect(mx, my, (wx + 20, fy, 128, 30)) {
         return SettingsAction::OpenUpdater;
     }
-    if hit(mx, my, (wx + ww - 196, fy, 84, 30)) {
+    if hit_rect(mx, my, (wx + ww - 196, fy, 84, 30)) {
         return SettingsAction::Reboot;
     }
-    if hit(mx, my, (wx + ww - 104, fy, 84, 30)) {
+    if hit_rect(mx, my, (wx + ww - 104, fy, 84, 30)) {
         return SettingsAction::Shutdown;
     }
 
     SettingsAction::None
 }
 
-fn draw_seg(comp: &mut Compositor, rect: (i32, i32, i32, i32), label: &str, selected: bool) {
-    let (top, bot, fg, hi) = if selected {
-        (PEARL_TOP, PEARL_BOT, TEXT_DARK, 88)
+fn draw_seg(comp: &mut Canvas, rect: Rect, label: &str, selected: bool) {
+    let kind = if selected {
+        ButtonKind::Pearl
     } else {
-        (CLAY_TOP, CLAY_BOTTOM, TEXT_MUTED, 28)
+        ButtonKind::Muted
     };
-    comp.draw_clay_rect(rect.0, rect.1, rect.2, rect.3, 8, top, bot, hi, true);
-    comp.draw_text_centered(rect, label, fg);
+    Button::new(rect, label)
+        .kind(kind)
+        .radius(8)
+        .draw(comp);
 }
 
 pub(super) fn draw(
-    comp: &mut Compositor,
+    comp: &mut Canvas,
     state: &SettingsState,
     wx: i32,
     wy: i32,
@@ -177,21 +178,27 @@ pub(super) fn draw(
 
     // Row 1: Clock format
     comp.draw_text(wx + 22, y0 + 5, "Clock Format", TEXT_PRIMARY, rx - 10);
-    draw_seg(comp, (rx, y0, 96, 26), "24-hour", !state.hour_12);
-    draw_seg(comp, (rx + 104, y0, 96, 26), "12-hour", state.hour_12);
+    draw_seg(comp, Rect::new(rx, y0, 96, 26), "24-hour", !state.hour_12);
+    draw_seg(comp, Rect::new(rx + 104, y0, 96, 26), "12-hour", state.hour_12);
 
     // Row 2: Show seconds
     let y1 = y0 + 44;
     comp.draw_text(wx + 22, y1 + 5, "Clock Seconds", TEXT_PRIMARY, rx - 10);
-    draw_seg(comp, (rx, y1, 96, 26), "Show", state.show_seconds);
-    draw_seg(comp, (rx + 104, y1, 96, 26), "Hide", !state.show_seconds);
+    draw_toggle(comp, state.seconds_toggle_rect(wx, wy, ww), state.show_seconds, false);
+    comp.draw_text(
+        rx + 56,
+        y1 + 5,
+        if state.show_seconds { "On" } else { "Off" },
+        TEXT_MUTED,
+        wx + ww - 22,
+    );
 
     // Row 3: Wallpaper theme
     let y2 = y1 + 44;
     comp.draw_text(wx + 22, y2 + 5, "Wallpaper", TEXT_PRIMARY, wx + ww - 252);
     let wall_labels = ["Obsidian", "Slate", "Graph"];
     for (i, lbl) in wall_labels.iter().enumerate() {
-        let btn = (wx + ww - 246 + (i as i32) * 76, y2, 70, 26);
+        let btn = Rect::new(wx + ww - 246 + (i as i32) * 76, y2, 70, 26);
         draw_seg(comp, btn, lbl, state.wallpaper_style == i as u8);
     }
 
@@ -200,7 +207,7 @@ pub(super) fn draw(
     comp.draw_text(wx + 22, y3 + 5, "Glass Opacity", TEXT_PRIMARY, wx + ww - 252);
     let glass_labels = ["Light", "Normal", "Solid"];
     for (i, lbl) in glass_labels.iter().enumerate() {
-        let btn = (wx + ww - 246 + (i as i32) * 76, y3, 70, 26);
+        let btn = Rect::new(wx + ww - 246 + (i as i32) * 76, y3, 70, 26);
         draw_seg(comp, btn, lbl, state.glass_level == i as u8);
     }
 
@@ -209,7 +216,7 @@ pub(super) fn draw(
     comp.draw_text(wx + 22, y4 + 5, "Mouse Speed", TEXT_PRIMARY, wx + ww - 252);
     let spd_labels = ["Slow", "Normal", "Fast"];
     for (i, lbl) in spd_labels.iter().enumerate() {
-        let btn = (wx + ww - 246 + (i as i32) * 76, y4, 70, 26);
+        let btn = Rect::new(wx + ww - 246 + (i as i32) * 76, y4, 70, 26);
         draw_seg(comp, btn, lbl, state.mouse_speed == (i as u8 + 1));
     }
 
@@ -226,10 +233,9 @@ pub(super) fn draw(
 
     // Footer actions
     let fy = wy + wh - 50;
-    comp.draw_clay_rect(wx + 20, fy, 128, 30, 9, CLAY_TOP, CLAY_BOTTOM, 32, true);
-    comp.draw_text_centered((wx + 20, fy, 128, 30), "Check Updates", TEXT_PRIMARY);
-    comp.draw_clay_rect(wx + ww - 196, fy, 84, 30, 9, CLAY_TOP, CLAY_BOTTOM, 32, true);
-    comp.draw_text_centered((wx + ww - 196, fy, 84, 30), "Restart", TEXT_PRIMARY);
-    comp.draw_clay_rect(wx + ww - 104, fy, 84, 30, 9, DOT_CLOSE, DOT_CLOSE, 32, true);
-    comp.draw_text_centered((wx + ww - 104, fy, 84, 30), "Shutdown", TEXT_PRIMARY);
+    Button::new(Rect::new(wx + 20, fy, 128, 30), "Check Updates").draw(comp);
+    Button::new(Rect::new(wx + ww - 196, fy, 84, 30), "Restart").draw(comp);
+    Button::new(Rect::new(wx + ww - 104, fy, 84, 30), "Shutdown")
+        .kind(ButtonKind::Danger)
+        .draw(comp);
 }

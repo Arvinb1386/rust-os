@@ -9,16 +9,23 @@ use alloc::vec::Vec;
 
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 
+/// One rendered run of text recorded by the canvas for global selection.
 #[derive(Clone)]
-pub(super) struct TextSpan {
+pub struct TextSpan {
+    /// Left edge of the run in screen pixels.
     pub x: i32,
+    /// Top edge of the run in screen pixels.
     pub y: i32,
+    /// Width of the run in screen pixels.
     pub w: i32,
+    /// Height of the run in screen pixels.
     pub h: i32,
+    /// Visual text drawn in the run.
     pub text: String,
 }
 
-pub(super) struct GlobalSelection {
+/// Screen-space drag selection state over recorded [`TextSpan`]s.
+pub struct GlobalSelection {
     pub anchor: Option<(i32, i32)>,
     pub focus: Option<(i32, i32)>,
     pub dragging: bool,
@@ -28,7 +35,8 @@ pub(super) struct GlobalSelection {
 }
 
 impl GlobalSelection {
-    pub(super) fn new() -> Self {
+    /// Creates an empty selection.
+    pub fn new() -> Self {
         Self {
             anchor: None,
             focus: None,
@@ -39,7 +47,7 @@ impl GlobalSelection {
         }
     }
 
-    pub(super) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.anchor = None;
         self.focus = None;
         self.dragging = false;
@@ -49,12 +57,12 @@ impl GlobalSelection {
     }
 
     #[inline]
-    pub(super) fn has_selection(&self) -> bool {
+    pub fn has_selection(&self) -> bool {
         !self.selected_text.is_empty()
     }
 
     /// Selects the entire bounding rectangle of a window so `Select All` works everywhere.
-    pub(super) fn select_rect(&mut self, rect: (i32, i32, i32, i32), spans: &[TextSpan]) {
+    pub fn select_rect(&mut self, rect: (i32, i32, i32, i32), spans: &[TextSpan]) {
         let (rx, ry, rw, rh) = rect;
         self.anchor = Some((rx, ry));
         self.focus = Some((rx + rw, ry + rh));
@@ -64,7 +72,7 @@ impl GlobalSelection {
     }
 
     /// Recomputes `selected_text` and highlight rectangles from the recorded `spans`.
-    pub(super) fn recompute(&mut self, spans: &[TextSpan]) {
+    pub fn recompute(&mut self, spans: &[TextSpan]) {
         self.selected_text.clear();
         self.highlights.clear();
         let (Some((ax, ay)), Some((fx, fy))) = (self.anchor, self.focus) else {
