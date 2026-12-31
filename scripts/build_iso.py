@@ -34,8 +34,9 @@ KERNEL_ELF = ROOT / "target" / "x86_64-unknown-none" / "release" / "kernel"
 USERLAND_DIR = ROOT / "userland"
 USERLAND_ELF_DIR = USERLAND_DIR / "target" / "x86_64-unknown-none" / "release"
 USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "vault", "sysfuzz", "guihello"]
-PE_BINS = ["pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe"]
-MODULE_BINS = USERLAND_BINS + PE_BINS
+PE_BINS = ["pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe"]
+DLL_BINS = ["hello.dll"]
+MODULE_BINS = USERLAND_BINS + PE_BINS + DLL_BINS
 USERLAND_RUSTFLAGS = (
     "-C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib "
     "-C link-arg=-z -C link-arg=max-page-size=0x1000"
@@ -208,7 +209,10 @@ def main() -> int:
          str(ISO_ROOT / "boot" / "bin" / "pefile.exe")])
     run([sys.executable, str(ROOT / "scripts" / "make_gui_exe.py"),
          str(ISO_ROOT / "boot" / "bin" / "pegui.exe")])
-    for b in PE_BINS:
+    run([sys.executable, str(ROOT / "scripts" / "make_dll_exe.py"),
+         str(ISO_ROOT / "boot" / "bin" / "hello.dll"),
+         str(ISO_ROOT / "boot" / "bin" / "dlltest.exe")])
+    for b in PE_BINS + DLL_BINS:
         sign_binary.ensure_signed(ISO_ROOT / "boot" / "bin" / b)
 
     install_limine_bios_mbr(limine)

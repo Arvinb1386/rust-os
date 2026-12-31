@@ -306,6 +306,98 @@ fn win32_fs_checks() -> Result<String, String> {
 }
 
 
+/// Spawns the real PE32+ DLL consumer payload (`/bin/dlltest.exe`) as a ring-3
+/// task: it LoadLibraryA/W's `/system32/hello.dll`, resolves its exports with
+/// GetProcAddress (relocated image, imported lstrcpyA/lstrlenA bound to the
+/// static stub table), calls them, calls FreeLibrary and checks the
+/// missing-DLL error path.
+pub(super) fn run_win32_dll(t: &mut Tally) {
+    match win32_dll_checks() {
+        Ok(detail) => t.pass("win32_dll", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_dll", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_dll", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_dll_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let used_before = memory::stats().used_frames;
+    let dlls_before = crate::win32::dll::total_loaded();
+    task::clear_output();
+    program::spawn_path_named("dlltest", "/bin/dlltest.exe", &["dlltest.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 25)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_dll-output-not-utf8"))?
+        .into();
+    if text.contains("DLL:FAIL") {
+        let code = summaries
+            .iter()
+            .find(|s| s.name == "dlltest")
+            .map(|s| s.exit_code)
+            .unwrap_or(-1);
+        return Err(format!(
+            "reason=win32_dll-selfcheck-failed code={} output={}",
+            code,
+            one_line(&text)
+        ));
+    }
+    if !text.contains("DLL:OK") {
+        return Err(format!(
+            "reason=win32_dll-output-missing needle=DLL:OK output={}",
+            one_line(&text)
+        ));
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "dlltest") else {
+        return Err(format!(
+            "reason=win32_dll-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!(
+            "reason=win32_dll-fault vector={} output={}",
+            v,
+            one_line(&text)
+        ));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_dll-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_dll-not-reaped alive={}", task::alive()));
+    }
+    let dlls_after = crate::win32::dll::total_loaded();
+    if dlls_after != dlls_before {
+        return Err(format!(
+            "reason=win32_dll-table-leak loaded={} expected={}",
+            dlls_after, dlls_before
+        ));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_dll-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!("exit=0 loadlib=ok getproc=ok freelib=ok leak=0"))
+}
+
 const GUI_BG: u32 = 0x1B2029;
 const GUI_ACCENT: u32 = 0xE0A458;
 

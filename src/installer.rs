@@ -42,6 +42,8 @@ pub struct SetupPayload {
     pub user_guihello: &'static [u8],
     pub user_pefile_exe: &'static [u8],
     pub user_pegui_exe: &'static [u8],
+    pub user_dlltest_exe: &'static [u8],
+    pub user_hello_dll: &'static [u8],
 }
 
 impl SetupPayload {
@@ -73,11 +75,13 @@ impl SetupPayload {
             user_guihello: &[],
             user_pefile_exe: &[],
             user_pegui_exe: &[],
+            user_dlltest_exe: &[],
+            user_hello_dll: &[],
         }
     }
 
     /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
-    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 21] {
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 22] {
         [
             ("/bin/sh", self.user_sh),
             ("/bin/hello", self.user_hello),
@@ -100,6 +104,7 @@ impl SetupPayload {
             ("/bin/guihello", self.user_guihello),
             ("/bin/pefile.exe", self.user_pefile_exe),
             ("/bin/pegui.exe", self.user_pegui_exe),
+            ("/bin/dlltest.exe", self.user_dlltest_exe),
         ]
     }
 
@@ -241,6 +246,11 @@ impl InstallJob {
                         continue;
                     }
                     if let Err(e) = vol.write_file(path, bytes) {
+                        return InstallState::Error(String::from(e));
+                    }
+                }
+                if !self.payload.user_hello_dll.is_empty() {
+                    if let Err(e) = vol.write_file("/system32/hello.dll", self.payload.user_hello_dll) {
                         return InstallState::Error(String::from(e));
                     }
                 }

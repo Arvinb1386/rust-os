@@ -30,10 +30,10 @@ const INVALID_HANDLE_VALUE: u64 = u64::MAX;
 const PSEUDO_PROCESS_HANDLE: u64 = u64::MAX;
 const PSEUDO_THREAD_HANDLE: u64 = u64::MAX - 1;
 const PROCESS_HEAP: u64 = 0x0000_0000_6000_0000;
-const KERNEL32_BASE: u64 = 0x0000_7FFE_0000_0000;
-const ADVAPI32_BASE: u64 = 0x0000_7FFE_0001_0000;
-const USER32_BASE: u64 = 0x0000_7FFE_0002_0000;
-const GDI32_BASE: u64 = 0x0000_7FFE_0003_0000;
+pub(crate) const KERNEL32_BASE: u64 = 0x0000_7FFE_0000_0000;
+pub(crate) const ADVAPI32_BASE: u64 = 0x0000_7FFE_0001_0000;
+pub(crate) const USER32_BASE: u64 = 0x0000_7FFE_0002_0000;
+pub(crate) const GDI32_BASE: u64 = 0x0000_7FFE_0003_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -291,6 +291,16 @@ fn is_gdi32(name: &str) -> bool {
     n.eq_ignore_ascii_case("gdi32.dll") || n.eq_ignore_ascii_case("gdi32")
 }
 
+fn load_library_name(name: &str) -> u64 {
+    match crate::win32::dll::load_library(task::current_id(), name) {
+        Ok(base) => base,
+        Err(e) => {
+            set_last_error(e.code());
+            0
+        }
+    }
+}
+
 fn module_handle_for(name: &str) -> u64 {
     if name.is_empty() {
         return image_base();
@@ -319,7 +329,7 @@ fn module_handle_for(name: &str) -> u64 {
             }
         }
     }
-    0
+    crate::win32::dll::find_module(task::current_id(), name).unwrap_or(0)
 }
 
 fn dispatch_get_std_handle(n: u32) -> u64 {
@@ -675,30 +685,52 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
             if a0 == 0 {
                 image_base()
             } else if let Some(raw) = rd_cstr(a0, 256) {
-                let name = core::str::from_utf8(&raw).unwrap_or("");
-                if is_kernel32(name) {
-                    KERNEL32_BASE
-                } else if is_advapi32(name) {
-                    ADVAPI32_BASE
-                } else if is_user32(name) {
-                    USER32_BASE
-                } else if is_gdi32(name) {
-                    GDI32_BASE
-                } else {
-                    set_last_error(ERROR_MOD_NOT_FOUND);
-                    0
-                }
+                load_library_name(core::str::from_utf8(&raw).unwrap_or(""))
             } else {
+                set_last_error(ERROR_INVALID_PARAMETER);
                 0
             }
         }
+        id::LOAD_LIBRARY_W => {
+            if a0 == 0 {
+                image_base()
+            } else if let Some(name) = rd_wide(a0, 256) {
+                load_library_name(&name)
+            } else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+        id::LOAD_LIBRARY_EX_A => {
+            if a0 == 0 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            } else if let Some(raw) = rd_cstr(a0, 256) {
+                load_library_name(core::str::from_utf8(&raw).unwrap_or(""))
+            } else {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                0
+            }
+        }
+        id::FREE_LIBRARY => match crate::win32::dll::free_library(task::current_id(), a0) {
+            Ok(()) => 1,
+            Err(code) => {
+                set_last_error(code);
+                0
+            }
+        },
         id::GET_PROC_ADDRESS => {
-            let Some(raw) = rd_cstr(a1, 128) else {
-                set_last_error(ERROR_PROC_NOT_FOUND);
-                return Win32Action::Value(0);
+            let pid = task::current_id();
+            let (name, ordinal) = if a1 != 0 && (a1 >> 16) == 0 {
+                (None, Some(a1 as u32))
+            } else {
+                let Some(raw) = rd_cstr(a1, 128) else {
+                    set_last_error(ERROR_PROC_NOT_FOUND);
+                    return Win32Action::Value(0);
+                };
+                (Some(String::from_utf8_lossy(&raw).into_owned()), None)
             };
-            let name = core::str::from_utf8(&raw).unwrap_or("");
-            match stubs::lookup_name(name) {
+            match crate::win32::dll::get_proc_address(pid, a0, name.as_deref(), ordinal) {
                 Some(va) => va,
                 None => {
                     set_last_error(ERROR_PROC_NOT_FOUND);

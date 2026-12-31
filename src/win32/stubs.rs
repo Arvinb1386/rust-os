@@ -89,6 +89,9 @@ pub mod id {
     pub const FIND_CLOSE: u32 = 63;
     pub const GET_CURRENT_DIRECTORY_A: u32 = 64;
     pub const SET_CURRENT_DIRECTORY_A: u32 = 65;
+    pub const LOAD_LIBRARY_W: u32 = 66;
+    pub const LOAD_LIBRARY_EX_A: u32 = 67;
+    pub const FREE_LIBRARY: u32 = 68;
     /// Sentinel id for the `ret`-style gadget used to call window procedures
     /// from `DispatchMessageA`/`SendMessageA` (see `src/win32/gui.rs`).
     pub const DISPATCH_RET_GADGET: u32 = 0xFFFF_FFFE;
@@ -150,6 +153,9 @@ pub const STUBS: &[StubDef] = &[
     StubDef { dll: "kernel32.dll", name: "CloseHandle", id: id::CLOSE_HANDLE },
     StubDef { dll: "kernel32.dll", name: "CreateThread", id: id::CREATE_THREAD },
     StubDef { dll: "kernel32.dll", name: "LoadLibraryA", id: id::LOAD_LIBRARY_A },
+    StubDef { dll: "kernel32.dll", name: "LoadLibraryW", id: id::LOAD_LIBRARY_W },
+    StubDef { dll: "kernel32.dll", name: "LoadLibraryExA", id: id::LOAD_LIBRARY_EX_A },
+    StubDef { dll: "kernel32.dll", name: "FreeLibrary", id: id::FREE_LIBRARY },
     StubDef { dll: "kernel32.dll", name: "GetProcAddress", id: id::GET_PROC_ADDRESS },
     StubDef { dll: "kernel32.dll", name: "CreateFileA", id: id::CREATE_FILE_A },
     StubDef { dll: "kernel32.dll", name: "CreateFileW", id: id::CREATE_FILE_W },

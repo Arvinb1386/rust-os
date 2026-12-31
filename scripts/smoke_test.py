@@ -39,7 +39,8 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe"]
+SMOKE_DLLS = ["hello.dll"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
 SMOKE_HELLO_TEXT = "HELLO:FROM:FAT32\n"
@@ -170,7 +171,7 @@ def make_smoke_disk(iso_root: Path) -> Path:
     # a valid signature (older --skip-build iso_roots are re-signed in place).
     sign_binary.check_keys()
     sign_binary.ensure_signed(iso_root / "boot" / "kernel")
-    for b in USER_BINS:
+    for b in USER_BINS + SMOKE_DLLS:
         sign_binary.ensure_signed(bins_dir / b)
     mformat = require_tool("mformat", "install mtools (Ubuntu: apt-get install mtools)")
     mmd = require_tool("mmd", "install mtools")
@@ -200,6 +201,10 @@ def make_smoke_disk(iso_root: Path) -> Path:
     run_checked([mmd, "-i", addr, "::/bin"])
     for b in USER_BINS:
         run_checked([mcopy, "-i", addr, str(bins_dir / b), f"::/bin/{b}"])
+    if SMOKE_DLLS:
+        run_checked([mmd, "-i", addr, "::/system32"])
+        for b in SMOKE_DLLS:
+            run_checked([mcopy, "-i", addr, str(bins_dir / b), f"::/system32/{b}"])
     hello = BUILD / "smoke-hello.txt"
     hello.write_text(SMOKE_HELLO_TEXT, encoding="ascii", newline="\n")
     run_checked([mcopy, "-i", addr, str(hello), "::/hello.txt"])

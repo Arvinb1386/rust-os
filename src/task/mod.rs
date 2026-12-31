@@ -626,6 +626,7 @@ pub fn exec_current_caps(
             // the surface frames.
             crate::window::close_all_for_task(t.id);
             crate::win32::gui::cleanup_task(t.id);
+            crate::win32::dll::cleanup_task(t.id);
             // Close every file descriptor except stdin/stdout/stderr.
             for f in t.files.iter_mut() {
                 *f = None;
@@ -895,6 +896,7 @@ pub fn yield_current(frame: &mut InterruptFrame) -> *mut InterruptFrame {
 fn destroy_task(mut t: Task) -> TaskSummary {
     crate::window::close_all_for_task(t.id);
     crate::win32::gui::cleanup_task(t.id);
+    crate::win32::dll::cleanup_task(t.id);
     crate::net::sock_close_owner(t.id);
     // Flush dirty Win32 file handles owned by the exiting task.
     for h in t.win_handles.iter_mut() {
@@ -1104,6 +1106,16 @@ pub(crate) fn with_current_win_handles<R>(
         let i = s.current?;
         let t = s.tasks[i].as_mut()?;
         Some(f(&mut t.win_handles))
+    })
+}
+
+/// Runs `f` over the current task's user address space (used by the Win32 DLL
+/// loader to map and patch images). Keep `f` free of calls back into `task`.
+pub(crate) fn with_current_space<R>(f: impl FnOnce(&AddressSpace) -> R) -> Option<R> {
+    SCHED.with(|s| {
+        let i = s.current?;
+        let t = s.tasks[i].as_ref()?;
+        Some(f(&t.space))
     })
 }
 

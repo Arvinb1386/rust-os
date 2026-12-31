@@ -20,11 +20,17 @@ const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_NT_OPTIONAL_HDR64_MAGIC: u16 = 0x020B;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+const IMAGE_FILE_DLL: u16 = 0x2000;
+const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
 const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
 const FALLBACK_LOAD_BASE: u64 = 0x0000_0000_0040_0000;
+const DLL_SEARCH_BASE: u64 = 0x0000_0000_1000_0000;
+const DLL_SEARCH_STEP: u64 = 0x0010_0000;
+const DLL_SEARCH_SLOTS: u64 = 256;
 const MAX_IMPORTS: usize = 32;
+const MAX_EXPORTS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeError {
@@ -42,6 +48,12 @@ pub enum PeError {
     OutOfMemory,
     Vmm(VmmError),
     NoSections,
+    /// The image lacks the `IMAGE_FILE_DLL` characteristic.
+    NotDll,
+    /// The preferred base is occupied and the image has no base relocations.
+    BaseInUse,
+    /// No free user address range large enough for a relocated DLL image.
+    NoFreeBase,
 }
 
 impl PeError {
@@ -60,8 +72,21 @@ impl PeError {
             PeError::OutOfMemory => "pe-out-of-memory",
             PeError::Vmm(e) => e.as_str(),
             PeError::NoSections => "pe-no-sections",
+            PeError::NotDll => "pe-not-dll",
+            PeError::BaseInUse => "pe-base-in-use",
+            PeError::NoFreeBase => "pe-no-free-base",
         }
     }
+}
+
+/// One entry of a PE32+ DLL's export table.
+#[derive(Clone, Debug)]
+pub struct PeExport {
+    pub name: Option<String>,
+    pub ordinal: u32,
+    pub rva: u32,
+    /// Forwarder string (`OTHER.Func`) when the RVA points inside the export directory.
+    pub forwarder: Option<String>,
 }
 
 /// Summary returned after loading a PE32+ executable into an address space.
@@ -75,6 +100,11 @@ pub struct PeInfo {
     pub import_rva: u32,
     pub import_size: u32,
     pub imports: Vec<String>,
+    pub export_rva: u32,
+    pub export_size: u32,
+    pub is_dll: bool,
+    /// Page-rounded `SizeOfImage` span mapped at `image_base`.
+    pub image_size: u64,
 }
 
 #[inline]
@@ -259,9 +289,54 @@ fn parse_imports(space: &AddressSpace, load_base: u64, import_rva: u32, import_s
     out
 }
 
-/// Loads a PE32+ (Windows x86_64) image into `space` and returns its entry point,
-/// load base, relocation count, and imported DLL names.
+/// True when no page of `[base, base + len)` is mapped in `space`.
+fn range_free(space: &AddressSpace, base: u64, len: u64) -> bool {
+    let mut va = base;
+    let Some(end) = base.checked_add(len) else {
+        return false;
+    };
+    while va < end {
+        if space.translate(va).is_some() {
+            return false;
+        }
+        va += vmm::PAGE;
+    }
+    true
+}
+
+/// Scans a fixed list of 1 MiB-aligned user-half slots for a free image range.
+fn find_free_base(space: &AddressSpace, len: u64) -> Option<u64> {
+    for slot in 0..DLL_SEARCH_SLOTS {
+        let Some(base) = DLL_SEARCH_BASE.checked_add(slot * DLL_SEARCH_STEP) else {
+            break;
+        };
+        let Some(end) = base.checked_add(len) else {
+            break;
+        };
+        if end > vmm::USER_LIMIT {
+            break;
+        }
+        if range_free(space, base, len) {
+            return Some(base);
+        }
+    }
+    None
+}
+
+/// Loads a PE32+ (Windows x86_64) executable into `space` and returns its entry
+/// point, load base, relocation count, and imported DLL names.
 pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
+    load_image(image, space, false)
+}
+
+/// Loads a PE32+ (Windows x86_64) DLL image into `space`: prefers its own
+/// `ImageBase`, relocates the image to a free user range when that base is
+/// occupied (`.reloc` must be present), and reports its export directory.
+pub fn load_dll(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
+    load_image(image, space, true)
+}
+
+fn load_image(image: &[u8], space: &AddressSpace, want_dll: bool) -> Result<PeInfo, PeError> {
     if image.len() < 64 {
         return Err(PeError::TooSmall);
     }
@@ -284,6 +359,11 @@ pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
     }
     let num_sections = rd16(image, coff + 2).ok_or(PeError::BadHeader)? as usize;
     let opt_size = rd16(image, coff + 16).ok_or(PeError::BadHeader)? as usize;
+    let characteristics = rd16(image, coff + 18).ok_or(PeError::BadHeader)?;
+    let is_dll = characteristics & IMAGE_FILE_DLL != 0;
+    if want_dll && !is_dll {
+        return Err(PeError::NotDll);
+    }
     if num_sections == 0 || num_sections > 96 || opt_size < 112 {
         return Err(PeError::BadHeader);
     }
@@ -306,19 +386,6 @@ pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
         return Err(PeError::BadHeader);
     }
 
-    // Choose a page-aligned user-half load base.
-    let load_base = if preferred_base != 0
-        && preferred_base & (vmm::PAGE - 1) == 0
-        && preferred_base
-            .checked_add(size_of_image)
-            .is_some_and(|e| e <= vmm::USER_LIMIT)
-    {
-        preferred_base
-    } else {
-        FALLBACK_LOAD_BASE
-    };
-    let delta = load_base.wrapping_sub(preferred_base) as i64;
-
     let dir_entry = |idx: usize| -> (u32, u32) {
         if idx >= num_dirs {
             return (0, 0);
@@ -329,8 +396,34 @@ pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
         }
         (rd32(image, off).unwrap_or(0), rd32(image, off + 4).unwrap_or(0))
     };
+    let (export_rva, export_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_EXPORT);
     let (import_rva, import_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_IMPORT);
     let (reloc_rva, reloc_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_BASERELOC);
+
+    // Choose a page-aligned user-half load base.
+    let image_span = size_of_image
+        .checked_next_multiple_of(vmm::PAGE)
+        .ok_or(PeError::BadHeader)?;
+    let preferred_ok = preferred_base != 0
+        && preferred_base & (vmm::PAGE - 1) == 0
+        && preferred_base
+            .checked_add(image_span)
+            .is_some_and(|e| e <= vmm::USER_LIMIT);
+    let load_base = if want_dll {
+        if preferred_ok && range_free(space, preferred_base, image_span) {
+            preferred_base
+        } else {
+            if reloc_rva == 0 || reloc_size == 0 {
+                return Err(PeError::BaseInUse);
+            }
+            find_free_base(space, image_span).ok_or(PeError::NoFreeBase)?
+        }
+    } else if preferred_ok {
+        preferred_base
+    } else {
+        FALLBACK_LOAD_BASE
+    };
+    let delta = load_base.wrapping_sub(preferred_base) as i64;
 
     let sec_table = opt_end;
     let sec_end = sec_table
@@ -428,14 +521,19 @@ pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
     let relocs_applied = apply_relocations(space, load_base, delta, reloc_rva, reloc_size);
     let imports = parse_imports(space, load_base, import_rva, import_size);
 
-    let entry = load_base.checked_add(entry_rva).ok_or(PeError::AddressOutOfRange)?;
-    if !saw_exec {
-        return Err(PeError::EntryNotExecutable);
-    }
-    match space.translate(entry) {
-        Some(tr) if tr.is_user() && tr.is_executable() => {}
-        _ => return Err(PeError::EntryNotExecutable),
-    }
+    let entry = if is_dll && entry_rva == 0 {
+        0
+    } else {
+        let entry = load_base.checked_add(entry_rva).ok_or(PeError::AddressOutOfRange)?;
+        if !saw_exec {
+            return Err(PeError::EntryNotExecutable);
+        }
+        match space.translate(entry) {
+            Some(tr) if tr.is_user() && tr.is_executable() => {}
+            _ => return Err(PeError::EntryNotExecutable),
+        }
+        entry
+    };
 
     Ok(PeInfo {
         entry,
@@ -446,5 +544,91 @@ pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
         import_rva,
         import_size,
         imports,
+        export_rva,
+        export_size,
+        is_dll,
+        image_size: image_span,
     })
+}
+
+/// Parses the PE32+ export directory of a mapped image into a flat list of
+/// exports (named and ordinal-only), flagging forwarded entries.
+pub fn parse_exports(space: &AddressSpace, load_base: u64, export_rva: u32, export_size: u32) -> Vec<PeExport> {
+    let mut out = Vec::new();
+    if export_rva == 0 || export_size < 40 {
+        return out;
+    }
+    let Some(dir) = load_base.checked_add(export_rva as u64) else {
+        return out;
+    };
+    let Some(base_ord) = read_user_u32(space, dir + 16) else {
+        return out;
+    };
+    let Some(num_funcs) = read_user_u32(space, dir + 20) else {
+        return out;
+    };
+    let Some(num_names) = read_user_u32(space, dir + 24) else {
+        return out;
+    };
+    let Some(funcs_rva) = read_user_u32(space, dir + 28) else {
+        return out;
+    };
+    let Some(names_rva) = read_user_u32(space, dir + 32) else {
+        return out;
+    };
+    let Some(ords_rva) = read_user_u32(space, dir + 36) else {
+        return out;
+    };
+    let export_end = export_rva.saturating_add(export_size);
+    let nfuncs = (num_funcs as usize).min(MAX_EXPORTS);
+    for idx in 0..nfuncs {
+        let Some(frva) = load_base
+            .checked_add(funcs_rva as u64)
+            .and_then(|a| read_user_u32(space, a + (idx as u64) * 4))
+        else {
+            break;
+        };
+        if frva == 0 {
+            continue;
+        }
+        let forwarder = if frva >= export_rva && frva < export_end {
+            load_base
+                .checked_add(frva as u64)
+                .and_then(|a| read_user_cstr(space, a, 128))
+        } else {
+            None
+        };
+        out.push(PeExport {
+            name: None,
+            ordinal: base_ord.wrapping_add(idx as u32),
+            rva: frva,
+            forwarder,
+        });
+    }
+    let nnames = (num_names as usize).min(MAX_EXPORTS);
+    for i in 0..nnames {
+        let Some(nrva) = load_base
+            .checked_add(names_rva as u64)
+            .and_then(|a| read_user_u32(space, a + (i as u64) * 4))
+        else {
+            break;
+        };
+        let Some(name) = load_base
+            .checked_add(nrva as u64)
+            .and_then(|a| read_user_cstr(space, a, 128))
+        else {
+            continue;
+        };
+        let Some(ord_idx) = load_base
+            .checked_add(ords_rva as u64)
+            .and_then(|a| read_user_u16(space, a + (i as u64) * 2))
+        else {
+            break;
+        };
+        let want = base_ord.wrapping_add(ord_idx as u32);
+        if let Some(e) = out.iter_mut().find(|e| e.ordinal == want) {
+            e.name = Some(name);
+        }
+    }
+    out
 }

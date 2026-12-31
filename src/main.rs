@@ -430,6 +430,8 @@ pub extern "C" fn _start() -> ! {
                 "user:guihello" => setup_payload.user_guihello = bytes,
                 "user:pefile.exe" => setup_payload.user_pefile_exe = bytes,
                 "user:pegui.exe" => setup_payload.user_pegui_exe = bytes,
+                "user:dlltest.exe" => setup_payload.user_dlltest_exe = bytes,
+                "user:hello.dll" => setup_payload.user_hello_dll = bytes,
                 _ => {}
             }
         }
