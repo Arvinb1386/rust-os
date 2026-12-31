@@ -73,6 +73,37 @@ pub const SYS_REG_GET: u64 = 35;
 pub const SYS_REG_SET: u64 = 36;
 pub const SYS_REG_LIST: u64 = 37;
 pub const SYS_REG_DELETE: u64 = 38;
+pub const SYS_SPAWN_CAPS: u64 = 39;
+pub const SYS_EXEC_CAPS: u64 = 40;
+pub const SYS_CAPS_GET: u64 = 41;
+pub const SYS_CAPS_DROP: u64 = 42;
+pub const SYS_TASKS: u64 = 43;
+
+/// Capability bits enforced by the kernel syscall dispatcher (`src/sandbox.rs`).
+pub const CAP_FS_READ: u32 = 1 << 0;
+pub const CAP_FS_WRITE: u32 = 1 << 1;
+pub const CAP_FS_DELETE: u32 = 1 << 2;
+pub const CAP_NET: u32 = 1 << 3;
+pub const CAP_SPAWN_EXEC: u32 = 1 << 4;
+pub const CAP_REGISTRY: u32 = 1 << 5;
+pub const CAP_AUDIO: u32 = 1 << 6;
+pub const CAP_PROCESS_KILL: u32 = 1 << 7;
+pub const CAP_WIN32: u32 = 1 << 8;
+pub const CAP_SYSINFO: u32 = 1 << 9;
+pub const CAP_ALL: u32 = (1 << 10) - 1;
+
+pub const CAP_NAMES: [(u32, &str); 10] = [
+    (CAP_FS_READ, "fs-read"),
+    (CAP_FS_WRITE, "fs-write"),
+    (CAP_FS_DELETE, "fs-delete"),
+    (CAP_NET, "net"),
+    (CAP_SPAWN_EXEC, "spawn"),
+    (CAP_REGISTRY, "registry"),
+    (CAP_AUDIO, "audio"),
+    (CAP_PROCESS_KILL, "kill"),
+    (CAP_WIN32, "win32"),
+    (CAP_SYSINFO, "sysinfo"),
+];
 
 /// Registry value types (Windows `REG_*` codes).
 pub const REG_SZ: u64 = 1;
@@ -107,7 +138,7 @@ pub const WAIT_STILL_RUNNING: u64 = u64::MAX - 1;
 /// available.
 pub fn play_tone(freq_hz: u32, duration_ms: u32) -> Result<()> {
     let r = unsafe { syscall4(SYS_AUDIO_TONE, freq_hz as u64, duration_ms as u64, 0, 0) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 /// Plays mono 16-bit PCM samples at 48 kHz (duplicated to both stereo channels).
@@ -115,7 +146,7 @@ pub fn play_pcm(samples: &[i16]) -> Result<()> {
     let r = unsafe {
         syscall4(SYS_AUDIO_PCM, samples.as_ptr() as u64, samples.len() as u64, 0, 0)
     };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 // --- Open and mapping flags --------------------------------------------------
@@ -139,6 +170,14 @@ pub const PAGE_SIZE: usize = 4096;
 
 /// Return value of the kernel for failed syscalls.
 pub const ERR: u64 = u64::MAX;
+/// True for either failure sentinel returned by the kernel (`ERR` or
+/// `ERR_CAP_DENIED`).
+pub fn failed(r: u64) -> bool {
+    r == ERR || r == ERR_CAP_DENIED
+}
+/// Return value of a syscall denied by the task's capability mask (`u64::MAX - 2`,
+/// i.e. `-3` / `-EPERM`).
+pub const ERR_CAP_DENIED: u64 = u64::MAX - 2;
 /// High bit of a wait status: the child died from a fault; low bits hold the vector.
 pub const WAIT_FAULT_BIT: u64 = 1 << 63;
 
@@ -179,6 +218,26 @@ pub unsafe fn syscall4(number: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
     ret
 }
 
+/// Syscall with a fifth argument passed in `r8` (used by `spawn_caps`/`exec_caps`).
+#[inline]
+pub unsafe fn syscall5(number: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+    let ret: u64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") a0,
+            in("rsi") a1,
+            in("rdx") a2,
+            in("r10") a3,
+            in("r8") a4,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    ret
+}
+
 #[inline]
 pub unsafe fn syscall3(number: u64, a0: u64, a1: u64, a2: u64) -> u64 {
     unsafe { syscall4(number, a0, a1, a2, 0) }
@@ -195,7 +254,7 @@ pub unsafe fn syscall0(number: u64) -> u64 {
 /// kernel accepted, or -1. `write_all` loops until everything is written.
 pub fn write(fd: u64, buf: &[u8]) -> i64 {
     let r = unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64) };
-    if r == ERR { -1 } else { r as i64 }
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Writes `buf` to `fd` (1 = stdout, 2 = stderr, or a writable file fd). Loops
@@ -275,7 +334,7 @@ fn args_call(number: u64, path: &str, args: &[&str]) -> u64 {
         i += 1;
     }
     let argv_ptr = if n == 0 { 0 } else { refs.as_ptr() as u64 };
-    unsafe {
+    let r = unsafe {
         syscall4(
             number,
             path.as_ptr() as u64,
@@ -283,7 +342,8 @@ fn args_call(number: u64, path: &str, args: &[&str]) -> u64 {
             argv_ptr,
             n as u64,
         )
-    }
+    };
+    if failed(r) { ERR } else { r }
 }
 
 /// Replaces the current program image with `path` from the boot volume. On success
@@ -296,6 +356,135 @@ pub fn exec(path: &str, args: &[&str]) -> u64 {
 /// Spawns `path` as a child of the caller. Returns the child pid, or `ERR`.
 pub fn spawn(path: &str, args: &[&str]) -> u64 {
     args_call(SYS_SPAWN, path, args)
+}
+
+/// Like [`spawn`], but the child starts with `mask` (intersected with the
+/// caller's capabilities). Returns the child pid or `ERR`.
+pub fn spawn_caps(path: &str, args: &[&str], mask: u32) -> u64 {
+    let mut refs = [ArgRef { ptr: 0, len: 0 }; MAX_ARGS];
+    let n = args.len().min(MAX_ARGS);
+    for i in 0..n {
+        refs[i] = ArgRef {
+            ptr: args[i].as_ptr() as u64,
+            len: args[i].len() as u64,
+        };
+    }
+    let argv_ptr = if n == 0 { 0 } else { refs.as_ptr() as u64 };
+    let r = unsafe {
+        syscall5(
+            SYS_SPAWN_CAPS,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            argv_ptr,
+            n as u64,
+            mask as u64,
+        )
+    };
+    if failed(r) { ERR } else { r }
+}
+
+/// Like [`exec`], but the new image's capabilities are the current mask
+/// intersected with `mask` (never gains bits). Returns `ERR` on failure.
+pub fn exec_caps(path: &str, args: &[&str], mask: u32) -> u64 {
+    let mut refs = [ArgRef { ptr: 0, len: 0 }; MAX_ARGS];
+    let n = args.len().min(MAX_ARGS);
+    for i in 0..n {
+        refs[i] = ArgRef {
+            ptr: args[i].as_ptr() as u64,
+            len: args[i].len() as u64,
+        };
+    }
+    let argv_ptr = if n == 0 { 0 } else { refs.as_ptr() as u64 };
+    let r = unsafe {
+        syscall5(
+            SYS_EXEC_CAPS,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            argv_ptr,
+            n as u64,
+            mask as u64,
+        )
+    };
+    if failed(r) { ERR } else { r }
+}
+
+/// Current capability mask of the calling task.
+pub fn caps_get() -> u32 {
+    unsafe { syscall0(SYS_CAPS_GET) as u32 }
+}
+
+/// Irreversibly drops the capabilities in `mask`; returns the remaining mask.
+pub fn caps_drop(mask: u32) -> u32 {
+    unsafe { syscall3(SYS_CAPS_DROP, mask as u64, 0, 0) as u32 }
+}
+
+/// Parses a capability list such as `fs-read,net` (`all`, `none` supported).
+/// Returns `Err(())` on an unknown name. `-` and `_` are interchangeable.
+pub fn parse_caps(text: &str) -> core::result::Result<u32, ()> {
+    let t = text.trim();
+    if t == "all" {
+        return Ok(CAP_ALL);
+    }
+    if t == "none" || t.is_empty() {
+        return Ok(0);
+    }
+    let mut mask = 0u32;
+    for raw in t.split(',') {
+        let mut tok = [0u8; 24];
+        let bytes = raw.trim().as_bytes();
+        if bytes.is_empty() || bytes.len() > tok.len() {
+            return Err(());
+        }
+        let mut len = 0usize;
+        for &b in bytes {
+            tok[len] = if b == b'_' { b'-' } else { b.to_ascii_lowercase() };
+            len += 1;
+        }
+        let Ok(name) = core::str::from_utf8(&tok[..len]) else {
+            return Err(());
+        };
+        let bit = match name {
+            "fs-read" | "files" | "read" => CAP_FS_READ,
+            "fs-write" | "write" => CAP_FS_WRITE,
+            "fs-delete" | "delete" => CAP_FS_DELETE,
+            "net" | "network" => CAP_NET,
+            "spawn" | "spawn-exec" | "exec" => CAP_SPAWN_EXEC,
+            "registry" | "reg" => CAP_REGISTRY,
+            "audio" => CAP_AUDIO,
+            "kill" | "process-kill" => CAP_PROCESS_KILL,
+            "win32" => CAP_WIN32,
+            "sysinfo" => CAP_SYSINFO,
+            _ => return Err(()),
+        };
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+/// Formats a capability mask as a comma-separated list (`none` when empty).
+pub fn format_caps(mask: u32) -> String {
+    if mask & CAP_ALL == CAP_ALL {
+        return String::from("all");
+    }
+    let mut out = String::new();
+    for (bit, name) in CAP_NAMES {
+        if mask & bit != 0 {
+            if !out.is_empty() {
+                out.push(',');
+            }
+            out.push_str(name);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("none");
+    }
+    out
+}
+
+/// Reads the kernel task list with capability masks. Returns the byte count or -1.
+pub fn tasks_list(buf: &mut [u8]) -> i64 {
+    let r = unsafe { syscall3(SYS_TASKS, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Waits for a child (`pid` = 0 waits for any child) and returns its wait status:
@@ -313,7 +502,7 @@ pub fn try_wait(pid: u64) -> u64 {
 /// Kills one of the calling task's live children. Returns 0 or -1.
 pub fn kill(pid: u64) -> i64 {
     let r = unsafe { syscall3(SYS_KILL, pid, 0, 0) };
-    if r == ERR { -1 } else { 0 }
+    if failed(r) { -1 } else { 0 }
 }
 
 /// `svc_register` argument block read by the kernel.
@@ -342,14 +531,14 @@ pub fn svc_register(name: &str, path: &str, pid: u64) -> u64 {
 /// Updates the registry state of the service last started as `pid`. Returns 0 or -1.
 pub fn svc_update(pid: u64, state: u64, status: u64) -> i64 {
     let r = unsafe { syscall3(SYS_SERVICE_UPDATE, pid, state, status) };
-    if r == ERR { -1 } else { 0 }
+    if failed(r) { -1 } else { 0 }
 }
 
 /// Reads the service list text (`id name state=... pid=... restarts=... path=...`).
 /// Returns the byte count or -1.
 pub fn svc_list(buf: &mut [u8]) -> i64 {
     let r = unsafe { syscall3(SYS_SERVICE_LIST, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
-    if r == ERR { -1 } else { r as i64 }
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Queues a start/stop/restart request for init. Returns 0 or -1.
@@ -362,28 +551,28 @@ pub fn svc_control(op: u64, name: &str) -> i64 {
             op,
         )
     };
-    if r == ERR { -1 } else { 0 }
+    if failed(r) { -1 } else { 0 }
 }
 
 /// Pops one queued control request as `"<op> <name>\n"`. Returns the byte count,
 /// 0 when the queue is empty, or -1.
 pub fn svc_poll(buf: &mut [u8]) -> i64 {
     let r = unsafe { syscall3(SYS_SERVICE_POLL, buf.as_mut_ptr() as u64, buf.len() as u64, 0) };
-    if r == ERR { -1 } else { r as i64 }
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Opens a file from the boot volume read-only; returns a file descriptor (>= 3)
 /// or -1.
 pub fn open(path: &str) -> i64 {
     let r = unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, 0) };
-    if r == ERR { -1 } else { r as i64 }
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Opens a file with `flags` (`OPEN_WRITE`, `OPEN_CREATE`, `OPEN_TRUNC`); returns a
 /// file descriptor (>= 3) or -1.
 pub fn open_flags(path: &str, flags: u64) -> i64 {
     let r = unsafe { syscall3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags) };
-    if r == ERR { -1 } else { r as i64 }
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Opens `path` with `flags`, reporting failure as a `Result`.
@@ -406,13 +595,13 @@ pub fn create_file(path: &str) -> Result<u64> {
 /// (0 at end of file / no input yet) or -1 on error.
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     let r = unsafe { syscall3(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64) };
-    if r == ERR { -1 } else { r as i64 }
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Closes a file descriptor. Returns 0 or -1.
 pub fn close(fd: u64) -> i64 {
     let r = unsafe { syscall3(SYS_CLOSE, fd, 0, 0) };
-    if r == ERR { -1 } else { 0 }
+    if failed(r) { -1 } else { 0 }
 }
 
 // --- Socket API --------------------------------------------------------------
@@ -435,34 +624,34 @@ fn decode_sockaddr(raw: &[u8; 8]) -> ([u8; 4], u16) {
 /// Creates an AF_INET socket (`SOCK_STREAM` or `SOCK_DGRAM`), returning its fd.
 pub fn socket(domain: u64, ty: u64, protocol: u64) -> Result<u64> {
     let r = unsafe { syscall3(SYS_SOCKET, domain, ty, protocol) };
-    if r == ERR { Err(SysError) } else { Ok(r) }
+    if failed(r) { Err(SysError) } else { Ok(r) }
 }
 
 /// Binds a socket to a local IPv4 address/port (port 0 picks an ephemeral port).
 pub fn bind(fd: u64, ip: [u8; 4], port: u16) -> Result<()> {
     let raw = encode_sockaddr(ip, port);
     let r = unsafe { syscall3(SYS_BIND, fd, raw.as_ptr() as u64, raw.len() as u64) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 /// Connects a socket to a remote IPv4 address/port (blocks until established).
 pub fn connect(fd: u64, ip: [u8; 4], port: u16) -> Result<()> {
     let raw = encode_sockaddr(ip, port);
     let r = unsafe { syscall3(SYS_CONNECT, fd, raw.as_ptr() as u64, raw.len() as u64) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 /// Marks a TCP socket as listening for incoming connections.
 pub fn listen(fd: u64, backlog: u64) -> Result<()> {
     let r = unsafe { syscall3(SYS_LISTEN, fd, backlog, 0) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 /// Accepts an incoming TCP connection; returns `(new_fd, peer_ip, peer_port)`.
 pub fn accept(fd: u64) -> Result<(u64, [u8; 4], u16)> {
     let mut raw = [0u8; 8];
     let r = unsafe { syscall3(SYS_ACCEPT, fd, raw.as_mut_ptr() as u64, raw.len() as u64) };
-    if r == ERR {
+    if failed(r) {
         return Err(SysError);
     }
     let (ip, port) = decode_sockaddr(&raw);
@@ -472,13 +661,13 @@ pub fn accept(fd: u64) -> Result<(u64, [u8; 4], u16)> {
 /// Sends `data` on a connected socket; blocks until all bytes are queued.
 pub fn send(fd: u64, data: &[u8]) -> Result<usize> {
     let r = unsafe { syscall3(SYS_SEND, fd, data.as_ptr() as u64, data.len() as u64) };
-    if r == ERR { Err(SysError) } else { Ok(r as usize) }
+    if failed(r) { Err(SysError) } else { Ok(r as usize) }
 }
 
 /// Receives up to `buf.len()` bytes; returns 0 on EOF.
 pub fn recv(fd: u64, buf: &mut [u8]) -> Result<usize> {
     let r = unsafe { syscall3(SYS_RECV, fd, buf.as_mut_ptr() as u64, buf.len() as u64) };
-    if r == ERR { Err(SysError) } else { Ok(r as usize) }
+    if failed(r) { Err(SysError) } else { Ok(r as usize) }
 }
 
 /// Sends one datagram to `ip:port` (UDP).
@@ -493,7 +682,7 @@ pub fn sendto(fd: u64, data: &[u8], ip: [u8; 4], port: u16) -> Result<usize> {
             raw.as_ptr() as u64,
         )
     };
-    if r == ERR { Err(SysError) } else { Ok(r as usize) }
+    if failed(r) { Err(SysError) } else { Ok(r as usize) }
 }
 
 /// Receives one datagram and its sender address.
@@ -508,7 +697,7 @@ pub fn recvfrom(fd: u64, buf: &mut [u8]) -> Result<(usize, [u8; 4], u16)> {
             raw.as_mut_ptr() as u64,
         )
     };
-    if r == ERR {
+    if failed(r) {
         return Err(SysError);
     }
     let (ip, port) = decode_sockaddr(&raw);
@@ -518,7 +707,7 @@ pub fn recvfrom(fd: u64, buf: &mut [u8]) -> Result<(usize, [u8; 4], u16)> {
 /// Shuts down a socket direction (`SHUT_RD`, `SHUT_WR` or `SHUT_RDWR`).
 pub fn shutdown(fd: u64, how: u64) -> Result<()> {
     let r = unsafe { syscall3(SYS_SHUTDOWN, fd, how, 0) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 /// Lists a directory of the boot volume into `buf`. Returns the number of bytes
@@ -533,13 +722,13 @@ pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
             buf.len() as u64,
         )
     };
-    if r == ERR { -1 } else { r as i64 }
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Deletes a file from the boot volume. Returns 0 or -1.
 pub fn unlink(path: &str) -> i64 {
     let r = unsafe { syscall3(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0) };
-    if r == ERR { -1 } else { 0 }
+    if failed(r) { -1 } else { 0 }
 }
 
 /// Maps anonymous zeroed user pages (`len` is rounded up to a page by the kernel).
@@ -549,7 +738,7 @@ pub fn mmap(addr_hint: u64, len: usize, prot: u64) -> Result<*mut u8> {
         return Err(SysError);
     }
     let r = unsafe { syscall3(SYS_MMAP, addr_hint, len as u64, prot) };
-    if r == ERR { Err(SysError) } else { Ok(r as *mut u8) }
+    if failed(r) { Err(SysError) } else { Ok(r as *mut u8) }
 }
 
 /// Unmaps pages previously returned by [`mmap`].
@@ -558,7 +747,7 @@ pub fn munmap(addr: *mut u8, len: usize) -> Result<()> {
         return Err(SysError);
     }
     let r = unsafe { syscall3(SYS_MUNMAP, addr as u64, len as u64, 0) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 // --- Registry ----------------------------------------------------------------
@@ -576,7 +765,7 @@ pub fn reg_get(key: &str, value: &str) -> Result<String> {
         out.len() as u64,
     ];
     let r = unsafe { syscall3(SYS_REG_GET, req.as_ptr() as u64, 0, 0) };
-    if r == ERR {
+    if failed(r) {
         return Err(SysError);
     }
     let n = (r as usize).min(out.len());
@@ -596,7 +785,7 @@ pub fn reg_set(key: &str, value: &str, ty: u64, data: &[u8]) -> Result<()> {
         ty,
     ];
     let r = unsafe { syscall3(SYS_REG_SET, req.as_ptr() as u64, 0, 0) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 /// Lists a key: one `key <name>` line per subkey and one `value <name> = <data>`
@@ -610,7 +799,7 @@ pub fn reg_list(key: &str) -> Result<String> {
         out.len() as u64,
     ];
     let r = unsafe { syscall3(SYS_REG_LIST, req.as_ptr() as u64, 0, 0) };
-    if r == ERR {
+    if failed(r) {
         return Err(SysError);
     }
     let n = (r as usize).min(out.len());
@@ -626,14 +815,14 @@ pub fn reg_delete_value(key: &str, value: &str) -> Result<()> {
         value.len() as u64,
     ];
     let r = unsafe { syscall3(SYS_REG_DELETE, req.as_ptr() as u64, 0, 0) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 /// Deletes an empty key (a key that still has subkeys cannot be deleted).
 pub fn reg_delete_key(key: &str) -> Result<()> {
     let req: [u64; 4] = [key.as_ptr() as u64, key.len() as u64, 0, 0];
     let r = unsafe { syscall3(SYS_REG_DELETE, req.as_ptr() as u64, 0, 0) };
-    if r == ERR { Err(SysError) } else { Ok(()) }
+    if failed(r) { Err(SysError) } else { Ok(()) }
 }
 
 // --- High-level file helpers -------------------------------------------------

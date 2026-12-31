@@ -65,6 +65,10 @@ path = "src/bin/wget.rs"
 name = "beep"
 path = "src/bin/beep.rs"
 
+[[bin]]
+name = "sandbox"
+path = "src/bin/sandbox.rs"
+
 [profile.dev]
 panic = "abort"
 

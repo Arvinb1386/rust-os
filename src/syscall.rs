@@ -43,6 +43,16 @@
 //!   36 reg_set(&req)                      -> 0 or u64::MAX (req: 7 u64s)
 //!   37 reg_list(&req)                     -> bytes written or u64::MAX (req: 4 u64s)
 //!   38 reg_delete(&req)                   -> 0 or u64::MAX (req: 4 u64s)
+//!   39 spawn_caps(path,len,argv,argc)     -> child pid, or u64::MAX; mask in r8 (u32)
+//!   40 exec_caps(path,len,argv,argc)      -> like exec, drops to mask in r8 (u32)
+//!   41 caps_get()                         -> current capability mask (u32)
+//!   42 caps_drop(mask)                    -> remaining mask (bits in `mask` removed)
+//!   43 tasks(buf, cap)                    -> task listing with caps (bytes)
+//!
+//! Sandbox: every task holds a u32 capability mask (`crate::sandbox`). A syscall
+//! that needs a capability the task does not hold returns [`crate::sandbox::ERR_CAP_DENIED`]
+//! (`u64::MAX - 2`, `-3`/`-EPERM`) and logs `[SANDBOX] denied ...` to COM1.
+//! `spawn_caps`/`exec_caps` can only remove bits relative to the caller.
 //!
 //! Registry requests are arrays of little-endian u64 fields in user memory:
 //!   reg_get    [key_ptr, key_len, val_ptr, val_len, out_ptr, out_cap]
@@ -107,6 +117,11 @@ pub const SYS_REG_GET: u64 = 35;
 pub const SYS_REG_SET: u64 = 36;
 pub const SYS_REG_LIST: u64 = 37;
 pub const SYS_REG_DELETE: u64 = 38;
+pub const SYS_SPAWN_CAPS: u64 = 39;
+pub const SYS_EXEC_CAPS: u64 = 40;
+pub const SYS_CAPS_GET: u64 = 41;
+pub const SYS_CAPS_DROP: u64 = 42;
+pub const SYS_TASKS: u64 = 43;
 /// `SYS_WIN32_BASE + stub id` dispatches a `kernel32.dll` call (see `src/win32`).
 pub const SYS_WIN32_BASE: u64 = 0x1000;
 
@@ -195,6 +210,23 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
     let a2 = frame.rdx;
     let a3 = frame.r10;
 
+    // Capability check: denied syscalls return ERR_CAP_DENIED and log an audit line.
+    if let Some(needed) = crate::sandbox::required_cap(number, a0, a2) {
+        let have = task::current_caps();
+        if have & needed == 0 {
+            crate::sandbox::audit_deny(
+                task::current_id(),
+                task::current_name(),
+                number,
+                needed,
+                have,
+            );
+            frame.rax = crate::sandbox::ERR_CAP_DENIED;
+            frame.rcx = 0;
+            return me;
+        }
+    }
+
     let ret: u64 = match number {
         SYS_WRITE => sys_write(a0, a1, a2),
         SYS_EXIT => {
@@ -222,16 +254,56 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
                 }
             }
         }
-        SYS_SPAWN => match read_call_args(a0, a1, a2, a3) {
-            Ok((path, args)) => {
-                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                match program::spawn_path(&path, &refs, Some(task::current_id())) {
-                    Ok(pid) => pid as u64,
-                    Err(_) => u64::MAX,
+        SYS_SPAWN | SYS_SPAWN_CAPS => {
+            let requested = if number == SYS_SPAWN_CAPS {
+                frame.r8 as u32
+            } else {
+                crate::sandbox::CAP_ALL
+            };
+            match read_call_args(a0, a1, a2, a3) {
+                Ok((path, args)) => {
+                    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                    let name = if requested == crate::sandbox::CAP_ALL {
+                        "program"
+                    } else {
+                        "sandboxed"
+                    };
+                    match program::spawn_path_caps(
+                        name,
+                        &path,
+                        &refs,
+                        Some(task::current_id()),
+                        requested,
+                    ) {
+                        Ok(pid) => pid as u64,
+                        Err(_) => u64::MAX,
+                    }
+                }
+                Err(_) => u64::MAX,
+            }
+        }
+        SYS_EXEC_CAPS => {
+            let Ok((path, args)) = read_call_args(a0, a1, a2, a3) else {
+                frame.rax = u64::MAX;
+                frame.rcx = 0;
+                return me;
+            };
+            let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+            match program::exec_path_caps(&path, &refs, frame, Some(frame.r8 as u32)) {
+                Ok(next) => return next,
+                Err(_) => {
+                    frame.rax = u64::MAX;
+                    frame.rcx = 0;
+                    return me;
                 }
             }
-            Err(_) => u64::MAX,
-        },
+        }
+        SYS_CAPS_GET => task::current_caps() as u64,
+        SYS_CAPS_DROP => task::drop_current_caps(a0 as u32) as u64,
+        SYS_TASKS => {
+            let text = task::tasks_caps_text();
+            sys_copy_text(a0, a1, &text)
+        }
         SYS_WAIT => {
             return task::wait_current(a0, frame);
         }

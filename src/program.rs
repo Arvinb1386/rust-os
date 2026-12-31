@@ -281,13 +281,25 @@ pub fn spawn_path_named(
     argv: &[&str],
     parent: Option<u32>,
 ) -> Result<u32, &'static str> {
+    spawn_path_caps(name, path, argv, parent, crate::sandbox::CAP_ALL)
+}
+
+/// Like [`spawn_path_named`], but the child's capability mask is `requested`
+/// intersected with the parent's mask (see `task::spawn_image_caps`).
+pub fn spawn_path_caps(
+    name: &'static str,
+    path: &str,
+    argv: &[&str],
+    parent: Option<u32>,
+    requested: u32,
+) -> Result<u32, &'static str> {
     let image = read_file(path)?;
     verify_signature(&image)?;
     if !is_supported_exec(&image) {
         return Err("not-elf-or-pe");
     }
     let prepared = prepare(&image, argv, path)?;
-    task::spawn_image(name, prepared, parent)
+    task::spawn_image_caps(name, prepared, parent, requested)
 }
 
 /// Verified boot: every spawned/exec'd userland image must carry a valid
@@ -299,13 +311,23 @@ fn verify_signature(image: &[u8]) -> Result<(), &'static str> {
 /// Replaces the current task with `path` from the boot FAT32 volume (`exec` syscall).
 /// On error the calling task is left untouched.
 pub fn exec_path(path: &str, argv: &[&str], frame: &mut InterruptFrame) -> Result<*mut InterruptFrame, &'static str> {
+    exec_path_caps(path, argv, frame, None)
+}
+
+/// Like [`exec_path`]; `requested` (when given) can only drop capability bits.
+pub fn exec_path_caps(
+    path: &str,
+    argv: &[&str],
+    frame: &mut InterruptFrame,
+    requested: Option<u32>,
+) -> Result<*mut InterruptFrame, &'static str> {
     let image = read_file(path)?;
     verify_signature(&image)?;
     if !is_supported_exec(&image) {
         return Err("not-elf-or-pe");
     }
     let prepared = prepare(&image, argv, path)?;
-    Ok(task::exec_current(prepared, frame))
+    Ok(task::exec_current_caps(prepared, frame, requested))
 }
 
 /// Convenience for tests/diagnostics: uses `format!` to keep the import alive in builds

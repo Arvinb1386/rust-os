@@ -1778,6 +1778,13 @@ pub fn run(
                         );
                         comp.draw_text(bx, iy + 22, "Power", TEXT_PRIMARY, max_x);
                         comp.draw_text(bx, iy + 42, &crate::power::summary_line(), TEXT_DIM, max_x);
+                        comp.draw_text(
+                            bx,
+                            iy + 62,
+                            &format!("Tasks: {}", crate::task::caps_summary_line()),
+                            TEXT_DIM,
+                            max_x,
+                        );
                     }
                     WIN_FILES => {
                         let tb_y = win.y + TITLEBAR_H + 10;

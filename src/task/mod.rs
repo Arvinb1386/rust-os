@@ -158,6 +158,8 @@ struct Task {
     stack_top: u64,
     teb_addr: u64,
     priority: u8,
+    /// Capability mask enforced by the syscall dispatcher (see `crate::sandbox`).
+    caps: u32,
     #[allow(dead_code)]
     tgid: u32,
     #[allow(dead_code)]
@@ -466,6 +468,17 @@ fn init_user_frame(kstack_top: u64, entry: u64, user_rsp: u64, argc: u64, argv: 
 /// Creates a ring-3 task from a prepared image. The stack must already be mapped and
 /// arguments placed by the caller (`program::prepare`).
 pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) -> Result<u32, &'static str> {
+    spawn_image_caps(name, image, parent, crate::sandbox::CAP_ALL)
+}
+
+/// Like [`spawn_image`], but the new task starts with `requested` capabilities
+/// intersected with its parent's mask (plain `CAP_ALL` for root tasks).
+pub fn spawn_image_caps(
+    name: &'static str,
+    image: UserImage,
+    parent: Option<u32>,
+    requested: u32,
+) -> Result<u32, &'static str> {
     let UserImage { space, entry, user_rsp, argc, argv, teb_addr, stack_top } = image;
     if entry >= vmm::USER_LIMIT || entry == 0 {
         cleanup_space(space);
@@ -500,6 +513,13 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
             crate::win_abi::set_teb_pid(&sp, id as u64);
         }
         let mmap_base = random_mmap_base();
+        let caps = match parent {
+            Some(pid) => match s.tasks.iter().flatten().find(|t| t.id == pid) {
+                Some(p) => requested & p.caps,
+                None => requested,
+            },
+            None => requested,
+        };
         s.tasks[slot] = Some(Task {
             id,
             name,
@@ -518,6 +538,7 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
             stack_top,
             teb_addr,
             priority: 1, // Normal priority (0 = low, 1 = normal, 2 = high, 3 = realtime)
+            caps,
             tgid: id,
             is_thread: false,
             files: [const { None }; MAX_FILES],
@@ -570,6 +591,16 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
 /// The kernel stack stays the same; a new user frame is written in place and CR3 is
 /// switched to the new address space before the old one is torn down.
 pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut InterruptFrame {
+    exec_current_caps(image, frame, None)
+}
+
+/// Like [`exec_current`]; `requested` (when given) can only remove capability
+/// bits (the new image keeps `current_caps & requested`).
+pub fn exec_current_caps(
+    image: UserImage,
+    frame: &mut InterruptFrame,
+    requested: Option<u32>,
+) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     let UserImage { space, entry, user_rsp, argc, argv, teb_addr, stack_top } = image;
     let new_cr3 = space.pml4_phys();
@@ -602,6 +633,9 @@ pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut Interr
             let mmap_base = random_mmap_base();
             t.mmap_cursor = mmap_base;
             t.mmap_base = mmap_base;
+            if let Some(mask) = requested {
+                t.caps &= mask;
+            }
             core::mem::replace(&mut t.space, space)
         };
         // Switch to the new address space first: its kernel half is shared, and the
@@ -1106,6 +1140,93 @@ pub fn copy_to_current(dst: u64, src: &[u8]) -> bool {
             addr += chunk as u64;
         }
         true
+    })
+}
+
+/// Capability mask of the calling task (`0` for the kernel context or unknown).
+pub fn current_caps() -> u32 {
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.caps)
+            .unwrap_or(0)
+    })
+}
+
+/// Name of the calling task.
+pub fn current_name() -> &'static str {
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.name)
+            .unwrap_or("kernel")
+    })
+}
+
+/// Irreversibly removes the bits in `mask` from the calling task's capabilities.
+/// Returns the remaining mask.
+pub fn drop_current_caps(mask: u32) -> u32 {
+    SCHED.with(|s| {
+        if let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) {
+            t.caps &= !mask;
+            t.caps
+        } else {
+            0
+        }
+    })
+}
+
+pub fn caps_of(pid: u32) -> Option<u32> {
+    SCHED.with(|s| s.tasks.iter().flatten().find(|t| t.id == pid).map(|t| t.caps))
+}
+
+/// One line per live task with its capability mask (for syscalls and the GUI).
+pub fn tasks_caps_text() -> String {
+    SCHED.with(|s| {
+        let mut out = String::new();
+        for t in s.tasks.iter().flatten() {
+            if t.state == TaskState::Exited {
+                continue;
+            }
+            out.push_str(&alloc::format!(
+                "pid={} name={} state={} caps={:#x} [{}]\n",
+                t.id,
+                t.name,
+                match t.state {
+                    TaskState::Ready => "ready",
+                    TaskState::Running => "running",
+                    TaskState::Blocked => "blocked",
+                    TaskState::Exited => "exited",
+                },
+                t.caps,
+                crate::sandbox::caps_text(t.caps)
+            ));
+        }
+        out
+    })
+}
+
+/// Compact task summary for the System Monitor (`2 sh:all sandbox:fs-read`).
+pub fn caps_summary_line() -> String {
+    SCHED.with(|s| {
+        let mut n = 0usize;
+        let mut out = String::new();
+        for t in s.tasks.iter().flatten() {
+            if t.state == TaskState::Exited {
+                continue;
+            }
+            n += 1;
+            if n <= 4 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(&alloc::format!("{}:{}", t.name, crate::sandbox::caps_text(t.caps)));
+            }
+        }
+        if n == 0 {
+            return String::from("none");
+        }
+        alloc::format!("{} ({})", n, out)
     })
 }
 

@@ -49,6 +49,7 @@ mod registry;
 mod rng;
 mod rtc;
 mod rtl8139;
+mod sandbox;
 mod security;
 mod selftest;
 mod serial;
@@ -283,6 +284,10 @@ pub extern "C" fn _start() -> ! {
     }
     task::init();
     serial::_print(format_args!(
+        "[ OK ] sandbox: {}\n",
+        sandbox::boot_summary()
+    ));
+    serial::_print(format_args!(
         "[ OK ] ASLR: per-process stack_top in [{:#x}, {:#x}), mmap_base in [{:#x}, {:#x}) | ET_EXEC image base fixed 0x400000, ET_DYN load bias randomized\n",
         task::USER_STACK_TOP - task::ASLR_STACK_SPAN_PAGES * vmm::PAGE,
         task::USER_STACK_TOP - vmm::PAGE,
@@ -417,6 +422,7 @@ pub extern "C" fn _start() -> ! {
                 "user:wget" => setup_payload.user_wget = bytes,
                 "user:beep" => setup_payload.user_beep = bytes,
                 "user:reg" => setup_payload.user_reg = bytes,
+                "user:sandbox" => setup_payload.user_sandbox = bytes,
                 _ => {}
             }
         }

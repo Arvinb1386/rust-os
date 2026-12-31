@@ -1610,6 +1610,134 @@ fn run_shell(t: &mut Tally) {
 }
 
 // ---------------------------------------------------------------------------
+// Sandbox checks: per-task capability masks filter syscalls
+// ---------------------------------------------------------------------------
+
+fn sandbox_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let denials_before = crate::sandbox::denial_count();
+
+    // (a) Permitted syscalls under `-c fs-read`: read a file and list a directory.
+    let permit = run_sh(
+        "sandbox -c fs-read /bin/cat /hello.txt; sandbox -c fs-read /bin/ls /; echo SBX:PERMIT",
+        TIMER_HZ * 20,
+    )?;
+    let permit_lc = permit.to_ascii_lowercase();
+    for needle in ["hello:from:fat32", "bin/", "sbx:permit"] {
+        if !permit_lc.contains(needle) {
+            return Err(format!(
+                "reason=sandbox-permit-missing needle={} output={}",
+                one_line(needle),
+                one_line(&permit)
+            ));
+        }
+    }
+
+    // (b) Denied syscalls: fs-write dropped -> `touch` fails; net dropped -> `wget`
+    // cannot even create a socket. The script continues afterwards.
+    let deny = run_sh(
+        "sandbox -c fs-read /bin/touch /sbx_denied.txt; sandbox -c fs-read /bin/wget http://127.0.0.1:1/; echo SBX:AFTER-DENY",
+        TIMER_HZ * 20,
+    )?;
+    let deny_lc = deny.to_ascii_lowercase();
+    for needle in [
+        "touch: /sbx_denied.txt: cannot create",
+        "wget: socket failed",
+        "sbx:after-deny",
+    ] {
+        if !deny_lc.contains(needle) {
+            return Err(format!(
+                "reason=sandbox-deny-missing needle={} output={}",
+                one_line(needle),
+                one_line(&deny)
+            ));
+        }
+    }
+    if program::read_file("/sbx_denied.txt").is_ok() {
+        let _ = program::delete_file("/sbx_denied.txt");
+        return Err(String::from("reason=sandbox-write-not-blocked"));
+    }
+
+    // (c) Direct check of the denial error code and irreversible cap drop.
+    let probe = run_sh(
+        "sandbox -c fs-read /bin/sandbox probe; sandbox caps",
+        TIMER_HZ * 20,
+    )?;
+    let probe_lc = probe.to_ascii_lowercase();
+    for needle in [
+        "sandbox: probe caps=0x1 [fs-read]",
+        "sandbox: probe fs-read=allowed",
+        "sandbox: probe net=denied code=err_cap_denied",
+        "sandbox: probe caps-drop=ok",
+        "sandbox: probe caps=0x1 [fs-read]", // caps unchanged after dropping an absent bit
+        "sandbox: caps=0x3ff [all]",         // normal (unsandboxed) task keeps all caps
+    ] {
+        if !probe_lc.contains(needle) {
+            return Err(format!(
+                "reason=sandbox-probe-missing needle={} output={}",
+                one_line(needle),
+                one_line(&probe)
+            ));
+        }
+    }
+
+    // (d) Visibility: task listing shows name and capability list.
+    let list = run_sh("sandbox -c fs-read /bin/sandbox list", TIMER_HZ * 20)?;
+    let list_lc = list.to_ascii_lowercase();
+    if !list_lc.contains("caps=0x1 [fs-read]") || !list_lc.contains("name=sh") {
+        return Err(format!(
+            "reason=sandbox-list-missing output={}",
+            one_line(&list)
+        ));
+    }
+
+    // (e) Unsandboxed path still works, and explicit fs-write allows writes.
+    let normal = run_sh(
+        "touch /sbx_normal.txt; sandbox -c fs-write,fs-read /bin/touch /sbx_wr.txt; echo SBX:NORMAL",
+        TIMER_HZ * 20,
+    )?;
+    if !normal.to_ascii_lowercase().contains("sbx:normal")
+        || program::read_file("/sbx_normal.txt").is_err()
+        || program::read_file("/sbx_wr.txt").is_err()
+    {
+        let _ = program::delete_file("/sbx_normal.txt");
+        let _ = program::delete_file("/sbx_wr.txt");
+        return Err(format!(
+            "reason=sandbox-normal-path-failed output={}",
+            one_line(&normal)
+        ));
+    }
+    let _ = program::delete_file("/sbx_normal.txt");
+    let _ = program::delete_file("/sbx_wr.txt");
+
+    let denials = crate::sandbox::denial_count().saturating_sub(denials_before);
+    if denials < 2 {
+        return Err(format!("reason=sandbox-audit-count denials={}", denials));
+    }
+    Ok(format!(
+        "caps=10 permit=ok deny=fs-write+net code=ERR_CAP_DENIED probe=ok list=ok normal=ok audit_denied={} switches={}",
+        denials,
+        task::switches()
+    ))
+}
+
+fn run_sandbox(t: &mut Tally) {
+    match sandbox_checks() {
+        Ok(detail) => t.pass("sandbox", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("sandbox", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("sandbox", &one_line(&detail));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Step 5 checks: /bin/init service manager (service table, crash restart, svc tool)
 // ---------------------------------------------------------------------------
 
@@ -1967,6 +2095,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     run_task(&mut t);
     signing::run_signing(&mut t);
     run_shell(&mut t);
+    run_sandbox(&mut t);
     run_aslr(&mut t);
     run_wx(&mut t);
     run_cpu(&mut t);
