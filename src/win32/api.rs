@@ -21,6 +21,9 @@ use crate::win32::stubs::{self, id};
 pub enum Win32Action {
     Value(u64),
     Exit(i64),
+    /// The handler rewrote the syscall's user return frame (a redirected
+    /// `WndProc` call from `DispatchMessageA`/`SendMessageA`); return it as-is.
+    Redirect,
 }
 
 const INVALID_HANDLE_VALUE: u64 = u64::MAX;
@@ -29,6 +32,8 @@ const PSEUDO_THREAD_HANDLE: u64 = u64::MAX - 1;
 const PROCESS_HEAP: u64 = 0x0000_0000_6000_0000;
 const KERNEL32_BASE: u64 = 0x0000_7FFE_0000_0000;
 const ADVAPI32_BASE: u64 = 0x0000_7FFE_0001_0000;
+const USER32_BASE: u64 = 0x0000_7FFE_0002_0000;
+const GDI32_BASE: u64 = 0x0000_7FFE_0003_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -276,12 +281,31 @@ fn is_advapi32(name: &str) -> bool {
     n.eq_ignore_ascii_case("advapi32.dll") || n.eq_ignore_ascii_case("advapi32")
 }
 
+fn is_user32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("user32.dll") || n.eq_ignore_ascii_case("user32")
+}
+
+fn is_gdi32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("gdi32.dll") || n.eq_ignore_ascii_case("gdi32")
+}
+
 fn module_handle_for(name: &str) -> u64 {
     if name.is_empty() {
         return image_base();
     }
     if is_kernel32(name) {
         return KERNEL32_BASE;
+    }
+    if is_advapi32(name) {
+        return ADVAPI32_BASE;
+    }
+    if is_user32(name) {
+        return USER32_BASE;
+    }
+    if is_gdi32(name) {
+        return GDI32_BASE;
     }
     if let Some(path) = rd_cstr(peb_u64(crate::win_abi::PEB_OFF_MODULE_PATH_A), 512) {
         if let Ok(path) = core::str::from_utf8(&path) {
@@ -484,6 +508,12 @@ fn dispatch_sleep(ms: u64) {
 /// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
 /// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
 pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    if stub_id >= crate::win32::gui::GDI32_ID_BASE {
+        return crate::win32::gui::dispatch_gdi(stub_id, frame);
+    }
+    if stub_id >= crate::win32::gui::USER32_ID_BASE {
+        return crate::win32::gui::dispatch_user(stub_id, frame);
+    }
     if stub_id >= crate::win32::registry::ADVAPI_ID_BASE {
         return crate::win32::registry::dispatch(stub_id, frame);
     }
@@ -650,6 +680,10 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
                     KERNEL32_BASE
                 } else if is_advapi32(name) {
                     ADVAPI32_BASE
+                } else if is_user32(name) {
+                    USER32_BASE
+                } else if is_gdi32(name) {
+                    GDI32_BASE
                 } else {
                     set_last_error(ERROR_MOD_NOT_FOUND);
                     0
@@ -664,9 +698,7 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
                 return Win32Action::Value(0);
             };
             let name = core::str::from_utf8(&raw).unwrap_or("");
-            match stubs::lookup("kernel32.dll", name)
-                .or_else(|| stubs::lookup("advapi32.dll", name))
-            {
+            match stubs::lookup_name(name) {
                 Some(va) => va,
                 None => {
                     set_last_error(ERROR_PROC_NOT_FOUND);

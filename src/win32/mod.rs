@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod fs;
+pub mod gui;
 pub mod registry;
 pub mod stubs;
 
@@ -111,6 +112,8 @@ fn map_stub_table(space: &AddressSpace, base: u64, defs: &[stubs::StubDef]) -> R
 pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
     map_stub_table(space, WIN32_STUB_BASE, stubs::STUBS)?;
     map_stub_table(space, stubs::ADVAPI_STUB_BASE, registry::ADVAPI_STUBS)?;
+    map_stub_table(space, stubs::USER32_STUB_BASE, gui::USER32_STUBS)?;
+    map_stub_table(space, stubs::GDI32_STUB_BASE, gui::GDI32_STUBS)?;
     Ok(WIN32_STUB_BASE)
 }
 

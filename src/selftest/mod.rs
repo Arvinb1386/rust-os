@@ -2124,6 +2124,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     text_render::run_text_render(&mut t);
     ui_widgets::run_ui_widgets(&mut t);
     gui_app::run_gui_app(&mut t);
+    win32::run_win32_gui(&mut t);
 
     if let Some(lease) = run_dhcp(&mut t) {
         let target = cfg.ping_target.unwrap_or(lease.gateway);

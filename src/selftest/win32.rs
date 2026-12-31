@@ -10,10 +10,12 @@ use crate::memory;
 use crate::pe;
 use crate::program;
 use crate::task;
+use crate::ui::theme::TITLEBAR_H;
 use crate::vmm::AddressSpace;
 use crate::win32;
+use crate::window;
 
-use super::{Tally, one_line};
+use super::{Tally, one_line, wait_tick};
 
 pub(super) fn run_win32(t: &mut Tally) {
     match win32_checks() {
@@ -300,5 +302,231 @@ fn win32_fs_checks() -> Result<String, String> {
     Ok(format!(
         "exit={} output=ok fs_clean=1 reaped=1 leak=0",
         s.exit_code
+    ))
+}
+
+
+const GUI_BG: u32 = 0x1B2029;
+const GUI_ACCENT: u32 = 0xE0A458;
+
+fn gui_output_text() -> String {
+    String::from_utf8_lossy(&task::output_copy()).into_owned()
+}
+
+fn gui_wait_output(needle: &str, timeout_ticks: u64) -> bool {
+    let deadline = crate::interrupts::ticks() + timeout_ticks;
+    while crate::interrupts::ticks() < deadline {
+        if gui_output_text().contains(needle) {
+            return true;
+        }
+        wait_tick();
+    }
+    gui_output_text().contains(needle)
+}
+
+fn gui_wait_reap(pid: u32, timeout_ticks: u64) -> Option<task::TaskSummary> {
+    let deadline = crate::interrupts::ticks() + timeout_ticks;
+    while crate::interrupts::ticks() < deadline {
+        for s in task::reap_finished() {
+            if s.id == pid {
+                return Some(s);
+            }
+        }
+        wait_tick();
+    }
+    None
+}
+
+/// Spawns the real PE32+ GUI payload (`/bin/pegui.exe`) as a ring-3 task: it
+/// registers a window class, creates a 320x200 window through `user32.dll`,
+/// paints it with `gdi32.dll`, and reacts to synthetic input injected through
+/// the kernel window manager (click, key, close dot).
+pub(super) fn run_win32_gui(t: &mut Tally) {
+    match win32_gui_checks() {
+        Ok(detail) => t.pass("win32_gui", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_gui", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            window::reset();
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_gui", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_gui_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    window::reset();
+    task::clear_output();
+    let used_before = memory::stats().used_frames;
+    let pid = program::spawn_path_named("pegui", "/bin/pegui.exe", &["pegui.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    if !gui_wait_output("GUI:START", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=no-start-output out={} alive={}",
+            one_line(&gui_output_text()),
+            task::alive()
+        ));
+    }
+    // SendMessageA(hwnd, WM_SIZE, ...) must run the WndProc synchronously.
+    if !gui_wait_output("GUI:SIZE", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=sendmessage-not-seen out={} alive={}",
+            one_line(&gui_output_text()),
+            task::alive()
+        ));
+    }
+
+    // 1. Window creation: title, size and the first WM_PAINT (background +
+    // accent block + text pixels) landing in the shared surface.
+    let deadline = crate::interrupts::ticks() + TIMER_HZ * 10;
+    let mut info = None;
+    while crate::interrupts::ticks() < deadline {
+        if let Some(w) = window::first_for_owner(pid) {
+            let painted = window::pixel_of(w.wid, 0, 0) == Some(GUI_BG)
+                && window::pixel_of(w.wid, 40, 80) == Some(GUI_ACCENT)
+                && window::pixel_of(w.wid, 260, 180) == Some(GUI_BG);
+            if painted {
+                info = Some(w);
+                break;
+            }
+        }
+        wait_tick();
+    }
+    let info = info.ok_or_else(|| {
+        format!(
+            "reason=no-window-or-paint windows={} alive={} out={}",
+            window::count(),
+            task::alive(),
+            one_line(&gui_output_text())
+        )
+    })?;
+    if info.title != "Win32 GUI" {
+        return Err(format!("reason=title title={}", info.title));
+    }
+    if info.w != 320 || info.h != 200 {
+        return Err(format!("reason=size {}x{}", info.w, info.h));
+    }
+    if !info.visible {
+        return Err(String::from("reason=not-visible"));
+    }
+    let mut text_px = 0u32;
+    for y in 16..34 {
+        for x in 16..200 {
+            if let Some(px) = window::pixel_of(info.wid, x, y)
+                && px != GUI_BG
+            {
+                text_px += 1;
+            }
+        }
+    }
+    if text_px < 20 {
+        return Err(format!("reason=text-not-painted pixels={}", text_px));
+    }
+    if window::presented_pixel_of(info.wid, 40, 80) != Some(GUI_ACCENT) {
+        return Err(String::from("reason=not-presented"));
+    }
+
+    // 2. Synthetic click inside the accent block: WM_LBUTTONDOWN is dispatched
+    // to the WndProc, which prints a marker and retitles the window.
+    let (ox, oy) = info.content_origin();
+    let (mx, my) = (ox + 48, oy + 80);
+    window::dispatch_mouse_move(mx, my);
+    window::dispatch_mouse_down(mx, my);
+    window::dispatch_mouse_up(mx, my);
+    if !gui_wait_output("GUI:CLICK", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=click-not-seen out={}",
+            one_line(&gui_output_text())
+        ));
+    }
+    let deadline = crate::interrupts::ticks() + TIMER_HZ * 5;
+    let mut retitled = false;
+    while crate::interrupts::ticks() < deadline {
+        if let Some(w) = window::info(info.wid)
+            && w.title == "Win32 GUI (clicked)"
+        {
+            retitled = true;
+            break;
+        }
+        wait_tick();
+    }
+    if !retitled {
+        return Err(format!(
+            "reason=title-not-updated title={}",
+            window::info(info.wid).map(|w| w.title).unwrap_or_default()
+        ));
+    }
+
+    // 3. Key press: WM_KEYDOWN followed by the translated WM_CHAR.
+    window::dispatch_key('A' as u32, true);
+    if !gui_wait_output("GUI:KEYDOWN", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=keydown-not-seen out={}",
+            one_line(&gui_output_text())
+        ));
+    }
+    window::dispatch_key('A' as u32, false);
+    if !gui_wait_output("GUI:CHAR", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=char-not-seen out={}",
+            one_line(&gui_output_text())
+        ));
+    }
+
+    // 4. Close dot -> EV_CLOSE -> WM_CLOSE -> DestroyWindow -> WM_DESTROY ->
+    // PostQuitMessage -> message loop exits with 0.
+    let cur = window::info(info.wid).ok_or_else(|| String::from("reason=window-gone"))?;
+    let (cx, cy) = (cur.x + cur.w - 22, cur.y + TITLEBAR_H / 2);
+    window::dispatch_mouse_down(cx, cy);
+    window::dispatch_mouse_up(cx, cy);
+    if !gui_wait_output("GUI:CLOSE", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=close-not-seen out={}",
+            one_line(&gui_output_text())
+        ));
+    }
+    if !gui_wait_output("GUI:EXIT", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=exit-not-seen out={}",
+            one_line(&gui_output_text())
+        ));
+    }
+    let summary = gui_wait_reap(pid, TIMER_HZ * 5)
+        .ok_or_else(|| format!("reason=task-not-reaped alive={}", task::alive()))?;
+    if let Some(v) = summary.fault {
+        return Err(format!(
+            "reason=fault vector={} out={}",
+            v,
+            one_line(&gui_output_text())
+        ));
+    }
+    if summary.exit_code != 0 {
+        return Err(format!(
+            "reason=exit code={} out={}",
+            summary.exit_code,
+            one_line(&gui_output_text())
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=not-reaped alive={}", task::alive()));
+    }
+    if !window::windows_for_owner(pid).is_empty() || window::count() != 0 {
+        return Err(format!("reason=window-leak count={}", window::count()));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!(
+        "window={}x{} title=ok paint=ok text_px={} send=wm_size click=ok retitle=ok key=char close=ok exit=0 leak=0",
+        info.w, info.h, text_px
     ))
 }

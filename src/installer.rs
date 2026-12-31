@@ -41,6 +41,7 @@ pub struct SetupPayload {
     pub user_sysfuzz: &'static [u8],
     pub user_guihello: &'static [u8],
     pub user_pefile_exe: &'static [u8],
+    pub user_pegui_exe: &'static [u8],
 }
 
 impl SetupPayload {
@@ -71,11 +72,12 @@ impl SetupPayload {
             user_sysfuzz: &[],
             user_guihello: &[],
             user_pefile_exe: &[],
+            user_pegui_exe: &[],
         }
     }
 
     /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
-    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 20] {
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 21] {
         [
             ("/bin/sh", self.user_sh),
             ("/bin/hello", self.user_hello),
@@ -97,6 +99,7 @@ impl SetupPayload {
             ("/bin/sysfuzz", self.user_sysfuzz),
             ("/bin/guihello", self.user_guihello),
             ("/bin/pefile.exe", self.user_pefile_exe),
+            ("/bin/pegui.exe", self.user_pegui_exe),
         ]
     }
 

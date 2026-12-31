@@ -15,7 +15,7 @@ OTA_MANIFEST  := https://raw.githubusercontent.com/Arvinb1386/rust-os/main/relea
 USERLAND_DIR      := userland
 USERLAND_ELF_DIR  := $(USERLAND_DIR)/target/x86_64-unknown-none/release
 USERLAND_BINS     := sh hello echo cat ls crash rm cp touch init svc idle wget beep reg sandbox vault sysfuzz guihello
-PE_BINS           := pehello.exe regtest.exe pefile.exe
+PE_BINS           := pehello.exe regtest.exe pefile.exe pegui.exe
 USERLAND_RUSTFLAGS := -C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-z -C link-arg=max-page-size=0x1000
 
 .PHONY: all version kernel userland iso run run-uefi run-bios run-headless test-smoke test-smoke-bios test-smoke-tls clean
@@ -41,7 +41,8 @@ iso: kernel userland
 	$(PYTHON) scripts/make_pe_exe.py $(ISO_ROOT)/boot/bin/pehello.exe
 	$(PYTHON) scripts/make_reg_exe.py $(ISO_ROOT)/boot/bin/regtest.exe
 	$(PYTHON) scripts/make_file_exe.py $(ISO_ROOT)/boot/bin/pefile.exe
-	$(PYTHON) scripts/sign_binary.py sign $(ISO_ROOT)/boot/bin/pehello.exe $(ISO_ROOT)/boot/bin/regtest.exe $(ISO_ROOT)/boot/bin/pefile.exe
+	$(PYTHON) scripts/make_gui_exe.py $(ISO_ROOT)/boot/bin/pegui.exe
+	$(PYTHON) scripts/sign_binary.py sign $(ISO_ROOT)/boot/bin/pehello.exe $(ISO_ROOT)/boot/bin/regtest.exe $(ISO_ROOT)/boot/bin/pefile.exe $(ISO_ROOT)/boot/bin/pegui.exe
 	python3 -c 'import struct,subprocess,os; img="/tmp/limine_mbr_tpl.img"; open(img,"wb").truncate(32*1024*1024); f=open(img,"r+b"); f.seek(0x1BE); f.write(struct.pack("<B3sB3sII",0x80,b"\xfe\xff\xff",0x0C,b"\xfe\xff\xff",2048,63488)); f.seek(0x1FE); f.write(b"\x55\xAA"); f.close(); subprocess.run(["mformat","-i",img+"@@1048576","-F","::"],check=True); subprocess.run(["./$(LIMINE_DIR)/limine","bios-install",img],check=True); open("$(ISO_ROOT)/boot/limine/limine-hdd-boot.bin","wb").write(open(img,"rb").read(64*512)); os.remove(img)'
 	printf 'timeout: 0\n\n/Rust OS v$(VERSION) Setup\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: setup=1\n    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n    module_string: bootx64.efi\n    module_path: boot():/boot/limine/limine-bios.sys\n    module_string: limine-bios.sys\n    module_path: boot():/boot/limine/limine-hdd-boot.bin\n    module_string: limine-hdd-boot.bin\n' > $(ISO_ROOT)/boot/limine/limine.conf
 	for b in $(USERLAND_BINS) $(PE_BINS); do printf '    module_path: boot():/boot/bin/%s\n    module_string: user:%s\n' "$$b" "$$b" >> $(ISO_ROOT)/boot/limine/limine.conf; done

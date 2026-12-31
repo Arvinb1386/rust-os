@@ -89,6 +89,9 @@ pub mod id {
     pub const FIND_CLOSE: u32 = 63;
     pub const GET_CURRENT_DIRECTORY_A: u32 = 64;
     pub const SET_CURRENT_DIRECTORY_A: u32 = 65;
+    /// Sentinel id for the `ret`-style gadget used to call window procedures
+    /// from `DispatchMessageA`/`SendMessageA` (see `src/win32/gui.rs`).
+    pub const DISPATCH_RET_GADGET: u32 = 0xFFFF_FFFE;
 }
 
 pub struct StubDef {
@@ -169,6 +172,14 @@ pub const STUBS: &[StubDef] = &[
 /// Writes the trampoline for stub `id` into `out` and returns its length.
 pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
     let mut code = [0u8; TRAMPOLINE_LEN];
+    if id == id::DISPATCH_RET_GADGET {
+        // add rsp, 0x28; ret — restores the caller frame after a redirected
+        // window-procedure call returns to user mode.
+        code[..5].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        let n = 5.min(out.len());
+        out[..n].copy_from_slice(&code[..n]);
+        return n;
+    }
     // mov r10, rcx
     code[0] = 0x4C;
     code[1] = 0x8B;
@@ -187,6 +198,15 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
 
 /// Base of the `advapi32.dll` registry stub pages (after the two kernel32 pages).
 pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x2000;
+/// Base of the `user32.dll` GUI stub page.
+pub const USER32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x3000;
+/// Base of the `gdi32.dll` drawing stub page.
+pub const GDI32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x4000;
+
+/// User-mode address of the `add rsp, 0x28; ret` gadget (last user32 stub slot).
+pub const DISPATCH_RET_GADGET: u64 = USER32_STUB_BASE
+    + ((crate::win32::gui::USER32_STUBS.len() - 1) / STUB_SLOTS_PER_PAGE) as u64 * 0x1000
+    + ((crate::win32::gui::USER32_STUBS.len() - 1) % STUB_SLOTS_PER_PAGE) as u64 * STUB_SLOT as u64;
 
 fn lookup_in(defs: &[StubDef], base: u64, dll: &str, name: &str) -> Option<u64> {
     defs.iter().enumerate().find_map(|(i, s)| {
@@ -206,4 +226,13 @@ fn lookup_in(defs: &[StubDef], base: u64, dll: &str, name: &str) -> Option<u64> 
 pub fn lookup(dll: &str, name: &str) -> Option<u64> {
     lookup_in(STUBS, WIN32_STUB_BASE, dll, name)
         .or_else(|| lookup_in(crate::win32::registry::ADVAPI_STUBS, ADVAPI_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::gui::USER32_STUBS, USER32_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::gui::GDI32_STUBS, GDI32_STUB_BASE, dll, name))
+}
+
+/// Looks up a function by name across every stub table (`GetProcAddress` fallback).
+pub fn lookup_name(name: &str) -> Option<u64> {
+    ["kernel32.dll", "advapi32.dll", "user32.dll", "gdi32.dll"]
+        .into_iter()
+        .find_map(|dll| lookup(dll, name))
 }

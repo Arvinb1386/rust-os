@@ -625,6 +625,7 @@ pub fn exec_current_caps(
             // A new image starts with no windows; the old space teardown below frees
             // the surface frames.
             crate::window::close_all_for_task(t.id);
+            crate::win32::gui::cleanup_task(t.id);
             // Close every file descriptor except stdin/stdout/stderr.
             for f in t.files.iter_mut() {
                 *f = None;
@@ -745,6 +746,7 @@ pub fn kill_all() {
                 t.state = TaskState::Exited;
                 t.fault = Some(u64::MAX);
                 crate::window::close_all_for_task(t.id);
+                crate::win32::gui::cleanup_task(t.id);
             }
         }
     });
@@ -817,6 +819,7 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
         }
         if child_id != 0 {
             crate::window::close_all_for_task(child_id);
+            crate::win32::gui::cleanup_task(child_id);
         }
         if let Some(pid) = parent
             && wake_blocked_parent(s, pid, child_id, WAIT_FAULT_BIT | vector)
@@ -852,6 +855,7 @@ pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFram
             // Whatever the task still had open disappears with it (its address
             // space teardown frees the surface frames).
             crate::window::close_all_for_task(child_id);
+            crate::win32::gui::cleanup_task(child_id);
         }
         if let Some(pid) = parent
             && wake_blocked_parent(s, pid, child_id, code as u64)
@@ -890,6 +894,7 @@ pub fn yield_current(frame: &mut InterruptFrame) -> *mut InterruptFrame {
 /// Frees a finished task's user frames, page tables, kernel stack and open files.
 fn destroy_task(mut t: Task) -> TaskSummary {
     crate::window::close_all_for_task(t.id);
+    crate::win32::gui::cleanup_task(t.id);
     crate::net::sock_close_owner(t.id);
     // Flush dirty Win32 file handles owned by the exiting task.
     for h in t.win_handles.iter_mut() {
@@ -1039,6 +1044,7 @@ pub fn kill_child(pid: u32) -> bool {
                 t.exit_code = -9;
                 t.fault = None;
                 crate::window::close_all_for_task(pid);
+                crate::win32::gui::cleanup_task(pid);
                 return true;
             }
         }

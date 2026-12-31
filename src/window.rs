@@ -353,6 +353,47 @@ pub fn set_screen(w: usize, h: usize) {
     });
 }
 
+/// Current desktop resolution in pixels.
+pub fn screen_size() -> (i32, i32) {
+    WM.with(|wm| (wm.screen_w, wm.screen_h))
+}
+
+/// Shows or hides a window owned by `owner` (`SYS_WIN_*`/Win32 `ShowWindow`).
+pub fn set_visible(wid: u64, owner: u32, visible: bool) -> bool {
+    WM.with(|wm| {
+        let Some(i) = wm.find_owned(wid as u32, owner) else {
+            return false;
+        };
+        if let Some(w) = wm.windows[i].as_mut() {
+            w.visible = visible;
+            w.dirty = true;
+            wm.wm_dirty = true;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// Pops up to `max` queued input events of a window kernel-side (no user copy).
+pub fn pop_events(wid: u32, owner: u32, max: usize) -> Vec<WinEvent> {
+    WM.with(|wm| {
+        let mut out = Vec::new();
+        let Some(i) = wm.find_owned(wid, owner) else {
+            return out;
+        };
+        if let Some(w) = wm.windows[i].as_mut() {
+            while out.len() < max {
+                match w.pop_event() {
+                    Some(ev) => out.push(ev),
+                    None => break,
+                }
+            }
+        }
+        out
+    })
+}
+
 
 /// Clamps a requested content size to the allowed range and the surface budget.
 fn clamp_size(w: i32, h: i32) -> (i32, i32) {
@@ -646,21 +687,7 @@ pub fn close_owned(wid: u64, owner: u32) -> bool {
 /// number of events copied, 0 when the queue is empty, or `u64::MAX` on error.
 pub fn poll_current(wid: u64, owner: u32, buf: u64, max: u64) -> u64 {
     let max = (max as usize).min(EVENT_QUEUE_LEN);
-    let events: Vec<WinEvent> = WM.with(|wm| {
-        let mut out = Vec::new();
-        let Some(i) = wm.find_owned(wid as u32, owner) else {
-            return out;
-        };
-        if let Some(w) = wm.windows[i].as_mut() {
-            while out.len() < max {
-                match w.pop_event() {
-                    Some(ev) => out.push(ev),
-                    None => break,
-                }
-            }
-        }
-        out
-    });
+    let events = pop_events(wid as u32, owner, max);
     if events.is_empty() {
         return 0;
     }

@@ -429,6 +429,7 @@ pub extern "C" fn _start() -> ! {
                 "user:sysfuzz" => setup_payload.user_sysfuzz = bytes,
                 "user:guihello" => setup_payload.user_guihello = bytes,
                 "user:pefile.exe" => setup_payload.user_pefile_exe = bytes,
+                "user:pegui.exe" => setup_payload.user_pegui_exe = bytes,
                 _ => {}
             }
         }
