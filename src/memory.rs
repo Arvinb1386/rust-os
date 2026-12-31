@@ -202,32 +202,61 @@ impl Pmm {
         } else {
             HEAP_SMALL
         };
-        // Carve out a contiguous block for the kernel heap
+        // Carve out a contiguous block for the kernel heap. Every window inside a
+        // long-enough free run is a candidate; pick one with the kernel RNG so the
+        // heap's physical (and HHDM-virtual) base varies from boot to boot.
         let heap_pages = desired_heap / PAGE_SIZE;
-        let mut heap_phys: Option<u64> = None;
-        let mut run_start = 0usize;
+        let mut total_candidates: u64 = 0;
         let mut run_len = 0usize;
         for frame in 0..self.total_frames {
             if !self.get_bit(frame) {
+                run_len += 1;
+            } else {
+                if run_len >= heap_pages {
+                    total_candidates += (run_len - heap_pages + 1) as u64;
+                }
+                run_len = 0;
+            }
+        }
+        if run_len >= heap_pages {
+            total_candidates += (run_len - heap_pages + 1) as u64;
+        }
+        if total_candidates == 0 {
+            return None;
+        }
+        let mut remaining = crate::rng::next_u64() % total_candidates;
+        let mut heap_phys: Option<u64> = None;
+        let mut run_start = 0usize;
+        let mut run_len = 0usize;
+        for frame in 0..=self.total_frames {
+            let free = frame < self.total_frames && !self.get_bit(frame);
+            if free {
                 if run_len == 0 {
                     run_start = frame;
                 }
                 run_len += 1;
-                if run_len == heap_pages {
-                    heap_phys = Some((run_start * PAGE_SIZE) as u64);
-                    for f in run_start..(run_start + heap_pages) {
+                continue;
+            }
+            if run_len >= heap_pages {
+                let count = (run_len - heap_pages + 1) as u64;
+                if remaining < count {
+                    let start = run_start + remaining as usize;
+                    heap_phys = Some((start * PAGE_SIZE) as u64);
+                    for f in start..(start + heap_pages) {
                         self.set_bit(f, true);
                     }
                     self.used_usable_frames += heap_pages;
                     break;
                 }
-            } else {
-                run_len = 0;
+                remaining -= count;
             }
+            run_len = 0;
         }
 
         let heap_phys = heap_phys?;
-        self.last_search = (heap_phys as usize) / PAGE_SIZE + heap_pages;
+        // Start frame allocations at a random frame too (KASLR-adjacent fallout:
+        // physical frame reuse does not march deterministically from the heap end).
+        self.last_search = (crate::rng::next_u64() % self.total_frames as u64) as usize;
         self.initialized = true;
         Some((hhdm_offset + heap_phys, desired_heap))
     }
@@ -444,6 +473,8 @@ static PMM: IrqLock<Pmm> = IrqLock::new(Pmm::empty());
 static HEAP: IrqLock<HeapState> = IrqLock::new(HeapState::empty());
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
+static KERNEL_HEAP_BASE: AtomicU64 = AtomicU64::new(0);
+static KERNEL_HEAP_SIZE: AtomicU64 = AtomicU64::new(0);
 
 pub struct KernelAllocator;
 
@@ -468,6 +499,8 @@ static ALLOCATOR: KernelAllocator = KernelAllocator;
 pub fn init(memmap: &[&MemmapEntry], hhdm_offset: u64) -> Option<(usize, usize)> {
     HHDM_OFFSET.store(hhdm_offset, Ordering::Relaxed);
     let (heap_virt, heap_size) = PMM.with(|pmm| pmm.init(memmap, hhdm_offset))?;
+    KERNEL_HEAP_BASE.store(heap_virt, Ordering::Relaxed);
+    KERNEL_HEAP_SIZE.store(heap_size as u64, Ordering::Relaxed);
     HEAP.with(|heap| heap.init(heap_virt as usize, heap_size));
     let total_frames = PMM.with(|pmm| pmm.usable_frames);
     Some((total_frames, heap_size))
@@ -477,6 +510,22 @@ pub fn init(memmap: &[&MemmapEntry], hhdm_offset: u64) -> Option<(usize, usize)>
 /// kernel virtual address of any physical address.
 pub fn hhdm_offset() -> u64 {
     HHDM_OFFSET.load(Ordering::Relaxed)
+}
+
+/// Randomized kernel heap base (HHDM virtual address).
+pub fn heap_base() -> u64 {
+    KERNEL_HEAP_BASE.load(Ordering::Relaxed)
+}
+
+/// Size in bytes of the kernel heap chosen at boot.
+#[allow(dead_code)]
+pub fn heap_size() -> u64 {
+    KERNEL_HEAP_SIZE.load(Ordering::Relaxed)
+}
+
+/// Frame index where the PMM search starts (randomized per boot).
+pub fn pmm_start_frame() -> u64 {
+    PMM.with(|pmm| pmm.last_search as u64)
 }
 
 #[allow(dead_code)]

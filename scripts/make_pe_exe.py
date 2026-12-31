@@ -6,9 +6,9 @@ Windows x64 ABI: it prints `PE:HELLO`, checks LastError round-tripping, ACP,
 process id, heap alloc/free, VirtualAlloc/VirtualFree, GetModuleFileNameA and
 GetCommandLineA, prints `PE:OK` and exits with code 42 via ExitProcess.
 
-Everything (code, strings, import tables) lives in one RWX `.text` section; the
-machine code is emitted by the tiny encoder below so the build needs no
-assembler. Run directly:
+Code lives in an RX `.text` section and strings, data and import tables in a
+separate RW `.data` section (W^X); the machine code is emitted by the tiny
+encoder below so the build needs no assembler. Run directly:
 
     python scripts/make_pe_exe.py [output-path]
 """
@@ -248,6 +248,11 @@ def build_section() -> tuple[bytes, dict[str, int]]:
     build_code(a)
     while len(a.code) % 8:
         a.code.append(0x90)
+    # Pad the code to a page boundary so the image splits cleanly into an RX
+    # .text section and an RW .data section (W^X) with unchanged relative offsets.
+    code_span = (len(a.code) + 0xFFF) // 0x1000 * 0x1000
+    while len(a.code) < code_span:
+        a.code.append(0x90)
     code_len = len(a.code)
     labels = dict(a.labels)
 
@@ -303,14 +308,22 @@ def build_section() -> tuple[bytes, dict[str, int]]:
         disp = target - (disp_pos + 4)
         struct.pack_into("<i", section, disp_pos, disp)
 
-    return bytes(section), {"desc": desc_off, "section_span": len(section)}
+    return bytes(section), {"desc": desc_off, "section_span": len(section), "code_span": code_span}
 
 
 def build_pe() -> bytes:
     content, meta = build_section()
-    raw_size = (len(content) + FILE_ALIGN - 1) // FILE_ALIGN * FILE_ALIGN
+    code_span = meta["code_span"]
+    text = content[:code_span]
+    data = content[code_span:]
+    text_raw = (len(text) + FILE_ALIGN - 1) // FILE_ALIGN * FILE_ALIGN
+    data_raw = (len(data) + FILE_ALIGN - 1) // FILE_ALIGN * FILE_ALIGN
     header_size = 0x200
-    total = header_size + raw_size
+    text_ptr = header_size
+    data_ptr = text_ptr + text_raw
+    total = data_ptr + data_raw
+    data_rva = SECTION_RVA + code_span
+    size_of_image = data_rva + ((len(data) + 0xFFF) // 0x1000) * 0x1000
 
     img = bytearray(total)
     # DOS header
@@ -320,15 +333,15 @@ def build_pe() -> bytes:
     img[pe_off:pe_off + 4] = b"PE\x00\x00"
     coff = pe_off + 4
     struct.pack_into("<HHIIIHH", img, coff,
-                     0x8664, 1, 0, 0, 0, 240, 0x0022)
+                     0x8664, 2, 0, 0, 0, 240, 0x0022)
     opt = coff + 20
     struct.pack_into("<HBBIIIII", img, opt,
-                     0x020B, 14, 0, raw_size, raw_size, 0, SECTION_RVA, SECTION_RVA)
+                     0x020B, 14, 0, text_raw, data_raw, 0, SECTION_RVA, SECTION_RVA)
     struct.pack_into("<Q", img, opt + 24, IMAGE_BASE)
     struct.pack_into("<II", img, opt + 32, 0x1000, FILE_ALIGN)
     struct.pack_into("<HHHHHH", img, opt + 40,
                      6, 0, 0, 0, 6, 0)
-    struct.pack_into("<II", img, opt + 52, 0, 0x2000)
+    struct.pack_into("<II", img, opt + 52, 0, size_of_image)
     img[opt + 60:opt + 64] = struct.pack("<I", header_size)
     img[opt + 64:opt + 68] = struct.pack("<I", 0)
     struct.pack_into("<HH", img, opt + 68, 3, 0x8160)
@@ -340,10 +353,16 @@ def build_pe() -> bytes:
     sec = opt + 240
     img[sec:sec + 8] = b".text\x00\x00\x00"
     struct.pack_into("<IIII", img, sec + 8,
-                     len(content), SECTION_RVA, raw_size, header_size)
-    struct.pack_into("<I", img, sec + 36, 0xE0000060)  # RWX code+data
+                     code_span, SECTION_RVA, text_raw, text_ptr)
+    struct.pack_into("<I", img, sec + 36, 0x60000020)  # RX code
+    sec2 = sec + 40
+    img[sec2:sec2 + 8] = b".data\x00\x00\x00"
+    struct.pack_into("<IIII", img, sec2 + 8,
+                     len(data), data_rva, data_raw, data_ptr)
+    struct.pack_into("<I", img, sec2 + 36, 0xC0000040)  # RW initialized data
 
-    img[header_size:header_size + len(content)] = content
+    img[text_ptr:text_ptr + len(text)] = text
+    img[data_ptr:data_ptr + len(data)] = data
     return bytes(img)
 
 

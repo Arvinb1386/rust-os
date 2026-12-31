@@ -117,7 +117,7 @@ fn write_to_space(space: &crate::vmm::AddressSpace, virt: u64, data: &[u8]) -> b
 
 /// Places argv strings and the NULL-terminated pointer array at the top of the user
 /// stack. Returns `(rsp, argv_ptr, argc)`.
-fn setup_args(space: &crate::vmm::AddressSpace, argv: &[&str]) -> Result<(u64, u64, u64), &'static str> {
+fn setup_args(space: &crate::vmm::AddressSpace, argv: &[&str], stack_top: u64) -> Result<(u64, u64, u64), &'static str> {
     if argv.len() > task::MAX_ARGS {
         return Err("too-many-args");
     }
@@ -132,7 +132,7 @@ fn setup_args(space: &crate::vmm::AddressSpace, argv: &[&str]) -> Result<(u64, u
         return Err("args-too-long");
     }
 
-    let mut cursor = task::USER_STACK_TOP;
+    let mut cursor = stack_top;
     let mut ptrs = [0u64; task::MAX_ARGS];
     for (i, a) in argv.iter().enumerate().rev() {
         let bytes = a.as_bytes();
@@ -212,7 +212,8 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
             }
         }
     };
-    if task::map_user_stack(&space).is_err() {
+    let (stack_bottom, stack_top) = task::random_stack_bounds();
+    if task::map_user_stack(&space, stack_bottom, stack_top).is_err() {
         task::cleanup_space(space);
         return Err("stack-map-failed");
     }
@@ -221,8 +222,8 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
             &space,
             image_base,
             0,
-            task::USER_STACK_BOTTOM,
-            task::USER_STACK_TOP,
+            stack_bottom,
+            stack_top,
         ) {
             Ok(addr) => addr,
             Err(e) => {
@@ -244,7 +245,7 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
     } else {
         0
     };
-    let (user_rsp, argv_ptr, argc) = match setup_args(&space, argv) {
+    let (user_rsp, argv_ptr, argc) = match setup_args(&space, argv, stack_top) {
         Ok(v) => v,
         Err(e) => {
             task::cleanup_space(space);
@@ -258,6 +259,7 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
         argc,
         argv: argv_ptr,
         teb_addr,
+        stack_top,
     })
 }
 

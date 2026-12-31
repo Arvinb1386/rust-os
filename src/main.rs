@@ -12,6 +12,7 @@ mod block_cache;
 mod boot_splash;
 mod browser;
 mod console;
+mod cpu;
 mod disk;
 mod driver;
 mod e1000;
@@ -175,6 +176,16 @@ pub extern "C" fn _start() -> ! {
     ));
 
     gdt::init();
+    let (smep_on, smap_on) = cpu::enable_protections();
+    let (smep_sup, smap_sup, _, _) = cpu::state();
+    serial::_print(format_args!(
+        "[ OK ] CPU hardening: SMEP={} (cpuid={}) SMAP={} (cpuid={}) cr4={:#x}\n",
+        if smep_on { "on" } else { "off" },
+        smep_sup,
+        if smap_on { "on" } else { "off" },
+        smap_sup,
+        cpu::read_cr4()
+    ));
     pic::init();
     pic::init_pit(interrupts::TIMER_HZ as u32);
     interrupts::init();
@@ -199,6 +210,13 @@ pub extern "C" fn _start() -> ! {
                 "[ OK ] PMM & Heap ready ({} frames @ 4 KiB, {} MiB heap)\n",
                 frames,
                 heap_bytes / (1024 * 1024)
+            ));
+            serial::_print(format_args!(
+                "[ OK ] KASLR: kernel_heap_base={:#x} heap_phys={:#x} pmm_start={} | kernel_image=0xffffffff80000000 (fixed, non-PIE) hhdm={:#x} (Limine)\n",
+                memory::heap_base(),
+                memory::heap_base().wrapping_sub(hhdm_offset),
+                memory::pmm_start_frame(),
+                hhdm_offset
             ));
         }
         None => panic!("Failed to initialize PMM or kernel heap!"),
@@ -237,6 +255,13 @@ pub extern "C" fn _start() -> ! {
         }
     }
     task::init();
+    serial::_print(format_args!(
+        "[ OK ] ASLR: per-process stack_top in [{:#x}, {:#x}), mmap_base in [{:#x}, {:#x}) | ET_EXEC image base fixed 0x400000, ET_DYN load bias randomized\n",
+        task::USER_STACK_TOP - task::ASLR_STACK_SPAN_PAGES * vmm::PAGE,
+        task::USER_STACK_TOP - vmm::PAGE,
+        task::MMAP_BASE,
+        task::MMAP_BASE + task::ASLR_MMAP_SPAN_PAGES * vmm::PAGE
+    ));
 
     log::info!("Text BiDi/Persian shaping self-check: {}", text_bidi::self_check());
     let mut ramfs = ramfs::RamFs::new();

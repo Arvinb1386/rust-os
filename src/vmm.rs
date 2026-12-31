@@ -62,6 +62,8 @@ pub enum VmmError {
     /// The operation is only allowed on the private (user) half of an address space.
     KernelAddress,
     OutOfMemory,
+    /// A mapping was requested with both WRITABLE and executable (no NO_EXECUTE).
+    WriteExec,
 }
 
 impl VmmError {
@@ -73,6 +75,7 @@ impl VmmError {
             VmmError::HugePage => "huge-page",
             VmmError::KernelAddress => "kernel-address",
             VmmError::OutOfMemory => "out-of-memory",
+            VmmError::WriteExec => "write-exec",
         }
     }
 }
@@ -246,6 +249,9 @@ impl Mapper {
         if virt & (PAGE - 1) != 0 || phys & (PAGE - 1) != 0 {
             return Err(VmmError::Unaligned);
         }
+        if flags & WRITABLE != 0 && flags & NO_EXECUTE == 0 {
+            return Err(VmmError::WriteExec);
+        }
         let (i4, i3, i2, i1) = indices(virt);
         unsafe {
             let e4 = self.table(self.pml4_phys).add(i4);
@@ -289,6 +295,9 @@ impl Mapper {
     pub unsafe fn map_huge_2m(self, virt: u64, phys: u64, flags: u64) -> Result<(), VmmError> {
         if virt & (SIZE_2M - 1) != 0 || phys & (SIZE_2M - 1) != 0 {
             return Err(VmmError::Unaligned);
+        }
+        if flags & WRITABLE != 0 && flags & NO_EXECUTE == 0 {
+            return Err(VmmError::WriteExec);
         }
         let (i4, i3, i2, _) = indices(virt);
         unsafe {
@@ -379,6 +388,9 @@ impl Mapper {
         if virt & (PAGE - 1) != 0 {
             return Err(VmmError::Unaligned);
         }
+        if flags & WRITABLE != 0 && flags & NO_EXECUTE == 0 {
+            return Err(VmmError::WriteExec);
+        }
         let (i4, i3, i2, i1) = indices(virt);
         unsafe {
             let e4 = *self.table(self.pml4_phys).add(i4);
@@ -409,6 +421,12 @@ impl Mapper {
         invlpg(virt);
         Ok(())
     }
+}
+
+/// Returns true for a present leaf that allows both writing and execution.
+#[inline]
+fn is_wx(entry: u64) -> bool {
+    entry & PRESENT != 0 && entry & WRITABLE != 0 && entry & NO_EXECUTE == 0
 }
 
 /// Returns true when none of the 512 entries in a table is present.
@@ -519,6 +537,55 @@ impl AddressSpace {
 
     fn mapper(&self) -> Mapper {
         Mapper::new(self.pml4_phys, self.hhdm)
+    }
+
+    /// Counts present user-half leaves (4 KiB, 2 MiB or 1 GiB) that are both
+    /// writable and executable. W^X requires this to be zero.
+    pub fn write_exec_pages(&self) -> usize {
+        let mut count = 0usize;
+        unsafe {
+            let pml4 = (self.hhdm + self.pml4_phys) as *const u64;
+            for i4 in 0..KERNEL_PML4_START {
+                let e4 = *pml4.add(i4);
+                if e4 & PRESENT == 0 || e4 & HUGE_PAGE != 0 {
+                    continue;
+                }
+                let pdpt = (self.hhdm + (e4 & ADDR_MASK)) as *const u64;
+                for i3 in 0..512 {
+                    let e3 = *pdpt.add(i3);
+                    if e3 & PRESENT == 0 {
+                        continue;
+                    }
+                    if e3 & HUGE_PAGE != 0 {
+                        if is_wx(e3) {
+                            count += 1;
+                        }
+                        continue;
+                    }
+                    let pd = (self.hhdm + (e3 & ADDR_MASK)) as *const u64;
+                    for i2 in 0..512 {
+                        let e2 = *pd.add(i2);
+                        if e2 & PRESENT == 0 {
+                            continue;
+                        }
+                        if e2 & HUGE_PAGE != 0 {
+                            if is_wx(e2) {
+                                count += 1;
+                            }
+                            continue;
+                        }
+                        let pt = (self.hhdm + (e2 & ADDR_MASK)) as *const u64;
+                        for i1 in 0..512 {
+                            let e1 = *pt.add(i1);
+                            if e1 & PRESENT != 0 && is_wx(e1) {
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// Maps a 4 KiB user page (the `USER` flag is always set on the leaf).

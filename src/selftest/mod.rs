@@ -596,6 +596,27 @@ impl Drop for Cr3Guard {
     }
 }
 
+/// Sets EFLAGS.AC around deliberate supervisor reads/writes of user pages (the VMM
+/// test dereferences its own user mapping) and clears it again on drop for SMAP.
+struct StacGuard;
+
+impl StacGuard {
+    fn new() -> Self {
+        unsafe {
+            crate::cpu::stac();
+        }
+        Self
+    }
+}
+
+impl Drop for StacGuard {
+    fn drop(&mut self) {
+        unsafe {
+            crate::cpu::clac();
+        }
+    }
+}
+
 fn check_leaf(tr: Option<Translation>, phys: u64, size: u64, what: &str) -> Result<Translation, String> {
     let tr = tr.ok_or_else(|| format!("reason={}-translate-none", what))?;
     if tr.phys != phys || tr.page_size != size {
@@ -708,6 +729,7 @@ fn vmm_checks() -> Result<String, String> {
         // Run on the new address space: the user mapping and the shared kernel half
         // (HHDM for `uptr`, kernel text for the code doing this) must both work.
         unsafe { space.switch_to() };
+        let _ac = StacGuard::new();
         let seen_user = unsafe { ptr::read_volatile(uva as *const u64) };
         unsafe { ptr::write_volatile(uva as *mut u64, 0x0123_4567_89AB_CDEF) };
         let seen_hhdm = unsafe { ptr::read_volatile(uptr as *const u64) };
@@ -726,6 +748,7 @@ fn vmm_checks() -> Result<String, String> {
             return Err(format!("reason=user-protect-flags flags={:#x}", tr.flags));
         }
         unsafe { space.switch_to() };
+        let _ac = StacGuard::new();
         let seen_ro = unsafe { ptr::read_volatile(uva as *const u64) };
         if seen_ro != 0x0123_4567_89AB_CDEF {
             return Err(format!("reason=user-ro-read-mismatch value={:#x}", seen_ro));
@@ -815,6 +838,7 @@ fn vmm_checks() -> Result<String, String> {
         // neighbouring entries still point into the (not exclusively owned) 2 MiB range,
         // so those are verified through `translate` above instead of by loading from them.
         unsafe { space.switch_to() };
+        let _ac = StacGuard::new();
         let seen_split = unsafe { ptr::read_volatile(hva as *const u64) };
         let seen_hhdm = unsafe { ptr::read_volatile(sptr as *const u64) };
         if seen_split != 0x5A5A_A5A5_1234_5678 {
@@ -937,6 +961,11 @@ impl UserAsm {
 /// Wraps raw machine code in a minimal static ELF64 image: one RX `PT_LOAD` segment
 /// whose virtual address is `USER_CODE_BASE` and whose file offset is `0x1000`.
 fn wrap_user_elf(code: &[u8]) -> Vec<u8> {
+    wrap_user_elf_flags(code, 5)
+}
+
+/// Like `wrap_user_elf` but with explicit `p_flags` (used to craft a W+X image).
+fn wrap_user_elf_flags(code: &[u8], p_flags: u32) -> Vec<u8> {
     const SEG_OFF: usize = 0x1000;
     let mut image = Vec::new();
     image.resize(SEG_OFF, 0u8);
@@ -956,7 +985,7 @@ fn wrap_user_elf(code: &[u8]) -> Vec<u8> {
     // Program header (ELF64_Phdr) at offset 64.
     let ph = 64;
     image[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-    image[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    image[ph + 4..ph + 8].copy_from_slice(&p_flags.to_le_bytes()); // segment permissions
     image[ph + 8..ph + 16].copy_from_slice(&(SEG_OFF as u64).to_le_bytes()); // p_offset
     image[ph + 16..ph + 24].copy_from_slice(&USER_CODE_BASE.to_le_bytes()); // p_vaddr
     image[ph + 24..ph + 32].copy_from_slice(&USER_CODE_BASE.to_le_bytes()); // p_paddr
@@ -1151,6 +1180,264 @@ fn task_checks() -> Result<String, String> {
         "elf=ok ring3=ok syscall=ok tasks=4 exit_a=42 exit_b=7 faults=14,13 switches={} leak=0",
         task::switches()
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Memory-hardening checks: ASLR, W^X, SMEP/SMAP
+// ---------------------------------------------------------------------------
+
+/// Minimal ET_DYN (PIE) image: RX code at vaddr 0, RW data at vaddr 0x1000 with a
+/// PT_DYNAMIC table and one R_X86_64_RELATIVE relocation at vaddr 0x1300 (addend 0x42).
+fn build_pie_elf() -> Vec<u8> {
+    const SEG1_OFF: usize = 0x1000;
+    const SEG2_OFF: usize = 0x2000;
+    let mut image = Vec::new();
+    image.resize(SEG2_OFF + 0x1000, 0u8);
+    image[0..4].copy_from_slice(b"\x7fELF");
+    image[4] = 2;
+    image[5] = 1;
+    image[6] = 1;
+    image[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    image[18..20].copy_from_slice(&0x3Eu16.to_le_bytes()); // EM_X86_64
+    image[20..24].copy_from_slice(&1u32.to_le_bytes());
+    image[24..32].copy_from_slice(&0u64.to_le_bytes()); // e_entry offset 0
+    image[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    image[52..54].copy_from_slice(&64u16.to_le_bytes());
+    image[54..56].copy_from_slice(&56u16.to_le_bytes());
+    image[56..58].copy_from_slice(&3u16.to_le_bytes());
+
+    let mut ph = |idx: usize, p_type: u32, flags: u32, off: u64, vaddr: u64, size: u64| {
+        let b = 64 + idx * 56;
+        image[b..b + 4].copy_from_slice(&p_type.to_le_bytes());
+        image[b + 4..b + 8].copy_from_slice(&flags.to_le_bytes());
+        image[b + 8..b + 16].copy_from_slice(&off.to_le_bytes());
+        image[b + 16..b + 24].copy_from_slice(&vaddr.to_le_bytes());
+        image[b + 24..b + 32].copy_from_slice(&vaddr.to_le_bytes());
+        image[b + 32..b + 40].copy_from_slice(&size.to_le_bytes());
+        image[b + 40..b + 48].copy_from_slice(&size.to_le_bytes());
+        image[b + 48..b + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    ph(0, 1, 5, SEG1_OFF as u64, 0, 0x1000);
+    ph(1, 1, 6, SEG2_OFF as u64, 0x1000, 0x1000);
+    ph(2, 2, 6, (SEG2_OFF + 0x100) as u64, 0x1100, 64);
+
+    image[SEG1_OFF] = 0xEB; // jmp $
+    image[SEG1_OFF + 1] = 0xFE;
+    let dyn_off = SEG2_OFF + 0x100;
+    for (i, (tag, val)) in [(7u64, 0x1200u64), (8, 24), (9, 24), (0, 0)]
+        .into_iter()
+        .enumerate()
+    {
+        image[dyn_off + i * 16..dyn_off + i * 16 + 8].copy_from_slice(&tag.to_le_bytes());
+        image[dyn_off + i * 16 + 8..dyn_off + i * 16 + 16].copy_from_slice(&val.to_le_bytes());
+    }
+    let rela_off = SEG2_OFF + 0x200;
+    image[rela_off..rela_off + 8].copy_from_slice(&0x1300u64.to_le_bytes());
+    image[rela_off + 8..rela_off + 16].copy_from_slice(&8u64.to_le_bytes());
+    image[rela_off + 16..rela_off + 24].copy_from_slice(&0x42u64.to_le_bytes());
+    image
+}
+
+fn aslr_checks() -> Result<String, String> {
+    let mut pids = [0u32; 2];
+    for (i, name) in ["aslr-a", "aslr-b"].into_iter().enumerate() {
+        pids[i] = program::spawn_path_named(name, "/bin/hello", &["hello"], None)
+            .map_err(|e| format!("reason=spawn-{} error={}", name, e))?;
+    }
+    let la = task::layout_of(pids[0]).ok_or_else(|| String::from("reason=layout-a-missing"))?;
+    let lb = task::layout_of(pids[1]).ok_or_else(|| String::from("reason=layout-b-missing"))?;
+
+    let min_top = task::USER_STACK_TOP - task::ASLR_STACK_SPAN_PAGES * vmm::PAGE;
+    for (which, l, pid) in [("a", la, pids[0]), ("b", lb, pids[1])] {
+        if l.stack_top & (vmm::PAGE - 1) != 0 {
+            return Err(format!("reason=stack-unaligned which={} top={:#x}", which, l.stack_top));
+        }
+        if l.stack_top < min_top || l.stack_top >= task::USER_STACK_TOP {
+            return Err(format!("reason=stack-out-of-range which={} top={:#x}", which, l.stack_top));
+        }
+        if l.mmap_base < task::MMAP_BASE
+            || l.mmap_base >= task::MMAP_BASE + task::ASLR_MMAP_SPAN_PAGES * vmm::PAGE
+            || l.mmap_base & (vmm::PAGE - 1) != 0
+        {
+            return Err(format!("reason=mmap-base-invalid which={} base={:#x}", which, l.mmap_base));
+        }
+        let tr = task::translate_of(pid, l.stack_top - 8)
+            .ok_or_else(|| format!("reason=stack-unmapped which={}", which))?;
+        if !tr.is_user() || !tr.is_writable() || tr.is_executable() {
+            return Err(format!("reason=stack-flags which={} flags={:#x}", which, tr.flags));
+        }
+        match task::write_exec_pages_of(pid) {
+            Some(0) => {}
+            Some(n) => return Err(format!("reason=loaded-wx-pages which={} count={}", which, n)),
+            None => return Err(format!("reason=wx-audit-missing which={}", which)),
+        }
+    }
+    if la.stack_top == lb.stack_top {
+        return Err(format!("reason=stack-bases-equal top={:#x}", la.stack_top));
+    }
+    if la.mmap_base == lb.mmap_base {
+        return Err(format!("reason=mmap-bases-equal base={:#x}", la.mmap_base));
+    }
+
+    // PIE path: ET_DYN image gets a random load bias and relative relocations applied.
+    let pie = build_pie_elf();
+    let s1 = AddressSpace::new().ok_or_else(|| String::from("reason=pie-space-alloc"))?;
+    let i1 = elf::load(&pie, &s1).map_err(|e| format!("reason=pie-load-1 error={}", e.as_str()))?;
+    let s2 = AddressSpace::new().ok_or_else(|| String::from("reason=pie-space-alloc"))?;
+    let i2 = elf::load(&pie, &s2).map_err(|e| format!("reason=pie-load-2 error={}", e.as_str()))?;
+    if i1.load_bias == i2.load_bias {
+        return Err(format!("reason=pie-bias-equal bias={:#x}", i1.load_bias));
+    }
+    if i1.load_bias & (vmm::PAGE - 1) != 0 || i1.entry != i1.load_bias {
+        return Err(format!("reason=pie-bias-invalid bias={:#x} entry={:#x}", i1.load_bias, i1.entry));
+    }
+    if i1.relocs_applied != 1 {
+        return Err(format!("reason=pie-relocs count={}", i1.relocs_applied));
+    }
+    let tr = s1
+        .translate(i1.load_bias + 0x1300)
+        .ok_or_else(|| String::from("reason=pie-reloc-unmapped"))?;
+    let hhdm = memory::hhdm_offset();
+    let relocated = unsafe { ptr::read_unaligned((hhdm + tr.phys) as *const u64) };
+    let expected = i1.load_bias.wrapping_add(0x42);
+    if relocated != expected {
+        return Err(format!(
+            "reason=pie-reloc-mismatch value={:#x} expected={:#x}",
+            relocated, expected
+        ));
+    }
+    s1.unmap_all();
+    drop(s1);
+    s2.unmap_all();
+    drop(s2);
+
+    let summaries = wait_all_tasks(TIMER_HZ * 10)?;
+    for pid in pids {
+        let s = summaries
+            .iter()
+            .find(|s| s.id == pid)
+            .ok_or_else(|| format!("reason=summary-missing pid={}", pid))?;
+        if s.exit_code != 0 || s.fault.is_some() {
+            return Err(format!(
+                "reason=aslr-child-exit pid={} exit={} fault={:?}",
+                pid, s.exit_code, s.fault
+            ));
+        }
+    }
+
+    Ok(format!(
+        "stack_a={:#x} stack_b={:#x} mmap_a={:#x} mmap_b={:#x} pie_bias={:#x} relocs={}",
+        la.stack_top, lb.stack_top, la.mmap_base, lb.mmap_base, i1.load_bias, i1.relocs_applied
+    ))
+}
+
+fn run_aslr(t: &mut Tally) {
+    match aslr_checks() {
+        Ok(detail) => t.pass("aslr", &detail),
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("aslr", &one_line(&detail));
+        }
+    }
+}
+
+fn wx_checks() -> Result<String, String> {
+    let used_before = memory::stats().used_frames;
+    let space = AddressSpace::new().ok_or_else(|| String::from("reason=wx-space-alloc"))?;
+
+    // A W+X ELF segment must be refused before anything is mapped.
+    let wx_elf = wrap_user_elf_flags(&[0xEB, 0xFE], 7);
+    if elf::load(&wx_elf, &space).err() != Some(ElfError::WriteExecSegment) {
+        return Err(String::from("reason=wx-elf-accepted"));
+    }
+    if space.translate(USER_CODE_BASE).is_some() {
+        return Err(String::from("reason=wx-elf-left-mapping"));
+    }
+
+    // VMM must refuse W+X mappings and protections outright.
+    let frame = memory::alloc_frame().ok_or_else(|| String::from("reason=wx-out-of-frames"))?;
+    let base = 0x4000_0000u64;
+    if space.map(base, frame, vmm::WRITABLE) != Err(VmmError::WriteExec) {
+        memory::free_frame(frame);
+        return Err(String::from("reason=wx-vmm-map-accepted"));
+    }
+    if space.map(base, frame, vmm::WRITABLE | vmm::NO_EXECUTE).is_err() {
+        memory::free_frame(frame);
+        return Err(String::from("reason=wx-vmm-rw-rejected"));
+    }
+    if space.protect(base, vmm::WRITABLE) != Err(VmmError::WriteExec) {
+        let _ = space.unmap(base);
+        memory::free_frame(frame);
+        return Err(String::from("reason=wx-vmm-protect-accepted"));
+    }
+    if space.map_huge_2m(0x8000_0000, 0, vmm::WRITABLE) != Err(VmmError::WriteExec) {
+        let _ = space.unmap(base);
+        memory::free_frame(frame);
+        return Err(String::from("reason=wx-vmm-huge-accepted"));
+    }
+    let tr = space
+        .translate(base)
+        .ok_or_else(|| String::from("reason=wx-rw-page-missing"))?;
+    if tr.is_executable() || !tr.is_writable() {
+        let _ = space.unmap(base);
+        memory::free_frame(frame);
+        return Err(format!("reason=wx-rw-page-flags flags={:#x}", tr.flags));
+    }
+    let mapped_wx = space.write_exec_pages();
+    let freed = space.unmap(base);
+    memory::free_frame(frame);
+    drop(space);
+    if freed != Ok(frame) || mapped_wx != 0 {
+        return Err(format!("reason=wx-audit mapped_wx={}", mapped_wx));
+    }
+    if memory::stats().used_frames != used_before {
+        return Err(format!(
+            "reason=wx-leak used={} expected={}",
+            memory::stats().used_frames,
+            used_before
+        ));
+    }
+    Ok(String::from("elf_wx=rejected vmm_wx=rejected rw_page=nx loaded_process_wx=0"))
+}
+
+fn run_wx(t: &mut Tally) {
+    match wx_checks() {
+        Ok(detail) => t.pass("wx", &detail),
+        Err(detail) => t.fail("wx", &one_line(&detail)),
+    }
+}
+
+fn cpu_checks() -> Result<String, String> {
+    let (smep_sup, smap_sup, smep_on, smap_on) = crate::cpu::state();
+    let cr4 = crate::cpu::read_cr4();
+    if (cr4 & crate::cpu::CR4_SMEP != 0) != smep_on || (cr4 & crate::cpu::CR4_SMAP != 0) != smap_on {
+        return Err(format!(
+            "reason=cr4-state-mismatch smep={} smap={} cr4={:#x}",
+            smep_on, smap_on, cr4
+        ));
+    }
+    if smep_sup && !smep_on {
+        return Err(String::from("reason=smep-supported-but-off"));
+    }
+    if smap_sup && !smap_on {
+        return Err(String::from("reason=smap-supported-but-off"));
+    }
+    Ok(format!(
+        "smep={} smap={} cpuid_support={},{} cr4={:#x}",
+        if smep_on { "on" } else { "off" },
+        if smap_on { "on" } else { "off" },
+        smep_sup,
+        smap_sup,
+        cr4
+    ))
+}
+
+fn run_cpu(t: &mut Tally) {
+    match cpu_checks() {
+        Ok(detail) => t.pass("cpu", &detail),
+        Err(detail) => t.fail("cpu", &one_line(&detail)),
+    }
 }
 
 fn run_task(t: &mut Tally) {
@@ -1678,6 +1965,9 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     registry::run_registry(&mut t);
     run_task(&mut t);
     run_shell(&mut t);
+    run_aslr(&mut t);
+    run_wx(&mut t);
+    run_cpu(&mut t);
     win32::run_exe(&mut t);
     run_init(&mut t);
     run_js_engine(&mut t);

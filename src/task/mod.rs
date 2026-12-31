@@ -42,9 +42,12 @@ use crate::vmm::{self, AddressSpace, VmmError};
 pub const KSTACK_SIZE: usize = 16 * 1024;
 pub const MAX_TASKS: usize = 8;
 pub const USER_STACK_PAGES: usize = 16;
-/// User stacks grow down from here (one page below 1.75 GiB, inside the user half).
+/// Nominal user stack top (the randomized stack top lies strictly below this).
 pub const USER_STACK_TOP: u64 = 0x0000_0000_7000_0000;
-pub const USER_STACK_BOTTOM: u64 = USER_STACK_TOP - (USER_STACK_PAGES as u64) * vmm::PAGE;
+/// ASLR window for the user stack top: 1..=65536 pages (up to 256 MiB) below the top.
+pub const ASLR_STACK_SPAN_PAGES: u64 = 0x1_0000;
+/// ASLR window for the per-process mmap start: up to 128 MiB above `MMAP_BASE`.
+pub const ASLR_MMAP_SPAN_PAGES: u64 = 0x8000;
 /// User RFLAGS: IF = 1 plus the always-set reserved bit 1.
 const USER_RFLAGS: u64 = 0x202;
 /// Size of the kernel-side capture buffer for `write` syscalls.
@@ -149,6 +152,10 @@ struct Task {
     /// It is freed by `reap_collected` once the CPU is no longer on its kernel stack.
     collected: bool,
     mmap_cursor: u64,
+    /// Initial mmap base (randomized per process).
+    mmap_base: u64,
+    /// Randomized user stack top.
+    stack_top: u64,
     teb_addr: u64,
     priority: u8,
     #[allow(dead_code)]
@@ -178,6 +185,16 @@ pub struct UserImage {
     pub argc: u64,
     pub argv: u64,
     pub teb_addr: u64,
+    /// Randomized stack top used for this image.
+    pub stack_top: u64,
+}
+
+/// Per-process ASLR layout, as observed by tests.
+#[derive(Clone, Copy, Debug)]
+pub struct ProcessLayout {
+    pub stack_top: u64,
+    pub stack_bottom: u64,
+    pub mmap_base: u64,
 }
 
 struct Sched {
@@ -348,15 +365,30 @@ pub fn cleanup_space(space: AddressSpace) {
     drop(space);
 }
 
+/// Draws a randomized `(stack_bottom, stack_top)` pair from the kernel RNG: the top
+/// is 1..=ASLR_STACK_SPAN_PAGES pages below `USER_STACK_TOP`, so the nominal top page
+/// is never mapped and consecutive processes get independent stack locations.
+pub fn random_stack_bounds() -> (u64, u64) {
+    let gap_pages = (crate::rng::next_u64() % ASLR_STACK_SPAN_PAGES) + 1;
+    let top = USER_STACK_TOP - gap_pages * vmm::PAGE;
+    let bottom = top - (USER_STACK_PAGES as u64) * vmm::PAGE;
+    (bottom, top)
+}
+
+/// Draws the per-process mmap start address from the kernel RNG.
+pub fn random_mmap_base() -> u64 {
+    MMAP_BASE + (crate::rng::next_u64() % ASLR_MMAP_SPAN_PAGES) * vmm::PAGE
+}
+
 /// Maps the user stack (16 pages, writable, non-executable) into `space`.
-pub fn map_user_stack(space: &AddressSpace) -> Result<(), VmmError> {
-    let mut virt = USER_STACK_BOTTOM;
-    while virt < USER_STACK_TOP {
+pub fn map_user_stack(space: &AddressSpace, stack_bottom: u64, stack_top: u64) -> Result<(), VmmError> {
+    let mut virt = stack_bottom;
+    while virt < stack_top {
         let frame = memory::alloc_frame().ok_or(VmmError::OutOfMemory)?;
         if let Err(e) = space.map(virt, frame, vmm::WRITABLE | vmm::NO_EXECUTE) {
             memory::free_frame(frame);
             // Roll back the pages mapped so far.
-            let mut back = USER_STACK_BOTTOM;
+            let mut back = stack_bottom;
             while back < virt {
                 if let Ok(f) = space.unmap(back) {
                     memory::free_frame(f);
@@ -368,6 +400,43 @@ pub fn map_user_stack(space: &AddressSpace) -> Result<(), VmmError> {
         virt += vmm::PAGE;
     }
     Ok(())
+}
+
+/// ASLR layout of a task by pid (used by the smoke test while the task is alive).
+pub fn layout_of(pid: u32) -> Option<ProcessLayout> {
+    SCHED.with(|s| {
+        s.tasks
+            .iter()
+            .flatten()
+            .find(|t| t.id == pid)
+            .map(|t| ProcessLayout {
+                stack_top: t.stack_top,
+                stack_bottom: t.stack_top - (USER_STACK_PAGES as u64) * vmm::PAGE,
+                mmap_base: t.mmap_base,
+            })
+    })
+}
+
+/// Translates a user virtual address in task `pid`'s address space.
+pub fn translate_of(pid: u32, va: u64) -> Option<vmm::Translation> {
+    SCHED.with(|s| {
+        s.tasks
+            .iter()
+            .flatten()
+            .find(|t| t.id == pid)
+            .and_then(|t| t.space.translate(va))
+    })
+}
+
+/// Counts writable+executable user pages in task `pid`'s address space.
+pub fn write_exec_pages_of(pid: u32) -> Option<usize> {
+    SCHED.with(|s| {
+        s.tasks
+            .iter()
+            .flatten()
+            .find(|t| t.id == pid)
+            .map(|t| t.space.write_exec_pages())
+    })
 }
 
 /// Builds the first `InterruptFrame` of a user task: entry point, user stack pointer,
@@ -397,7 +466,7 @@ fn init_user_frame(kstack_top: u64, entry: u64, user_rsp: u64, argc: u64, argv: 
 /// Creates a ring-3 task from a prepared image. The stack must already be mapped and
 /// arguments placed by the caller (`program::prepare`).
 pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) -> Result<u32, &'static str> {
-    let UserImage { space, entry, user_rsp, argc, argv, teb_addr } = image;
+    let UserImage { space, entry, user_rsp, argc, argv, teb_addr, stack_top } = image;
     if entry >= vmm::USER_LIMIT || entry == 0 {
         cleanup_space(space);
         return Err("bad-entry");
@@ -430,6 +499,7 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
         if teb_addr != 0 {
             crate::win_abi::set_teb_pid(&sp, id as u64);
         }
+        let mmap_base = random_mmap_base();
         s.tasks[slot] = Some(Task {
             id,
             name,
@@ -443,7 +513,9 @@ pub fn spawn_image(name: &'static str, image: UserImage, parent: Option<u32>) ->
             fault: None,
             waiting_for: None,
             collected: false,
-            mmap_cursor: MMAP_BASE,
+            mmap_cursor: mmap_base,
+            mmap_base,
+            stack_top,
             teb_addr,
             priority: 1, // Normal priority (0 = low, 1 = normal, 2 = high, 3 = realtime)
             tgid: id,
@@ -474,7 +546,8 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
         cleanup_space(space);
         return Err("bad-entry");
     }
-    if map_user_stack(&space).is_err() {
+    let (stack_bottom, stack_top) = random_stack_bounds();
+    if map_user_stack(&space, stack_bottom, stack_top).is_err() {
         cleanup_space(space);
         return Err("stack-map-failed");
     }
@@ -483,10 +556,11 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
         UserImage {
             space,
             entry,
-            user_rsp: USER_STACK_TOP,
+            user_rsp: stack_top,
             argc: 0,
             argv: 0,
             teb_addr: 0,
+            stack_top,
         },
         None,
     )
@@ -497,7 +571,7 @@ pub fn spawn_user(name: &'static str, entry: u64, space: AddressSpace) -> Result
 /// switched to the new address space before the old one is torn down.
 pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
-    let UserImage { space, entry, user_rsp, argc, argv, teb_addr } = image;
+    let UserImage { space, entry, user_rsp, argc, argv, teb_addr, stack_top } = image;
     let new_cr3 = space.pml4_phys();
     let new_frame = make_user_frame(entry, user_rsp, argc, argv);
 
@@ -524,6 +598,10 @@ pub fn exec_current(image: UserImage, frame: &mut InterruptFrame) -> *mut Interr
                 crate::win_abi::set_teb_pid(&space, t.id as u64);
             }
             t.teb_addr = teb_addr;
+            t.stack_top = stack_top;
+            let mmap_base = random_mmap_base();
+            t.mmap_cursor = mmap_base;
+            t.mmap_base = mmap_base;
             core::mem::replace(&mut t.space, space)
         };
         // Switch to the new address space first: its kernel half is shared, and the

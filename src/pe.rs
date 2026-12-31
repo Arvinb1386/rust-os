@@ -35,6 +35,8 @@ pub enum PeError {
     NotPe32Plus,
     BadHeader,
     BadSection,
+    /// A section requests both write and execute permission (W^X violation).
+    WriteExecSection,
     AddressOutOfRange,
     EntryNotExecutable,
     OutOfMemory,
@@ -52,6 +54,7 @@ impl PeError {
             PeError::NotPe32Plus => "pe-not-pe32-plus",
             PeError::BadHeader => "pe-bad-header",
             PeError::BadSection => "pe-bad-section",
+            PeError::WriteExecSection => "pe-wx-section",
             PeError::AddressOutOfRange => "pe-address-out-of-range",
             PeError::EntryNotExecutable => "pe-entry-not-executable",
             PeError::OutOfMemory => "pe-out-of-memory",
@@ -370,6 +373,9 @@ pub fn load(image: &[u8], space: &AddressSpace) -> Result<PeInfo, PeError> {
             return Err(PeError::AddressOutOfRange);
         }
 
+        if chars & IMAGE_SCN_MEM_WRITE != 0 && chars & IMAGE_SCN_MEM_EXECUTE != 0 {
+            return Err(PeError::WriteExecSection);
+        }
         let mut flags = 0u64;
         if chars & IMAGE_SCN_MEM_WRITE != 0 {
             flags |= vmm::WRITABLE;

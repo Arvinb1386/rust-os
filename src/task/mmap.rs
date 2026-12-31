@@ -10,7 +10,7 @@ use super::{MMAP_LIMIT, PROT_EXEC, PROT_WRITE, SCHED};
 /// `mmap` syscall: maps anonymous zeroed user pages in the caller's address space.
 /// `prot` bits: 1 = read (always on), 2 = write, 4 = exec.
 pub fn mmap_current(addr_hint: u64, len: u64, prot: u64) -> u64 {
-    if len == 0 {
+    if len == 0 || ((prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0) {
         return u64::MAX;
     }
     let Some(aligned_len) = len.checked_next_multiple_of(vmm::PAGE) else {
@@ -101,6 +101,9 @@ pub fn munmap_current(addr: u64, len: u64) -> u64 {
 /// 6 = read/write/exec) or `u64::MAX` when a page is not mapped.
 pub fn protect_current(addr: u64, len: u64, prot: u64) -> u64 {
     if len == 0 || addr & (vmm::PAGE - 1) != 0 {
+        return u64::MAX;
+    }
+    if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
         return u64::MAX;
     }
     let Some(aligned_len) = len.checked_next_multiple_of(vmm::PAGE) else {
