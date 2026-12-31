@@ -93,8 +93,10 @@ pub fn required_cap(number: u64, a0: u64, a2: u64) -> Option<u32> {
                 None
             }
         }
-        SYS_READDIR => Some(CAP_FS_READ),
-        SYS_UNLINK => Some(CAP_FS_DELETE),
+        SYS_READDIR | SYS_STAT => Some(CAP_FS_READ),
+        SYS_LSEEK => Some(CAP_FS_READ),
+        SYS_MKDIR | SYS_RENAME => Some(CAP_FS_WRITE),
+        SYS_UNLINK | SYS_RMDIR => Some(CAP_FS_DELETE),
         SYS_SOCKET | SYS_BIND | SYS_CONNECT | SYS_LISTEN | SYS_ACCEPT | SYS_SEND | SYS_RECV
         | SYS_SENDTO | SYS_RECVFROM | SYS_SHUTDOWN => Some(CAP_NET),
         SYS_SPAWN | SYS_EXEC | SYS_SPAWN_CAPS | SYS_EXEC_CAPS => Some(CAP_SPAWN_EXEC),

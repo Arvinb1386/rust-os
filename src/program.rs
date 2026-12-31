@@ -61,6 +61,72 @@ pub fn delete_file(path: &str) -> Result<(), &'static str> {
     })
 }
 
+/// Creates a directory on the boot volume (parent must exist).
+pub fn mkdir(path: &str) -> Result<(), &'static str> {
+    if !path.starts_with('/') || path.len() > 255 || path.contains('\0') {
+        return Err("bad-path");
+    }
+    BOOT_VOLUME.with(|v| match v {
+        Some(vol) => vol.create_dir(path),
+        None => Err("no-boot-volume"),
+    })
+}
+
+/// Removes an empty directory from the boot volume.
+pub fn rmdir(path: &str) -> Result<(), &'static str> {
+    if !path.starts_with('/') || path.len() > 255 || path.contains('\0') {
+        return Err("bad-path");
+    }
+    BOOT_VOLUME.with(|v| match v {
+        Some(vol) => vol.remove_dir(path),
+        None => Err("no-boot-volume"),
+    })
+}
+
+/// Renames or moves a file/directory on the boot volume.
+pub fn rename(from: &str, to: &str) -> Result<(), &'static str> {
+    let ok = |p: &str| p.starts_with('/') && p.len() <= 255 && !p.contains('\0');
+    if !ok(from) || !ok(to) {
+        return Err("bad-path");
+    }
+    BOOT_VOLUME.with(|v| match v {
+        Some(vol) => vol.rename_path(from, to),
+        None => Err("no-boot-volume"),
+    })
+}
+
+/// Returns metadata for one file or directory on the boot volume.
+pub fn metadata(path: &str) -> Result<crate::fat32::FatEntry, &'static str> {
+    if !path.starts_with('/') || path.len() > 255 || path.contains('\0') {
+        return Err("bad-path");
+    }
+    BOOT_VOLUME.with(|v| match v {
+        Some(vol) => vol.entry_info(path),
+        None => Err("no-boot-volume"),
+    })
+}
+
+/// Lists a directory of the boot volume as raw FAT entries.
+pub fn list_dir(path: &str) -> Result<Vec<crate::fat32::FatEntry>, &'static str> {
+    if !path.starts_with('/') || path.len() > 255 || path.contains('\0') {
+        return Err("bad-path");
+    }
+    BOOT_VOLUME.with(|v| match v {
+        Some(vol) => vol.list_dir(path),
+        None => Err("no-boot-volume"),
+    })
+}
+
+/// Describes a path as `dir <name>` or `file <size> <name>` (ring-3 `stat`).
+pub fn item_text(path: &str) -> Result<String, &'static str> {
+    let e = metadata(path)?;
+    if e.is_dir {
+        Ok(format!("dir {}", e.name))
+    } else {
+        Ok(format!("file {} {}", e.size, e.name))
+    }
+}
+
 /// Lists a directory of the boot volume as newline-separated entries (directories get
 /// a trailing `/`).
 pub fn list_dir_text(path: &str) -> Result<String, &'static str> {

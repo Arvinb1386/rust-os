@@ -20,6 +20,9 @@ pub struct FatEntry {
     pub is_dir: bool,
     pub size: u32,
     pub first_cluster: u32,
+    pub attr: u8,
+    /// Last-write time from the directory entry, as Unix seconds (0 when unknown).
+    pub mtime: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -400,12 +403,16 @@ impl Fat32Volume {
                 let first_cluster = (hi << 16) | lo;
                 let size = read_u32(ent, 28);
                 let is_dir = (attr & ATTR_DIR) != 0;
+                let write_time = read_u16(ent, 22);
+                let write_date = read_u16(ent, 24);
                 out.push((
                     FatEntry {
                         name,
                         is_dir,
                         size,
                         first_cluster,
+                        attr,
+                        mtime: fat_datetime_to_unix(write_date, write_time),
                     },
                     ci,
                     slot,
@@ -573,6 +580,9 @@ impl Fat32Volume {
         let mut sfn = [0u8; 32];
         sfn[0..11].copy_from_slice(&short);
         sfn[11] = attr;
+        let (wdate, wtime) = unix_to_fat_datetime(crate::rtc::unix_timestamp());
+        write_u16(&mut sfn, 22, wtime);
+        write_u16(&mut sfn, 24, wdate);
         write_u16(&mut sfn, 20, (first_clus >> 16) as u16);
         write_u16(&mut sfn, 26, (first_clus & 0xFFFF) as u16);
         write_u32(&mut sfn, 28, size);
@@ -642,7 +652,14 @@ impl Fat32Volume {
         else {
             return Err("File not found");
         };
+        self.mark_entry_deleted(dir_clus, target_ci, target_slot)?;
+        if entry.first_cluster >= 2 {
+            self.free_chain(entry.first_cluster)?;
+        }
+        Ok(())
+    }
 
+    fn mark_entry_deleted(&self, dir_clus: u32, target_ci: usize, target_slot: usize) -> Result<(), &'static str> {
         let chain = self.cluster_chain(dir_clus)?;
         let csize = self.cluster_size();
         let slots_per_clus = csize / 32;
@@ -665,11 +682,120 @@ impl Fat32Volume {
                 break;
             }
         }
+        Ok(())
+    }
 
+    /// Creates an empty directory at `path` (parent must exist).
+    pub fn create_dir(&self, path: &str) -> Result<(), &'static str> {
+        let (dir_clus, name) = self.resolve_parent(path, false)?;
+        if name.is_empty() || name == "." || name == ".." {
+            return Err("bad-path");
+        }
+        let entries = self.read_dir_entries_raw(dir_clus)?;
+        if entries
+            .iter()
+            .any(|(e, _, _)| e.name.eq_ignore_ascii_case(&name))
+        {
+            return Err("already exists");
+        }
+        self.create_subdir(dir_clus, &name)?;
+        disk::flush(self.disk_id)?;
+        Ok(())
+    }
+
+    /// Removes an empty directory at `path`.
+    pub fn remove_dir(&self, path: &str) -> Result<(), &'static str> {
+        let (dir_clus, name) = self.resolve_parent(path, false)?;
+        let entries = self.read_dir_entries_raw(dir_clus)?;
+        let Some((entry, ci, slot)) = entries
+            .into_iter()
+            .find(|(e, _, _)| e.name.eq_ignore_ascii_case(&name))
+        else {
+            return Err("Directory not found");
+        };
+        if !entry.is_dir {
+            return Err("Not a directory");
+        }
+        let clus = if entry.first_cluster < 2 {
+            self.root_clus
+        } else {
+            entry.first_cluster
+        };
+        let kids = self.read_dir_entries_raw(clus)?;
+        if kids
+            .iter()
+            .any(|(e, _, _)| e.name != "." && e.name != "..")
+        {
+            return Err("Directory not empty");
+        }
+        self.mark_entry_deleted(dir_clus, ci, slot)?;
         if entry.first_cluster >= 2 {
             self.free_chain(entry.first_cluster)?;
         }
+        disk::flush(self.disk_id)?;
         Ok(())
+    }
+
+    /// Renames/moves a file or directory (`to` must not exist yet).
+    pub fn rename_path(&self, from: &str, to: &str) -> Result<(), &'static str> {
+        let (src_dir, src_name) = self.resolve_parent(from, false)?;
+        let src_entries = self.read_dir_entries_raw(src_dir)?;
+        let Some((src, s_ci, s_slot)) = src_entries
+            .into_iter()
+            .find(|(e, _, _)| e.name.eq_ignore_ascii_case(&src_name))
+        else {
+            return Err("File not found");
+        };
+        if src.name == "." || src.name == ".." {
+            return Err("File not found");
+        }
+        let (dst_dir, dst_name) = self.resolve_parent(to, false)?;
+        if dst_name.is_empty() || dst_name == "." || dst_name == ".." {
+            return Err("bad-path");
+        }
+        let dst_entries = self.read_dir_entries_raw(dst_dir)?;
+        if dst_entries
+            .iter()
+            .any(|(e, _, _)| e.name.eq_ignore_ascii_case(&dst_name))
+        {
+            return Err("already exists");
+        }
+        let attr = if src.is_dir { ATTR_DIR } else { ATTR_ARCHIVE };
+        let size = if src.is_dir { 0 } else { src.size };
+        self.insert_dir_entry(dst_dir, &dst_name, attr, src.first_cluster, size)?;
+        if src.is_dir && src.first_cluster >= 2 {
+            let csize = self.cluster_size();
+            let mut buf = vec![0u8; csize];
+            self.read_cluster(src.first_cluster, &mut buf)?;
+            let p_ref = if dst_dir == self.root_clus { 0 } else { dst_dir };
+            write_u16(&mut buf, 52, (p_ref >> 16) as u16);
+            write_u16(&mut buf, 58, (p_ref & 0xFFFF) as u16);
+            self.write_cluster(src.first_cluster, &buf)?;
+        }
+        self.mark_entry_deleted(src_dir, s_ci, s_slot)?;
+        disk::flush(self.disk_id)?;
+        Ok(())
+    }
+
+    /// Returns metadata for a file or directory (`/` is the root directory).
+    pub fn entry_info(&self, path: &str) -> Result<FatEntry, &'static str> {
+        if path == "/" || path.is_empty() {
+            return Ok(FatEntry {
+                name: String::from("/"),
+                is_dir: true,
+                size: 0,
+                first_cluster: self.root_clus,
+                attr: ATTR_DIR,
+                mtime: crate::rtc::unix_timestamp(),
+            });
+        }
+        let (dir_clus, name) = self.resolve_parent(path, false)?;
+        let entries = self.read_dir_entries_raw(dir_clus)?;
+        entries
+            .into_iter()
+            .map(|(e, _, _)| e)
+            .find(|e| e.name.eq_ignore_ascii_case(&name))
+            .ok_or("File not found")
     }
 
     pub fn write_file(&self, path: &str, data: &[u8]) -> Result<(), &'static str> {
@@ -809,4 +935,71 @@ fn short_name_checksum(short: &[u8; 11]) -> u8 {
 #[allow(dead_code)]
 pub fn is_readonly(attr: u8) -> bool {
     (attr & ATTR_READ_ONLY) != 0
+}
+
+/// Converts Unix seconds to a FAT (date, time) pair (clamped to 1980..=2107).
+pub fn unix_to_fat_datetime(unix: u64) -> (u16, u16) {
+    let days = (unix / 86_400) as i64;
+    let secs = (unix % 86_400) as u32;
+    let (mut y, mut m, mut d) = civil_from_days(days);
+    if y < 1980 {
+        y = 1980;
+        m = 1;
+        d = 1;
+    } else if y > 2107 {
+        y = 2107;
+        m = 12;
+        d = 31;
+    }
+    let date = (((y - 1980) as u16) << 9) | ((m as u16) << 5) | (d as u16);
+    let time = (((secs / 3600) as u16) << 11)
+        | ((((secs % 3600) / 60) as u16) << 5)
+        | (((secs % 60) / 2) as u16);
+    (date, time)
+}
+
+/// Converts a FAT (date, time) pair to Unix seconds (0 when the date is unset).
+pub fn fat_datetime_to_unix(date: u16, time: u16) -> u64 {
+    if date == 0 {
+        return 0;
+    }
+    let year = 1980 + ((date >> 9) & 0x7F) as i64;
+    let month = ((date >> 5) & 0x0F) as u32;
+    let day = (date & 0x1F) as u32;
+    if month == 0 || day == 0 {
+        return 0;
+    }
+    let days = days_from_civil(year, month, day);
+    let h = ((time >> 11) & 0x1F) as u64;
+    let mi = ((time >> 5) & 0x3F) as u64;
+    let s = ((time & 0x1F) as u64) * 2;
+    let secs = h * 3600 + mi * 60 + s;
+    if days < 0 {
+        secs
+    } else {
+        days as u64 * 86_400 + secs
+    }
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }

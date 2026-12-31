@@ -166,6 +166,10 @@ struct Task {
     is_thread: bool,
     files: [Option<OpenFile>; MAX_FILES],
     sockets: [Option<u32>; MAX_SOCKET_FDS],
+    /// Per-task Win32 handle table (see `crate::win32::fs`).
+    pub(crate) win_handles: [Option<crate::win32::fs::WinHandle>; crate::win32::fs::MAX_WIN_HANDLES],
+    /// Win32 process current directory (`C:\\` by default).
+    pub(crate) win_cwd: String,
 }
 
 unsafe impl Send for Task {}
@@ -543,6 +547,8 @@ pub fn spawn_image_caps(
             is_thread: false,
             files: [const { None }; MAX_FILES],
             sockets: [None; MAX_SOCKET_FDS],
+            win_handles: [const { None }; crate::win32::fs::MAX_WIN_HANDLES],
+            win_cwd: String::from("C:\\"),
         });
         s.active = true;
         Ok(id)
@@ -628,6 +634,10 @@ pub fn exec_current_caps(
                     crate::net::sock_close(idx);
                 }
             }
+            for h in t.win_handles.iter_mut() {
+                *h = None;
+            }
+            t.win_cwd = String::from("C:\\");
             if teb_addr != 0 {
                 crate::win_abi::set_teb_pid(&space, t.id as u64);
             }
@@ -878,9 +888,18 @@ pub fn yield_current(frame: &mut InterruptFrame) -> *mut InterruptFrame {
 }
 
 /// Frees a finished task's user frames, page tables, kernel stack and open files.
-fn destroy_task(t: Task) -> TaskSummary {
+fn destroy_task(mut t: Task) -> TaskSummary {
     crate::window::close_all_for_task(t.id);
     crate::net::sock_close_owner(t.id);
+    // Flush dirty Win32 file handles owned by the exiting task.
+    for h in t.win_handles.iter_mut() {
+        if let Some(crate::win32::fs::WinHandle::File(f)) = h.take()
+            && f.writable
+            && f.dirty
+        {
+            let _ = crate::program::write_file(&f.path, &f.data);
+        }
+    }
     let summary = TaskSummary {
         id: t.id,
         name: t.name,
@@ -1071,6 +1090,37 @@ pub fn switches() -> u64 {
 }
 
 /// Task id of the currently running task.
+/// Runs `f` over the current task's Win32 handle table.
+pub(crate) fn with_current_win_handles<R>(
+    f: impl FnOnce(&mut [Option<crate::win32::fs::WinHandle>]) -> R,
+) -> Option<R> {
+    SCHED.with(|s| {
+        let i = s.current?;
+        let t = s.tasks[i].as_mut()?;
+        Some(f(&mut t.win_handles))
+    })
+}
+
+/// Returns the current task's Win32 current directory (`C:\\` by default).
+pub fn win_cwd_current() -> String {
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.win_cwd.clone())
+            .unwrap_or_else(|| String::from("C:\\"))
+    })
+}
+
+/// Sets the current task's Win32 current directory.
+pub fn set_win_cwd_current(cwd: &str) -> bool {
+    SCHED.with(|s| {
+        let Some(i) = s.current else { return false };
+        let Some(t) = s.tasks[i].as_mut() else { return false };
+        t.win_cwd = String::from(cwd);
+        true
+    })
+}
+
 pub fn current_id() -> u32 {
     SCHED.with(|s| {
         s.current

@@ -428,6 +428,7 @@ pub extern "C" fn _start() -> ! {
                 "user:vault" => setup_payload.user_vault = bytes,
                 "user:sysfuzz" => setup_payload.user_sysfuzz = bytes,
                 "user:guihello" => setup_payload.user_guihello = bytes,
+                "user:pefile.exe" => setup_payload.user_pefile_exe = bytes,
                 _ => {}
             }
         }

@@ -229,7 +229,7 @@ fn write_console_bytes(data: &[u8]) -> usize {
 }
 
 /// Writes a user buffer to the console path (fd 1/2). Returns bytes written or None.
-fn write_user_console(buf: u64, len: u64) -> Option<u64> {
+pub(super) fn write_user_console(buf: u64, len: u64) -> Option<u64> {
     let mut tmp = [0u8; 128];
     let mut done = 0u64;
     while done < len {
@@ -308,61 +308,6 @@ fn dispatch_get_std_handle(n: u32) -> u64 {
             INVALID_HANDLE_VALUE
         }
     }
-}
-
-fn dispatch_write_file(handle: u64, buf: u64, len: u64, written_ptr: u64) -> u64 {
-    if handle == 1 || handle == 2 {
-        match write_user_console(buf, len) {
-            Some(n) => {
-                let _ = wr_u32(written_ptr, n as u32);
-                return 1;
-            }
-            None => {
-                set_last_error(ERROR_INVALID_PARAMETER);
-                return 0;
-            }
-        }
-    }
-    if handle >= task::FIRST_FILE_FD && handle < task::FIRST_SOCKET_FD {
-        let r = task::write_file_current(handle, buf, len);
-        if r == u64::MAX {
-            set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        let _ = wr_u32(written_ptr, r as u32);
-        return 1;
-    }
-    set_last_error(ERROR_INVALID_HANDLE);
-    0
-}
-
-fn dispatch_read_file(handle: u64, buf: u64, len: u64, read_ptr: u64) -> u64 {
-    if handle == 0 {
-        let want = (len as usize).min(256);
-        if want == 0 {
-            let _ = wr_u32(read_ptr, 0);
-            return 1;
-        }
-        let mut tmp = [0u8; 256];
-        let n = serial::read_input(&mut tmp[..want]);
-        if n > 0 && !wr_bytes(buf, &tmp[..n]) {
-            set_last_error(ERROR_INVALID_PARAMETER);
-            return 0;
-        }
-        let _ = wr_u32(read_ptr, n as u32);
-        return 1;
-    }
-    if handle >= task::FIRST_FILE_FD && handle < task::FIRST_SOCKET_FD {
-        let r = task::read_current(handle, buf, len);
-        if r == u64::MAX {
-            set_last_error(ERROR_INVALID_HANDLE);
-            return 0;
-        }
-        let _ = wr_u32(read_ptr, r as u32);
-        return 1;
-    }
-    set_last_error(ERROR_INVALID_HANDLE);
-    0
 }
 
 fn heap_alloc(size: u64) -> u64 {
@@ -542,6 +487,9 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
     if stub_id >= crate::win32::registry::ADVAPI_ID_BASE {
         return crate::win32::registry::dispatch(stub_id, frame);
     }
+    if let Some(action) = crate::win32::fs::dispatch(stub_id, frame) {
+        return action;
+    }
     let a0 = frame.r10;
     let a1 = frame.rdx;
     let a2 = frame.r8;
@@ -586,15 +534,8 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
             let _ = wr_u64(a0, 10_000_000);
             1
         }
-        id::WRITE_FILE => dispatch_write_file(a0, a1, a2, a3),
-        id::READ_FILE => dispatch_read_file(a0, a1, a2, a3),
-        id::GET_FILE_TYPE => match a0 {
-            0..=2 => 2, // FILE_TYPE_CHAR
-            h if h >= task::FIRST_FILE_FD && h < task::FIRST_SOCKET_FD => 1, // FILE_TYPE_DISK
-            _ => 0,     // FILE_TYPE_UNKNOWN
-        },
         id::SET_HANDLE_COUNT => a0 as u32 as u64,
-        id::WRITE_CONSOLE_A => dispatch_write_file(a0, a1, a2, a3),
+        id::WRITE_CONSOLE_A => crate::win32::fs::write_file_handle(a0, a1, a2, a3),
         id::GET_CONSOLE_MODE => {
             if wr_u32(a1, 0x0003) { 1 } else { 0 }
         }
@@ -696,21 +637,6 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
         id::GLOBAL_MEMORY_STATUS_EX => dispatch_memory_status(a0),
         id::UNHANDLED_EXCEPTION_FILTER => 0,
         id::SET_UNHANDLED_EXCEPTION_FILTER => 0,
-        id::CLOSE_HANDLE => match a0 {
-            0..=2 | PSEUDO_PROCESS_HANDLE | PSEUDO_THREAD_HANDLE | PROCESS_HEAP => 1,
-            h if h >= task::FIRST_FILE_FD && h < task::FIRST_SOCKET_FD => {
-                if task::close_current(h) == u64::MAX {
-                    set_last_error(ERROR_INVALID_HANDLE);
-                    0
-                } else {
-                    1
-                }
-            }
-            _ => {
-                set_last_error(ERROR_INVALID_HANDLE);
-                0
-            }
-        },
         id::CREATE_THREAD => {
             set_last_error(ERROR_NOT_SUPPORTED);
             0

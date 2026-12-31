@@ -6,6 +6,7 @@
 //! `FirstThunk` (IAT) entries to point directly at those stubs.
 
 pub mod api;
+pub mod fs;
 pub mod registry;
 pub mod stubs;
 
@@ -79,26 +80,30 @@ fn read_cstr(space: &AddressSpace, va: u64, max_len: usize) -> Option<String> {
     Some(out)
 }
 
-/// Allocates and maps the read-execute trampoline page at `WIN32_STUB_BASE`.
+/// Allocates and maps the read-execute trampoline pages starting at `base`
+/// (64 stubs per 4 KiB page).
 fn map_stub_table(space: &AddressSpace, base: u64, defs: &[stubs::StubDef]) -> Result<(), &'static str> {
     let hhdm = memory::hhdm_offset();
-    let frame = memory::alloc_frame().ok_or("win32-stub-oom")?;
-    unsafe {
-        let dst = (hhdm + frame) as *mut u8;
-        ptr::write_bytes(dst, 0xCC, vmm::PAGE as usize); // INT3 fill for safety
-        for (i, stub) in defs.iter().enumerate() {
-            let off = i * stubs::STUB_SLOT;
-            let mut code = [0u8; stubs::TRAMPOLINE_LEN];
-            let n = stubs::write_trampoline(stub.id, &mut code);
-            if off + n <= vmm::PAGE as usize {
-                ptr::copy_nonoverlapping(code.as_ptr(), dst.add(off), n);
+    for (page_idx, page_defs) in defs.chunks(stubs::STUB_SLOTS_PER_PAGE).enumerate() {
+        let frame = memory::alloc_frame().ok_or("win32-stub-oom")?;
+        unsafe {
+            let dst = (hhdm + frame) as *mut u8;
+            ptr::write_bytes(dst, 0xCC, vmm::PAGE as usize); // INT3 fill for safety
+            for (i, stub) in page_defs.iter().enumerate() {
+                let off = i * stubs::STUB_SLOT;
+                let mut code = [0u8; stubs::TRAMPOLINE_LEN];
+                let n = stubs::write_trampoline(stub.id, &mut code);
+                if off + n <= vmm::PAGE as usize {
+                    ptr::copy_nonoverlapping(code.as_ptr(), dst.add(off), n);
+                }
             }
         }
-    }
-    // User RX page (flags = 0 -> user, read-only, executable).
-    if space.map(base, frame, 0).is_err() {
-        memory::free_frame(frame);
-        return Err("win32-stub-map-failed");
+        // User RX page (flags = 0 -> user, read-only, executable).
+        let page_addr = base + (page_idx as u64) * vmm::PAGE;
+        if space.map(page_addr, frame, 0).is_err() {
+            memory::free_frame(frame);
+            return Err("win32-stub-map-failed");
+        }
     }
     Ok(())
 }

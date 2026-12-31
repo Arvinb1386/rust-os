@@ -18,6 +18,8 @@
 pub const WIN32_STUB_BASE: u64 = 0x0000_0000_6E00_0000;
 pub const STUB_SLOT: usize = 64;
 pub const TRAMPOLINE_LEN: usize = 11;
+/// Stubs per 4 KiB RX page.
+pub const STUB_SLOTS_PER_PAGE: usize = 64;
 
 /// Stable ids matching `crate::win32::api::dispatch`.
 pub mod id {
@@ -71,6 +73,22 @@ pub mod id {
     pub const CREATE_THREAD: u32 = 47;
     pub const LOAD_LIBRARY_A: u32 = 48;
     pub const GET_PROC_ADDRESS: u32 = 49;
+    pub const CREATE_FILE_A: u32 = 50;
+    pub const CREATE_FILE_W: u32 = 51;
+    pub const SET_FILE_POINTER: u32 = 52;
+    pub const GET_FILE_SIZE: u32 = 53;
+    pub const SET_END_OF_FILE: u32 = 54;
+    pub const FLUSH_FILE_BUFFERS: u32 = 55;
+    pub const DELETE_FILE_A: u32 = 56;
+    pub const CREATE_DIRECTORY_A: u32 = 57;
+    pub const REMOVE_DIRECTORY_A: u32 = 58;
+    pub const MOVE_FILE_A: u32 = 59;
+    pub const GET_FILE_ATTRIBUTES_A: u32 = 60;
+    pub const FIND_FIRST_FILE_A: u32 = 61;
+    pub const FIND_NEXT_FILE_A: u32 = 62;
+    pub const FIND_CLOSE: u32 = 63;
+    pub const GET_CURRENT_DIRECTORY_A: u32 = 64;
+    pub const SET_CURRENT_DIRECTORY_A: u32 = 65;
 }
 
 pub struct StubDef {
@@ -130,6 +148,22 @@ pub const STUBS: &[StubDef] = &[
     StubDef { dll: "kernel32.dll", name: "CreateThread", id: id::CREATE_THREAD },
     StubDef { dll: "kernel32.dll", name: "LoadLibraryA", id: id::LOAD_LIBRARY_A },
     StubDef { dll: "kernel32.dll", name: "GetProcAddress", id: id::GET_PROC_ADDRESS },
+    StubDef { dll: "kernel32.dll", name: "CreateFileA", id: id::CREATE_FILE_A },
+    StubDef { dll: "kernel32.dll", name: "CreateFileW", id: id::CREATE_FILE_W },
+    StubDef { dll: "kernel32.dll", name: "SetFilePointer", id: id::SET_FILE_POINTER },
+    StubDef { dll: "kernel32.dll", name: "GetFileSize", id: id::GET_FILE_SIZE },
+    StubDef { dll: "kernel32.dll", name: "SetEndOfFile", id: id::SET_END_OF_FILE },
+    StubDef { dll: "kernel32.dll", name: "FlushFileBuffers", id: id::FLUSH_FILE_BUFFERS },
+    StubDef { dll: "kernel32.dll", name: "DeleteFileA", id: id::DELETE_FILE_A },
+    StubDef { dll: "kernel32.dll", name: "CreateDirectoryA", id: id::CREATE_DIRECTORY_A },
+    StubDef { dll: "kernel32.dll", name: "RemoveDirectoryA", id: id::REMOVE_DIRECTORY_A },
+    StubDef { dll: "kernel32.dll", name: "MoveFileA", id: id::MOVE_FILE_A },
+    StubDef { dll: "kernel32.dll", name: "GetFileAttributesA", id: id::GET_FILE_ATTRIBUTES_A },
+    StubDef { dll: "kernel32.dll", name: "FindFirstFileA", id: id::FIND_FIRST_FILE_A },
+    StubDef { dll: "kernel32.dll", name: "FindNextFileA", id: id::FIND_NEXT_FILE_A },
+    StubDef { dll: "kernel32.dll", name: "FindClose", id: id::FIND_CLOSE },
+    StubDef { dll: "kernel32.dll", name: "GetCurrentDirectoryA", id: id::GET_CURRENT_DIRECTORY_A },
+    StubDef { dll: "kernel32.dll", name: "SetCurrentDirectoryA", id: id::SET_CURRENT_DIRECTORY_A },
 ];
 
 /// Writes the trampoline for stub `id` into `out` and returns its length.
@@ -151,13 +185,15 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
     n
 }
 
-/// Base of the second stub page, holding the `advapi32.dll` registry stubs.
-pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x1000;
+/// Base of the `advapi32.dll` registry stub pages (after the two kernel32 pages).
+pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x2000;
 
 fn lookup_in(defs: &[StubDef], base: u64, dll: &str, name: &str) -> Option<u64> {
     defs.iter().enumerate().find_map(|(i, s)| {
         if s.dll.eq_ignore_ascii_case(dll) && s.name == name {
-            Some(base + (i * STUB_SLOT) as u64)
+            let page = (i / STUB_SLOTS_PER_PAGE) as u64;
+            let slot = (i % STUB_SLOTS_PER_PAGE) as u64;
+            Some(base + page * 0x1000 + slot * STUB_SLOT as u64)
         } else {
             None
         }

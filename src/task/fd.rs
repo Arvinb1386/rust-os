@@ -114,6 +114,40 @@ pub fn read_current(fd: u64, buf: u64, len: u64) -> u64 {
     }
 }
 
+/// `lseek` syscall for file descriptors: repositions the file offset.
+/// `whence` is 0 (SEEK_SET), 1 (SEEK_CUR) or 2 (SEEK_END).
+pub fn seek_current(fd: u64, offset: i64, whence: u32) -> u64 {
+    if fd < FIRST_FILE_FD || fd >= FIRST_SOCKET_FD {
+        return u64::MAX;
+    }
+    let idx = (fd - FIRST_FILE_FD) as usize;
+    if idx >= MAX_FILES {
+        return u64::MAX;
+    }
+    SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_mut()) else {
+            return u64::MAX;
+        };
+        let Some(f) = t.files[idx].as_mut() else {
+            return u64::MAX;
+        };
+        let base = match whence {
+            0 => 0i64,
+            1 => f.pos as i64,
+            2 => f.data.len() as i64,
+            _ => return u64::MAX,
+        };
+        let Some(target) = base.checked_add(offset) else {
+            return u64::MAX;
+        };
+        if target < 0 || target as usize > MAX_WRITE_FILE_SIZE {
+            return u64::MAX;
+        }
+        f.pos = target as usize;
+        f.pos as u64
+    })
+}
+
 /// `close` syscall for file descriptors. Dirty writable files are flushed to FAT32.
 pub fn close_current(fd: u64) -> u64 {
     if fd >= FIRST_SOCKET_FD {

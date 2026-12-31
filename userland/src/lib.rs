@@ -91,6 +91,11 @@ pub const SYS_WIN_PRESENT: u64 = 53;
 pub const SYS_WIN_CLOSE: u64 = 54;
 pub const SYS_WIN_TITLE: u64 = 55;
 pub const SYS_WIN_POLL: u64 = 56;
+pub const SYS_LSEEK: u64 = 57;
+pub const SYS_MKDIR: u64 = 58;
+pub const SYS_RMDIR: u64 = 59;
+pub const SYS_RENAME: u64 = 60;
+pub const SYS_STAT: u64 = 61;
 
 /// Capability bits enforced by the kernel syscall dispatcher (`src/sandbox.rs`).
 pub const CAP_FS_READ: u32 = 1 << 0;
@@ -755,6 +760,54 @@ pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
 pub fn unlink(path: &str) -> i64 {
     let r = unsafe { syscall3(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0) };
     if failed(r) { -1 } else { 0 }
+}
+
+/// Repositions a file descriptor's offset (`whence`: 0=SET, 1=CUR, 2=END).
+/// Returns the new offset or -1.
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+    let r = unsafe { syscall3(SYS_LSEEK, fd, offset as u64, whence) };
+    if failed(r) { -1 } else { r as i64 }
+}
+
+/// Creates a directory on the boot volume. Returns 0 or -1.
+pub fn mkdir(path: &str) -> i64 {
+    let r = unsafe { syscall3(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0) };
+    if failed(r) { -1 } else { 0 }
+}
+
+/// Removes an empty directory from the boot volume. Returns 0 or -1.
+pub fn rmdir(path: &str) -> i64 {
+    let r = unsafe { syscall3(SYS_RMDIR, path.as_ptr() as u64, path.len() as u64, 0) };
+    if failed(r) { -1 } else { 0 }
+}
+
+/// Renames or moves a file/directory on the boot volume. Returns 0 or -1.
+pub fn rename(old: &str, new: &str) -> i64 {
+    let r = unsafe {
+        syscall4(
+            SYS_RENAME,
+            old.as_ptr() as u64,
+            old.len() as u64,
+            new.as_ptr() as u64,
+            new.len() as u64,
+        )
+    };
+    if failed(r) { -1 } else { 0 }
+}
+
+/// Reads metadata text for a path (`dir <name>` or `file <size> <name>`).
+/// Returns the byte count or -1.
+pub fn stat(path: &str, buf: &mut [u8]) -> i64 {
+    let r = unsafe {
+        syscall4(
+            SYS_STAT,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    };
+    if failed(r) { -1 } else { r as i64 }
 }
 
 /// Maps anonymous zeroed user pages (`len` is rounded up to a page by the kernel).

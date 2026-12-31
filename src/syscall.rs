@@ -48,6 +48,11 @@
 //!   41 caps_get()                         -> current capability mask (u32)
 //!   42 caps_drop(mask)                    -> remaining mask (bits in `mask` removed)
 //!   43 tasks(buf, cap)                    -> task listing with caps (bytes)
+//!   57 lseek(fd, offset, whence)          -> new offset or u64::MAX (0=SET,1=CUR,2=END)
+//!   58 mkdir(path, len)                   -> 0 or u64::MAX
+//!   59 rmdir(path, len)                   -> 0 or u64::MAX
+//!   60 rename(old, old_len, new, new_len) -> 0 or u64::MAX
+//!   61 stat(path, len, buf, cap)          -> "dir <name>" / "file <size> <name>" bytes
 //!
 //! Sandbox: every task holds a u32 capability mask (`crate::sandbox`). A syscall
 //! that needs a capability the task does not hold returns [`crate::sandbox::ERR_CAP_DENIED`]
@@ -135,6 +140,11 @@ pub const SYS_WIN_PRESENT: u64 = 53;
 pub const SYS_WIN_CLOSE: u64 = 54;
 pub const SYS_WIN_TITLE: u64 = 55;
 pub const SYS_WIN_POLL: u64 = 56;
+pub const SYS_LSEEK: u64 = 57;
+pub const SYS_MKDIR: u64 = 58;
+pub const SYS_RMDIR: u64 = 59;
+pub const SYS_RENAME: u64 = 60;
+pub const SYS_STAT: u64 = 61;
 
 /// Wrong passphrase or tampered vault header/ciphertext (AEAD tag mismatch).
 pub const ERR_VAULT_AUTH: u64 = u64::MAX - 20;
@@ -417,6 +427,44 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
             Err(_) => u64::MAX,
         },
         SYS_WIN_POLL => crate::window::poll_current(a0, task::current_id(), a1, a2),
+        SYS_LSEEK => task::seek_current(a0, a1 as i64, a2 as u32),
+        SYS_MKDIR => match read_user_path(a0, a1) {
+            Ok(path) => {
+                if program::mkdir(&path).is_ok() {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+            Err(_) => u64::MAX,
+        },
+        SYS_RMDIR => match read_user_path(a0, a1) {
+            Ok(path) => {
+                if program::rmdir(&path).is_ok() {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+            Err(_) => u64::MAX,
+        },
+        SYS_RENAME => match (read_user_path(a0, a1), read_user_path(a2, a3)) {
+            (Ok(from), Ok(to)) => {
+                if program::rename(&from, &to).is_ok() {
+                    0
+                } else {
+                    u64::MAX
+                }
+            }
+            _ => u64::MAX,
+        },
+        SYS_STAT => match read_user_path(a0, a1) {
+            Ok(path) => match program::item_text(&path) {
+                Ok(text) => sys_copy_text(a2, a3, &text),
+                Err(_) => u64::MAX,
+            },
+            Err(_) => u64::MAX,
+        },
         n if n >= SYS_WIN32_BASE => {
             match crate::win32::api::dispatch((n - SYS_WIN32_BASE) as u32, frame) {
                 crate::win32::api::Win32Action::Exit(code) => {

@@ -203,3 +203,102 @@ fn exe_checks() -> Result<String, String> {
     }
     Ok(format!("exit={} output=ok reaped=1 leak=0", s.exit_code))
 }
+
+/// Spawns the real PE32+ file-API payload (`/bin/pefile.exe`) as a ring-3 task,
+/// waits for it to exit, checks its output/exit code and verifies it left the
+/// filesystem clean.
+pub(super) fn run_win32_fs(t: &mut Tally) {
+    match win32_fs_checks() {
+        Ok(detail) => t.pass("win32_fs", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_fs", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_fs", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_fs_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    // Start from a clean slate if a previous run died mid-test.
+    let _ = program::delete_file("/FSDIR/DATA.TXT");
+    let _ = program::delete_file("/FSDIR/OTHER.BIN");
+    let _ = program::delete_file("/FSDIR/RENAMED.TXT");
+    let _ = program::delete_file("/FSDIR/REL.TXT");
+    let _ = program::rmdir("/FSDIR");
+    let used_before = memory::stats().used_frames;
+    task::clear_output();
+    program::spawn_path_named("pefile", "/bin/pefile.exe", &["pefile.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 30)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_fs-output-not-utf8"))?
+        .into();
+    if text.contains("FS:FAIL") {
+        let code = summaries
+            .iter()
+            .find(|s| s.name == "pefile")
+            .map(|s| s.exit_code)
+            .unwrap_or(-1);
+        return Err(format!(
+            "reason=win32_fs-selfcheck-failed check={} output={}",
+            code,
+            one_line(&text)
+        ));
+    }
+    if !text.contains("FS:OK") {
+        return Err(format!(
+            "reason=win32_fs-output-missing needle=FS:OK output={}",
+            one_line(&text)
+        ));
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "pefile") else {
+        return Err(format!(
+            "reason=win32_fs-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!("reason=win32_fs-fault vector={} output={}", v, one_line(&text)));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_fs-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_fs-not-reaped alive={}", task::alive()));
+    }
+    // The test directory and its files must be gone.
+    if program::metadata("/FSDIR").is_ok() {
+        return Err(String::from("reason=win32_fs-left-dir"));
+    }
+    if let Ok(entries) = program::list_dir("/") {
+        if entries.iter().any(|e| e.name.eq_ignore_ascii_case("FSDIR")) {
+            return Err(String::from("reason=win32_fs-root-listing-dirty"));
+        }
+    }
+    if program::metadata("/NOPE.TXT").is_ok() {
+        return Err(String::from("reason=win32_fs-left-file"));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_fs-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!(
+        "exit={} output=ok fs_clean=1 reaped=1 leak=0",
+        s.exit_code
+    ))
+}
