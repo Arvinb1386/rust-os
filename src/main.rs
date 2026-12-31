@@ -73,6 +73,7 @@ mod virtio_bus;
 mod virtio_net;
 mod vmm;
 mod win32;
+mod window;
 mod win_abi;
 
 use core::panic::PanicInfo;
@@ -426,6 +427,7 @@ pub extern "C" fn _start() -> ! {
                 "user:sandbox" => setup_payload.user_sandbox = bytes,
                 "user:vault" => setup_payload.user_vault = bytes,
                 "user:sysfuzz" => setup_payload.user_sysfuzz = bytes,
+                "user:guihello" => setup_payload.user_guihello = bytes,
                 _ => {}
             }
         }

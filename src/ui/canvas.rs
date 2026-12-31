@@ -204,6 +204,31 @@ impl Canvas {
         }
     }
 
+    /// Copies a `w × h` pixel block (`0x00RRGGBB`, row-major) onto the canvas at
+    /// `(x, y)`, clipping silently to the canvas bounds (used for task windows).
+    pub fn blit_rgb(&mut self, x: i32, y: i32, w: i32, h: i32, src: &[u32]) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x0 = x.clamp(0, self.w as i32);
+        let y0 = y.clamp(0, self.h as i32);
+        let x1 = x.saturating_add(w).clamp(0, self.w as i32);
+        let y1 = y.saturating_add(h).clamp(0, self.h as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let src_row = ((py - y) as usize) * (w as usize);
+            let dst_row = (py as usize) * self.w;
+            for px in x0..x1 {
+                let si = src_row + (px - x) as usize;
+                if let Some(&p) = src.get(si) {
+                    self.pixels[dst_row + px as usize] = p;
+                }
+            }
+        }
+    }
+
     /// Applies a fast 2x-downsampled frosted blur to a bounded region for silky-smooth glassmorphism.
     pub fn blur_region(&mut self, x: i32, y: i32, w: i32, h: i32, _radius: usize) {
         let x0 = x.clamp(0, self.w as i32) as usize;

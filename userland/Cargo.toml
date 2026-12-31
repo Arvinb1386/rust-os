@@ -77,6 +77,10 @@ path = "src/bin/vault.rs"
 name = "sysfuzz"
 path = "src/bin/sysfuzz.rs"
 
+[[bin]]
+name = "guihello"
+path = "src/bin/guihello.rs"
+
 [profile.dev]
 panic = "abort"
 

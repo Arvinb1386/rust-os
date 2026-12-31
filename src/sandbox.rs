@@ -20,6 +20,7 @@
 //! | 8   | `win32`      | win32 syscalls (`0x1000+`)                                      |
 //! | 9   | `sysinfo`    | getticks, svc_register/update/list/control/poll                 |
 //! | 10  | `vault`      | vault_create/unlock/read/write/list/lock/delete                 |
+//! | 11  | `gui`        | win_create/win_surface/win_present/win_close/win_title/win_poll |
 //!
 //! Process-lifecycle syscalls (write to console, exit, yield, getpid, wait,
 //! try_wait, close, mmap, munmap, cap queries) are never filtered. Normal
@@ -48,12 +49,13 @@ pub const CAP_PROCESS_KILL: u32 = 1 << 7;
 pub const CAP_WIN32: u32 = 1 << 8;
 pub const CAP_SYSINFO: u32 = 1 << 9;
 pub const CAP_VAULT: u32 = 1 << 10;
-pub const CAP_ALL: u32 = (1 << 11) - 1;
+pub const CAP_GUI: u32 = 1 << 11;
+pub const CAP_ALL: u32 = (1 << 12) - 1;
 
 /// Returned by a filtered syscall: `u64::MAX - 2` (`-3`, `-EPERM`).
 pub const ERR_CAP_DENIED: u64 = u64::MAX - 2;
 
-pub const CAP_NAMES: [(u32, &str); 11] = [
+pub const CAP_NAMES: [(u32, &str); 12] = [
     (CAP_FS_READ, "fs-read"),
     (CAP_FS_WRITE, "fs-write"),
     (CAP_FS_DELETE, "fs-delete"),
@@ -65,6 +67,7 @@ pub const CAP_NAMES: [(u32, &str); 11] = [
     (CAP_WIN32, "win32"),
     (CAP_SYSINFO, "sysinfo"),
     (CAP_VAULT, "vault"),
+    (CAP_GUI, "gui"),
 ];
 
 const AUDIT_LIMIT: u32 = 16;
@@ -102,6 +105,8 @@ pub fn required_cap(number: u64, a0: u64, a2: u64) -> Option<u32> {
         | SYS_SERVICE_CONTROL | SYS_SERVICE_POLL => Some(CAP_SYSINFO),
         SYS_VAULT_CREATE | SYS_VAULT_UNLOCK | SYS_VAULT_READ | SYS_VAULT_WRITE | SYS_VAULT_LIST
         | SYS_VAULT_LOCK | SYS_VAULT_DELETE => Some(CAP_VAULT),
+        SYS_WIN_CREATE | SYS_WIN_SURFACE | SYS_WIN_PRESENT | SYS_WIN_CLOSE | SYS_WIN_TITLE
+        | SYS_WIN_POLL => Some(CAP_GUI),
         n if n >= SYS_WIN32_BASE => Some(CAP_WIN32),
         _ => None,
     }

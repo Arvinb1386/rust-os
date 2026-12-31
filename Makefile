@@ -14,7 +14,7 @@ OTA_MANIFEST  := https://raw.githubusercontent.com/Arvinb1386/rust-os/main/relea
 # .cargo/config.toml would otherwise leak -Tlinker-x86_64.ld into userland.
 USERLAND_DIR      := userland
 USERLAND_ELF_DIR  := $(USERLAND_DIR)/target/x86_64-unknown-none/release
-USERLAND_BINS     := sh hello echo cat ls crash rm cp touch init svc idle wget beep reg sandbox vault sysfuzz
+USERLAND_BINS     := sh hello echo cat ls crash rm cp touch init svc idle wget beep reg sandbox vault sysfuzz guihello
 PE_BINS           := pehello.exe regtest.exe
 USERLAND_RUSTFLAGS := -C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-z -C link-arg=max-page-size=0x1000
 

@@ -85,6 +85,12 @@ pub const SYS_VAULT_WRITE: u64 = 47;
 pub const SYS_VAULT_LIST: u64 = 48;
 pub const SYS_VAULT_LOCK: u64 = 49;
 pub const SYS_VAULT_DELETE: u64 = 50;
+pub const SYS_WIN_CREATE: u64 = 51;
+pub const SYS_WIN_SURFACE: u64 = 52;
+pub const SYS_WIN_PRESENT: u64 = 53;
+pub const SYS_WIN_CLOSE: u64 = 54;
+pub const SYS_WIN_TITLE: u64 = 55;
+pub const SYS_WIN_POLL: u64 = 56;
 
 /// Capability bits enforced by the kernel syscall dispatcher (`src/sandbox.rs`).
 pub const CAP_FS_READ: u32 = 1 << 0;
@@ -98,9 +104,10 @@ pub const CAP_PROCESS_KILL: u32 = 1 << 7;
 pub const CAP_WIN32: u32 = 1 << 8;
 pub const CAP_SYSINFO: u32 = 1 << 9;
 pub const CAP_VAULT: u32 = 1 << 10;
-pub const CAP_ALL: u32 = (1 << 11) - 1;
+pub const CAP_GUI: u32 = 1 << 11;
+pub const CAP_ALL: u32 = (1 << 12) - 1;
 
-pub const CAP_NAMES: [(u32, &str); 11] = [
+pub const CAP_NAMES: [(u32, &str); 12] = [
     (CAP_FS_READ, "fs-read"),
     (CAP_FS_WRITE, "fs-write"),
     (CAP_FS_DELETE, "fs-delete"),
@@ -112,6 +119,7 @@ pub const CAP_NAMES: [(u32, &str); 11] = [
     (CAP_WIN32, "win32"),
     (CAP_SYSINFO, "sysinfo"),
     (CAP_VAULT, "vault"),
+    (CAP_GUI, "gui"),
 ];
 
 /// Registry value types (Windows `REG_*` codes).
@@ -471,6 +479,7 @@ pub fn parse_caps(text: &str) -> core::result::Result<u32, ()> {
             "win32" => CAP_WIN32,
             "sysinfo" => CAP_SYSINFO,
             "vault" => CAP_VAULT,
+            "gui" | "window" | "windows" | "display" => CAP_GUI,
             _ => return Err(()),
         };
         mask |= bit;
@@ -1429,4 +1438,107 @@ pub unsafe extern "C" fn memcmp(a: *const core::ffi::c_void, b: *const core::ffi
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bcmp(a: *const core::ffi::c_void, b: *const core::ffi::c_void, n: usize) -> i32 {
     unsafe { memcmp(a, b, n) }
+}
+
+
+// --- Ring-3 window API -------------------------------------------------------
+
+/// Event kinds delivered by `win_poll` (see `WinEvent`).
+pub const WIN_EV_NONE: u32 = 0;
+pub const WIN_EV_MOUSE_MOVE: u32 = 1;
+pub const WIN_EV_MOUSE_DOWN: u32 = 2;
+pub const WIN_EV_MOUSE_UP: u32 = 3;
+pub const WIN_EV_KEY_DOWN: u32 = 4;
+pub const WIN_EV_KEY_UP: u32 = 5;
+pub const WIN_EV_CLOSE: u32 = 6;
+
+/// Mouse button bits in `WinEvent::buttons`.
+pub const WIN_BTN_LEFT: u32 = 1;
+
+/// Input event from a window's queue (24 bytes, little-endian).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WinEvent {
+    pub kind: u32,
+    pub buttons: u32,
+    pub x: i32,
+    pub y: i32,
+    pub key: u32,
+    pub pad: u32,
+}
+
+/// The shared pixel surface of a window: `width * height` `0x00RRGGBB` pixels
+/// mapped writable into the calling task.
+#[derive(Clone, Copy)]
+pub struct WinSurface {
+    pub ptr: *mut u32,
+    pub len: usize,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Creates a window `width x height` (content pixels) titled `title`. Returns
+/// the window id on success.
+pub fn win_create(title: &str, width: i32, height: i32) -> Result<u64> {
+    let r = unsafe {
+        syscall4(
+            SYS_WIN_CREATE,
+            title.as_ptr() as u64,
+            title.len() as u64,
+            width as u64,
+            height as u64,
+        )
+    };
+    if failed(r) { Err(SysError) } else { Ok(r) }
+}
+
+/// Looks up the shared pixel buffer mapped for `wid`.
+pub fn win_surface(wid: u64) -> Result<WinSurface> {
+    let mut info = [0u64; 4];
+    let r = unsafe {
+        syscall3(SYS_WIN_SURFACE, wid, info.as_mut_ptr() as u64, 0)
+    };
+    if failed(r) {
+        return Err(SysError);
+    }
+    Ok(WinSurface {
+        ptr: info[0] as *mut u32,
+        len: info[1] as usize,
+        width: info[2] as i32,
+        height: info[3] as i32,
+    })
+}
+
+/// Presents the window: marks it dirty so the compositor repaints it.
+pub fn win_present(wid: u64) -> Result<()> {
+    let r = unsafe { syscall3(SYS_WIN_PRESENT, wid, 0, 0) };
+    if failed(r) { Err(SysError) } else { Ok(()) }
+}
+
+/// Destroys `wid` and releases its surface.
+pub fn win_close(wid: u64) -> Result<()> {
+    let r = unsafe { syscall3(SYS_WIN_CLOSE, wid, 0, 0) };
+    if failed(r) { Err(SysError) } else { Ok(()) }
+}
+
+/// Changes the window title shown in the title bar.
+pub fn win_title(wid: u64, title: &str) -> Result<()> {
+    let r = unsafe {
+        syscall3(SYS_WIN_TITLE, wid, title.as_ptr() as u64, title.len() as u64)
+    };
+    if failed(r) { Err(SysError) } else { Ok(()) }
+}
+
+/// Drains queued input events for `wid` into `events`; returns the count (0
+/// when the queue is empty).
+pub fn win_poll(wid: u64, events: &mut [WinEvent]) -> Result<usize> {
+    let r = unsafe {
+        syscall3(
+            SYS_WIN_POLL,
+            wid,
+            events.as_mut_ptr() as u64,
+            events.len() as u64,
+        )
+    };
+    if failed(r) { Err(SysError) } else { Ok(r as usize) }
 }

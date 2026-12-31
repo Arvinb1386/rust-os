@@ -14,6 +14,7 @@
 
 use core::arch::asm;
 mod fuzz;
+mod gui_app;
 mod ipc_sec;
 mod mem_stress;
 mod pe;
@@ -1686,7 +1687,7 @@ fn sandbox_checks() -> Result<String, String> {
         "sandbox: probe net=denied code=err_cap_denied",
         "sandbox: probe caps-drop=ok",
         "sandbox: probe caps=0x1 [fs-read]", // caps unchanged after dropping an absent bit
-        "sandbox: caps=0x7ff [all]",         // normal (unsandboxed) task keeps all caps
+        "sandbox: caps=0xfff [all]",         // normal (unsandboxed) task keeps all caps
     ] {
         if !probe_lc.contains(needle) {
             return Err(format!(
@@ -1731,7 +1732,7 @@ fn sandbox_checks() -> Result<String, String> {
         return Err(format!("reason=sandbox-audit-count denials={}", denials));
     }
     Ok(format!(
-        "caps=11 permit=ok deny=fs-write+net code=ERR_CAP_DENIED probe=ok list=ok normal=ok audit_denied={} switches={}",
+        "caps=12 permit=ok deny=fs-write+net code=ERR_CAP_DENIED probe=ok list=ok normal=ok audit_denied={} switches={}",
         denials,
         task::switches()
     ))
@@ -2121,6 +2122,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     run_js_engine(&mut t);
     text_render::run_text_render(&mut t);
     ui_widgets::run_ui_widgets(&mut t);
+    gui_app::run_gui_app(&mut t);
 
     if let Some(lease) = run_dhcp(&mut t) {
         let target = cfg.ping_target.unwrap_or(lease.gateway);

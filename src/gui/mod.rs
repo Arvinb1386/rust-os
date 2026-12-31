@@ -274,6 +274,25 @@ fn bring_to_front(order: &mut [usize; WIN_COUNT], target: usize) {
     }
 }
 
+/// Maps a desktop key event to the code delivered to ring-3 windows.
+fn key_code(ev: &KeyEvent) -> Option<u32> {
+    Some(match ev {
+        KeyEvent::Char(c) => *c as u32,
+        KeyEvent::Enter => 13,
+        KeyEvent::Backspace => 8,
+        KeyEvent::Tab => 9,
+        KeyEvent::Esc => 27,
+        KeyEvent::Delete => 127,
+        KeyEvent::Up => 0x101,
+        KeyEvent::Down => 0x102,
+        KeyEvent::Left => 0x103,
+        KeyEvent::Right => 0x104,
+        KeyEvent::Home => 0x105,
+        KeyEvent::End => 0x106,
+        _ => return None,
+    })
+}
+
 /// Launches the pure-GUI Dark Clay + Glassmorphism desktop (runs forever).
 pub fn run(
     ramfs: &mut RamFs,
@@ -292,6 +311,7 @@ pub fn run(
     };
 
     mouse::set_bounds(sw, sh);
+    crate::window::set_screen(sw, sh);
     serial::_print(format_args!(
         "[ OK ] Direct-to-GUI {} desktop launched ({}x{})\n",
         version::VERSION_TAG,
@@ -575,10 +595,20 @@ pub fn run(
     ];
 
     loop {
+        if crate::window::take_dirty() {
+            dirty = true;
+        }
         let top_open = order.iter().rev().copied().find(|&id| windows[id].open);
 
         // 1. Keyboard routing (Editor, Calculator, Updater URL)
         while let Some(ev) = keyboard::pop_event() {
+            if crate::window::has_focus() {
+                if let Some(code) = key_code(&ev) {
+                    crate::window::dispatch_key(code, true);
+                }
+                dirty = true;
+                continue;
+            }
             match ev {
                 KeyEvent::Esc => {
                     if menu_open || ctx_menu.is_some() || global_sel.has_selection() {
@@ -737,12 +767,18 @@ pub fn run(
         let left_pressed = left_down && (prev_buttons & 1) == 0;
         let right_pressed = (m.buttons & 2) != 0 && (prev_buttons & 2) == 0;
 
+        let mut wm_redraw = false;
         if m.x != prev_mouse.x || m.y != prev_mouse.y {
             dirty = true;
             prev_mouse = m;
+            wm_redraw = true;
         }
+        if wm_redraw || crate::window::is_dragging() {
+            crate::window::dispatch_mouse_move(m.x, m.y);
+        }
+        let wm_hit = crate::window::topmost_at(m.x, m.y).is_some();
 
-        if right_pressed {
+        if right_pressed && !wm_hit {
             menu_open = false;
             let hit_idx = order.iter().rev().copied().find(|&id| windows[id].open && windows[id].in_bounds(m.x, m.y));
             if let Some(idx) = hit_idx {
@@ -755,7 +791,12 @@ pub fn run(
             dirty = true;
         }
 
-        if left_pressed {
+        if left_pressed && wm_hit {
+            crate::window::dispatch_mouse_down(m.x, m.y);
+            dirty = true;
+        }
+        if left_pressed && !wm_hit {
+            crate::window::clear_focus();
             let mut handled = false;
             if let Some((cx, cy, target_win)) = ctx_menu.take() {
                 let cw = 136;
@@ -1465,6 +1506,9 @@ pub fn run(
             }
         }
         if !left_down {
+            if (prev_buttons & 1) != 0 {
+                crate::window::dispatch_mouse_up(m.x, m.y);
+            }
             dragging = None;
             resizing = None;
             url_selecting = false;
@@ -2601,6 +2645,17 @@ pub fn run(
                     }
                     _ => {}
                 }
+            }
+
+            // --- Ring-3 task windows (kernel window manager) ---
+            for tw in crate::window::render_windows() {
+                let rect = Rect::new(tw.info.x, tw.info.y, tw.info.w, TITLEBAR_H + tw.info.h);
+                let active = tw.info.focused;
+                let base_alpha = settings.glass_alpha();
+                let win_alpha = if active { base_alpha } else { base_alpha.saturating_sub(24) };
+                draw_window_chrome(&mut comp, rect, &tw.info.title, active, win_alpha, 18);
+                comp.set_recording_text(false);
+                comp.blit_rgb(rect.x, rect.y + TITLEBAR_H, rect.w, tw.info.h, &tw.pixels);
             }
 
             // --- Centered Floating Glass-Clay Dock (system chrome: non-selectable) ---

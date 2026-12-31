@@ -161,3 +161,52 @@ pub fn is_current_mapped(addr: u64) -> bool {
             .unwrap_or(false)
     })
 }
+
+/// Maps kernel-owned surface frames into the calling task's user address space
+/// at its next mmap address (writable, non-executable) and returns the base VA.
+/// The frames stay owned by the caller (the window manager); this only wires
+/// them into the task's page tables.
+pub fn map_frames_current(frames: &[u64]) -> Option<u64> {
+    if frames.is_empty() {
+        return None;
+    }
+    let len = (frames.len() as u64).checked_mul(vmm::PAGE)?;
+    SCHED.with(|s| {
+        let t = s.current.and_then(|i| s.tasks[i].as_mut())?;
+        let base = t.mmap_cursor;
+        let end = base.checked_add(len)?;
+        if end > MMAP_LIMIT {
+            return None;
+        }
+        let flags = vmm::WRITABLE | vmm::NO_EXECUTE;
+        for (p, &frame) in frames.iter().enumerate() {
+            let va = base + (p as u64) * vmm::PAGE;
+            if t.space.translate(va).is_some() || t.space.map(va, frame, flags).is_err() {
+                for q in 0..p {
+                    let _ = t.space.unmap(base + (q as u64) * vmm::PAGE);
+                }
+                return None;
+            }
+        }
+        t.mmap_cursor = end;
+        Some(base)
+    })
+}
+
+/// Unmaps `count` pages starting at `va` from the calling task and frees the
+/// frames. Returns how many frames were released.
+pub fn unmap_frames_current(va: u64, count: usize) -> usize {
+    SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_ref()) else {
+            return 0;
+        };
+        let mut freed = 0usize;
+        for p in 0..count {
+            if let Ok(phys) = t.space.unmap(va + (p as u64) * vmm::PAGE) {
+                memory::free_frame(phys);
+                freed += 1;
+            }
+        }
+        freed
+    })
+}

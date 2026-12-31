@@ -129,6 +129,12 @@ pub const SYS_VAULT_WRITE: u64 = 47;
 pub const SYS_VAULT_LIST: u64 = 48;
 pub const SYS_VAULT_LOCK: u64 = 49;
 pub const SYS_VAULT_DELETE: u64 = 50;
+pub const SYS_WIN_CREATE: u64 = 51;
+pub const SYS_WIN_SURFACE: u64 = 52;
+pub const SYS_WIN_PRESENT: u64 = 53;
+pub const SYS_WIN_CLOSE: u64 = 54;
+pub const SYS_WIN_TITLE: u64 = 55;
+pub const SYS_WIN_POLL: u64 = 56;
 
 /// Wrong passphrase or tampered vault header/ciphertext (AEAD tag mismatch).
 pub const ERR_VAULT_AUTH: u64 = u64::MAX - 20;
@@ -399,6 +405,18 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         SYS_VAULT_LIST => sys_vault_list(a0, a1),
         SYS_VAULT_LOCK => vault_error(crate::disk_crypto::lock()),
         SYS_VAULT_DELETE => sys_vault_delete(a0, a1),
+        SYS_WIN_CREATE => match read_user_str(a0, a1, crate::window::MAX_TITLE_LEN) {
+            Ok(title) => crate::window::create_current(&title, a2 as u32, a3 as u32),
+            Err(_) => u64::MAX,
+        },
+        SYS_WIN_SURFACE => sys_win_surface(a0, a1),
+        SYS_WIN_PRESENT => bool_u64(crate::window::present(a0, task::current_id())),
+        SYS_WIN_CLOSE => bool_u64(crate::window::close_owned(a0, task::current_id())),
+        SYS_WIN_TITLE => match read_user_str(a1, a2, crate::window::MAX_TITLE_LEN) {
+            Ok(title) => bool_u64(crate::window::set_title(a0, task::current_id(), &title)),
+            Err(_) => u64::MAX,
+        },
+        SYS_WIN_POLL => crate::window::poll_current(a0, task::current_id(), a1, a2),
         n if n >= SYS_WIN32_BASE => {
             match crate::win32::api::dispatch((n - SYS_WIN32_BASE) as u32, frame) {
                 crate::win32::api::Win32Action::Exit(code) => {
@@ -677,6 +695,23 @@ fn sys_vault_list(buf: u64, cap: u64) -> u64 {
         return u64::MAX;
     }
     n as u64
+}
+
+fn bool_u64(ok: bool) -> u64 {
+    if ok { 0 } else { u64::MAX }
+}
+
+/// `win_surface`: copies `[ptr, byte_len, width, height]` into the user buffer.
+fn sys_win_surface(wid: u64, info_ptr: u64) -> u64 {
+    let Some((ptr, len, w, h)) = crate::window::surface_info(wid, task::current_id()) else {
+        return u64::MAX;
+    };
+    let mut raw = [0u8; 32];
+    raw[0..8].copy_from_slice(&ptr.to_le_bytes());
+    raw[8..16].copy_from_slice(&len.to_le_bytes());
+    raw[16..24].copy_from_slice(&(w as u64).to_le_bytes());
+    raw[24..32].copy_from_slice(&(h as u64).to_le_bytes());
+    if task::copy_to_current(info_ptr, &raw) { 0 } else { u64::MAX }
 }
 
 fn sys_vault_delete(name_ptr: u64, name_len: u64) -> u64 {
