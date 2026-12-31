@@ -1451,6 +1451,9 @@ pub const WIN_EV_MOUSE_UP: u32 = 3;
 pub const WIN_EV_KEY_DOWN: u32 = 4;
 pub const WIN_EV_KEY_UP: u32 = 5;
 pub const WIN_EV_CLOSE: u32 = 6;
+/// The window was resized (edge drag, maximize or restore): `x`/`y` hold the
+/// new content width/height and `key` is 1 when the window is maximized.
+pub const WIN_EV_RESIZE: u32 = 7;
 
 /// Mouse button bits in `WinEvent::buttons`.
 pub const WIN_BTN_LEFT: u32 = 1;
@@ -1467,8 +1470,18 @@ pub struct WinEvent {
     pub pad: u32,
 }
 
+impl WinEvent {
+    /// True when a `WIN_EV_RESIZE` event reports a maximized window.
+    pub fn maximized(&self) -> bool {
+        (self.key & 1) != 0
+    }
+}
+
 /// The shared pixel surface of a window: `width * height` `0x00RRGGBB` pixels
-/// mapped writable into the calling task.
+/// mapped writable into the calling task. It is the task's single back buffer:
+/// draw into it, then call [`win_present`] to publish the frame atomically.
+/// After a `WIN_EV_RESIZE` event the surface has moved (new pointer and size),
+/// so call `win_surface(wid)` again before painting.
 #[derive(Clone, Copy)]
 pub struct WinSurface {
     pub ptr: *mut u32,
@@ -1509,7 +1522,8 @@ pub fn win_surface(wid: u64) -> Result<WinSurface> {
     })
 }
 
-/// Presents the window: marks it dirty so the compositor repaints it.
+/// Presents the window: atomically copies the shared surface into the kernel's
+/// front buffer and marks the window dirty so the compositor repaints it.
 pub fn win_present(wid: u64) -> Result<()> {
     let r = unsafe { syscall3(SYS_WIN_PRESENT, wid, 0, 0) };
     if failed(r) { Err(SysError) } else { Ok(()) }

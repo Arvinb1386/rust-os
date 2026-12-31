@@ -9,22 +9,35 @@
 //! apps with the same glass/clay chrome, and routes mouse/keyboard input into
 //! each window's event queue (`SYS_WIN_POLL`).
 //!
+//! Windows can be moved (title-bar drag), resized (edge/corner drag with a
+//! minimum content size) and maximized/restored (maximize dot or double-click on
+//! the title bar). A size change reallocates the shared surface, remaps it into
+//! the owner task and queues an `EV_RESIZE` event carrying the new dimensions.
+//!
+//! Double buffering: the mapped surface is the task's single back buffer; the
+//! task paints into it and `SYS_WIN_PRESENT` copies it atomically into the
+//! kernel's front buffer, which is the only buffer the compositor blits. A
+//! compose therefore never sees a half-painted frame.
+//!
 //! This module owns:
 //! - the window table (title, content w/h, screen x/y, z-order, focus, visible
-//!   and dirty flags, user mapping, surface frames) and the event ring per window;
-//! - hit testing, dragging, focus/z-order and event synthesis for the compositor
-//!   (`dispatch_mouse_*`, `dispatch_key`) as well as the headless self-test;
+//!   and dirty flags, user mapping, surface frames, presented front buffer) and
+//!   the event ring per window;
+//! - hit testing, dragging, resizing, maximize/restore, focus/z-order and event
+//!   synthesis for the compositor (`dispatch_mouse_*`, `dispatch_key`) as well
+//!   as the headless self-test;
 //! - cleanup when a window is closed or its owning task exits.
 //!
 //! Event layout (`WinEvent`, 24 bytes, little-endian):
 //! ```text
 //! offset  size  field
 //!   0      4    kind    (0 none, 1 mouse move, 2 mouse down, 3 mouse up,
-//!                        4 key down, 5 key up, 6 close request)
+//!                        4 key down, 5 key up, 6 close request, 7 resize)
 //!   4      4    buttons (bit 0 left, bit 1 right, bit 2 middle)
-//!   8      4    x       content-relative x for mouse events
-//!  12      4    y       content-relative y for mouse events
-//!  16      4    key     unicode scalar for key events, button bit for mouse
+//!   8      4    x       content-relative x for mouse events; new width for resize
+//!  12      4    y       content-relative y for mouse events; new height for resize
+//!  16      4    key     unicode scalar for key events, button bit for mouse,
+//!                       1 when the resize made the window maximized else 0
 //!  20      4    pad     reserved, zero
 //! ```
 
@@ -41,12 +54,19 @@ use crate::vmm;
 pub const MAX_WINDOWS: usize = 8;
 pub const MAX_WINDOWS_PER_TASK: usize = 4;
 pub const MAX_TITLE_LEN: usize = 48;
-pub const MAX_WIN_W: u32 = 1024;
+pub const MAX_WIN_W: u32 = 1280;
 pub const MAX_WIN_H: u32 = 1024;
-/// Largest surface, in 4 KiB pages (1 MiB).
-pub const MAX_SURFACE_PAGES: usize = 256;
+/// Smallest content size a window can be resized to.
+pub const MIN_WIN_W: u32 = 160;
+pub const MIN_WIN_H: u32 = 120;
+/// Largest surface, in 4 KiB pages (4 MiB).
+pub const MAX_SURFACE_PAGES: usize = 1024;
 pub const EVENT_QUEUE_LEN: usize = 64;
 const FRAME_PIXELS: usize = 1024;
+/// Width of the edge/corner drag band, in pixels.
+const RESIZE_BORDER: i32 = 6;
+/// Two title-bar presses within this many timer ticks toggle maximize.
+const DOUBLE_CLICK_TICKS: u64 = 35;
 
 pub const EV_NONE: u32 = 0;
 pub const EV_MOUSE_MOVE: u32 = 1;
@@ -55,8 +75,14 @@ pub const EV_MOUSE_UP: u32 = 3;
 pub const EV_KEY_DOWN: u32 = 4;
 pub const EV_KEY_UP: u32 = 5;
 pub const EV_CLOSE: u32 = 6;
+pub const EV_RESIZE: u32 = 7;
 
 pub const BTN_LEFT: u32 = 1;
+
+const EDGE_LEFT: u32 = 1;
+const EDGE_RIGHT: u32 = 2;
+const EDGE_TOP: u32 = 4;
+const EDGE_BOTTOM: u32 = 8;
 
 /// Input event delivered to a ring-3 window (`SYS_WIN_POLL`).
 #[repr(C)]
@@ -126,8 +152,13 @@ struct Win {
     visible: bool,
     dirty: bool,
     focused: bool,
+    maximized: bool,
+    /// Rect `(x, y, w, h)` to restore when leaving the maximized state.
+    restore: Option<(i32, i32, i32, i32)>,
     user_va: u64,
     frames: Vec<u64>,
+    /// Presented snapshot the compositor blits (`w * h` pixels).
+    front: Vec<u32>,
     ev_head: usize,
     ev_len: usize,
     events: [WinEvent; EVENT_QUEUE_LEN],
@@ -198,6 +229,18 @@ impl Win {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Resize {
+    wid: u32,
+    edges: u32,
+    start_mx: i32,
+    start_my: i32,
+    start_x: i32,
+    start_y: i32,
+    start_w: i32,
+    start_h: i32,
+}
+
 struct Wm {
     windows: [Option<Win>; MAX_WINDOWS],
     next_wid: u32,
@@ -205,6 +248,8 @@ struct Wm {
     screen_w: i32,
     screen_h: i32,
     drag: Option<(u32, i32, i32)>,
+    resize: Option<Resize>,
+    last_title_press: Option<(u32, u64)>,
     capture: Option<u32>,
     wm_dirty: bool,
 }
@@ -218,6 +263,8 @@ impl Wm {
             screen_w: 1024,
             screen_h: 768,
             drag: None,
+            resize: None,
+            last_title_press: None,
             capture: None,
             wm_dirty: false,
         }
@@ -284,6 +331,12 @@ impl Wm {
             if matches!(self.drag, Some((d, _, _)) if d == w.wid) {
                 self.drag = None;
             }
+            if matches!(self.resize, Some(r) if r.wid == w.wid) {
+                self.resize = None;
+            }
+            if matches!(self.last_title_press, Some((t, _)) if t == w.wid) {
+                self.last_title_press = None;
+            }
             self.wm_dirty = true;
         }
         taken
@@ -292,12 +345,27 @@ impl Wm {
 
 static WM: IrqLock<Wm> = IrqLock::new(Wm::new());
 
-/// Records the screen size used to clamp dragged windows.
+/// Records the screen size used to clamp dragged, resized and maximized windows.
 pub fn set_screen(w: usize, h: usize) {
     WM.with(|wm| {
         wm.screen_w = w as i32;
         wm.screen_h = h as i32;
     });
+}
+
+
+/// Clamps a requested content size to the allowed range and the surface budget.
+fn clamp_size(w: i32, h: i32) -> (i32, i32) {
+    let sw = w.clamp(MIN_WIN_W as i32, MAX_WIN_W as i32);
+    let max_px = MAX_SURFACE_PAGES * FRAME_PIXELS;
+    let max_h = ((max_px / sw as usize).min(MAX_WIN_H as usize) as i32).max(MIN_WIN_H as i32);
+    let sh = h.clamp(MIN_WIN_H as i32, max_h);
+    (sw, sh)
+}
+
+/// Content size of a maximized window on the current screen.
+pub fn maximized_size() -> (i32, i32) {
+    WM.with(|wm| clamp_size(wm.screen_w, wm.screen_h - TITLEBAR_H))
 }
 
 /// Resizes the surface for `(w, h)` pixels, or `None` when the title or size is
@@ -374,8 +442,11 @@ pub fn create_current(title: &str, w: u32, h: u32) -> u64 {
             visible: true,
             dirty: true,
             focused: true,
+            maximized: false,
+            restore: None,
             user_va,
             frames,
+            front: alloc::vec![0u32; (w as usize) * (h as usize)],
             ev_head: 0,
             ev_len: 0,
             events: [WinEvent::EMPTY; EVENT_QUEUE_LEN],
@@ -401,21 +472,135 @@ pub fn surface_info(wid: u64, owner: u32) -> Option<(u64, u64, u32, u32)> {
     })
 }
 
-/// `SYS_WIN_PRESENT`: marks the window dirty so the compositor repaints it.
+/// `SYS_WIN_PRESENT`: snapshots the task's back buffer into the window's front
+/// buffer atomically (the compositor only ever blits that snapshot) and marks
+/// the window dirty so the desktop repaints it.
 pub fn present(wid: u64, owner: u32) -> bool {
     WM.with(|wm| {
         let Some(i) = wm.find_owned(wid as u32, owner) else {
             return false;
         };
-        if let Some(w) = wm.windows[i].as_mut() {
-            w.visible = true;
-            w.dirty = true;
-            wm.wm_dirty = true;
+        let Some(w) = wm.windows[i].as_mut() else {
+            return false;
+        };
+        w.front = w.copy_pixels();
+        w.visible = true;
+        w.dirty = true;
+        wm.wm_dirty = true;
+        true
+    })
+}
+
+/// Replaces a window's shared surface with a fresh `new_w x new_h` buffer mapped
+/// into the owner task and queues `EV_RESIZE` with the new dimensions. Runs
+/// outside the window-manager lock because it allocates frames and touches the
+/// task's page tables. Returns false (leaving the window untouched) on failure.
+fn reallocate_surface(wid: u32, new_w: i32, new_h: i32, maximized: bool) -> bool {
+    if new_w <= 0 || new_h <= 0 {
+        return false;
+    }
+    let Some(pages) = surface_pages(new_w as u32, new_h as u32) else {
+        return false;
+    };
+    let owner = WM.with(|wm| {
+        wm.find(wid)
+            .and_then(|i| wm.windows[i].as_ref())
+            .map(|w| w.owner)
+    });
+    let Some(owner) = owner else {
+        return false;
+    };
+    let hhdm = memory::hhdm_offset();
+    let mut frames: Vec<u64> = Vec::with_capacity(pages);
+    for _ in 0..pages {
+        let Some(f) = memory::alloc_frame() else {
+            for f in frames {
+                memory::free_frame(f);
+            }
+            return false;
+        };
+        unsafe {
+            ptr::write_bytes((hhdm + f) as *mut u8, 0, vmm::PAGE as usize);
+        }
+        frames.push(f);
+    }
+    let Some(new_va) = task::map_frames_for(owner, &frames) else {
+        for f in frames {
+            memory::free_frame(f);
+        }
+        return false;
+    };
+    let swapped = WM.with(|wm| {
+        let Some(i) = wm.find(wid) else {
+            return None;
+        };
+        let w = wm.windows[i].as_mut()?;
+        let old = (w.user_va, w.frames.len());
+        w.frames = frames;
+        w.user_va = new_va;
+        w.w = new_w;
+        w.h = new_h;
+        w.maximized = maximized;
+        w.front = alloc::vec![0u32; (new_w as usize) * (new_h as usize)];
+        w.dirty = true;
+        w.push_event(WinEvent {
+            kind: EV_RESIZE,
+            buttons: 0,
+            x: new_w,
+            y: new_h,
+            key: if maximized { 1 } else { 0 },
+            pad: 0,
+        });
+        wm.wm_dirty = true;
+        Some(old)
+    });
+    match swapped {
+        Some((old_va, old_pages)) => {
+            task::unmap_frames_for(owner, old_va, old_pages);
             true
-        } else {
+        }
+        None => {
+            task::unmap_frames_for(owner, new_va, pages);
             false
         }
-    })
+    }
+}
+
+/// Toggles the maximized state of a window: fills the screen (minus the title
+/// bar) or restores the previous rect.
+fn toggle_maximize(wid: u32) {
+    let cur = WM.with(|wm| {
+        let i = wm.find(wid)?;
+        let w = wm.windows[i].as_ref()?;
+        Some((w.x, w.y, w.w, w.h, w.maximized, w.restore))
+    });
+    let Some((cx, cy, cw, ch, is_max, restore)) = cur else {
+        return;
+    };
+    let (nx, ny, nw, nh, maximized) = if is_max {
+        let (rx, ry, rw, rh) = restore.unwrap_or((cx, cy, cw, ch));
+        (rx, ry, rw, rh, false)
+    } else {
+        let (mw, mh) = maximized_size();
+        (0, 0, mw, mh, true)
+    };
+    if !reallocate_surface(wid, nw, nh, maximized) {
+        return;
+    }
+    WM.with(|wm| {
+        if let Some(i) = wm.find(wid)
+            && let Some(w) = wm.windows[i].as_mut()
+        {
+            w.x = nx;
+            w.y = ny;
+            w.restore = if maximized {
+                Some((cx, cy, cw, ch))
+            } else {
+                None
+            };
+            wm.wm_dirty = true;
+        }
+    });
 }
 
 /// `SYS_WIN_TITLE`: replaces the window title.
@@ -526,6 +711,8 @@ pub fn reset() {
     close_all();
     WM.with(|wm| {
         wm.drag = None;
+        wm.resize = None;
+        wm.last_title_press = None;
         wm.capture = None;
         wm.wm_dirty = false;
     });
@@ -596,7 +783,8 @@ pub fn info(wid: u32) -> Option<WinInfo> {
     })
 }
 
-/// Reads one surface pixel of a window (kernel-side view of the shared buffer).
+/// Reads one surface pixel of a window (kernel-side view of the shared buffer
+/// the task paints into).
 pub fn pixel_of(wid: u32, x: i32, y: i32) -> Option<u32> {
     WM.with(|wm| {
         let i = wm.find(wid)?;
@@ -604,7 +792,20 @@ pub fn pixel_of(wid: u32, x: i32, y: i32) -> Option<u32> {
     })
 }
 
-/// Visible windows with a copy of their pixels, bottom-to-top, for compositing.
+/// Reads one pixel from the front buffer captured by the last `win_present`.
+pub fn presented_pixel_of(wid: u32, x: i32, y: i32) -> Option<u32> {
+    WM.with(|wm| {
+        let i = wm.find(wid)?;
+        let w = wm.windows[i].as_ref()?;
+        if x < 0 || y < 0 || x >= w.w || y >= w.h {
+            return None;
+        }
+        w.front.get((y as usize) * (w.w as usize) + x as usize).copied()
+    })
+}
+
+/// Visible windows with their presented (front) buffers, bottom-to-top, for
+/// compositing.
 pub fn render_windows() -> Vec<WinRender> {
     WM.with(|wm| {
         let mut order: Vec<usize> = (0..MAX_WINDOWS)
@@ -616,7 +817,7 @@ pub fn render_windows() -> Vec<WinRender> {
             if let Some(w) = wm.windows[i].as_ref() {
                 out.push(WinRender {
                     info: info_of(w),
-                    pixels: w.copy_pixels(),
+                    pixels: w.front.clone(),
                 });
             }
         }
@@ -656,17 +857,46 @@ pub fn topmost_at(mx: i32, my: i32) -> Option<WinInfo> {
 }
 
 pub fn is_dragging() -> bool {
-    WM.with(|wm| wm.drag.is_some())
+    WM.with(|wm| wm.drag.is_some() || wm.resize.is_some())
 }
 
 fn rel(w: &Win, mx: i32, my: i32) -> (i32, i32) {
     (mx - w.x, my - (w.y + TITLEBAR_H))
 }
 
+/// Which resize edges/corners the pointer is on, or 0 when it is not in the
+/// border band of the window.
+fn edge_flags(w: &Win, mx: i32, my: i32) -> u32 {
+    let left = w.x;
+    let right = w.x + w.w;
+    let top = w.y;
+    let bottom = w.y + TITLEBAR_H + w.h;
+    let mut flags = 0;
+    if my >= top && my < bottom {
+        if mx >= left && mx < left + RESIZE_BORDER {
+            flags |= EDGE_LEFT;
+        }
+        if mx < right && mx >= right - RESIZE_BORDER {
+            flags |= EDGE_RIGHT;
+        }
+    }
+    if mx >= left && mx < right {
+        if my >= top && my < top + RESIZE_BORDER {
+            flags |= EDGE_TOP;
+        }
+        if my < bottom && my >= bottom - RESIZE_BORDER {
+            flags |= EDGE_BOTTOM;
+        }
+    }
+    flags
+}
+
 /// Handles a left-button press at screen `(mx, my)`: focus + raise the hit window,
-/// start a title-bar drag, queue a close request on the close dot, or deliver a
-/// content click (`EV_MOUSE_DOWN`) to the window's event queue.
+/// then route the press to the close dot (`EV_CLOSE`), the maximize dot
+/// (maximize/restore), an edge/corner (resize drag), the title bar (drag or
+/// double-click maximize/restore) or the content (`EV_MOUSE_DOWN`).
 pub fn dispatch_mouse_down(mx: i32, my: i32) {
+    let mut toggle_wid: Option<u32> = None;
     WM.with(|wm| {
         let Some(i) = wm.topmost_at(mx, my) else {
             for w in wm.windows.iter_mut().flatten() {
@@ -678,14 +908,19 @@ pub fn dispatch_mouse_down(mx: i32, my: i32) {
         wm.raise(i);
         let wid = wm.windows[i].as_ref().map(|w| w.wid).unwrap_or(0);
         wm.focus_only(wid);
-        let (close_cx, close_cy, local) = {
+        let (close_cx, close_cy, max_cx, max_cy, local) = {
             let w = wm.windows[i].as_ref().expect("checked");
-            (w.x + w.w - 22, w.y + TITLEBAR_H / 2, rel(w, mx, my))
+            (
+                w.x + w.w - 22,
+                w.y + TITLEBAR_H / 2,
+                w.x + w.w - 46,
+                w.y + TITLEBAR_H / 2,
+                rel(w, mx, my),
+            )
         };
         let dx = mx - close_cx;
         let dy = my - close_cy;
-        let on_close = dx * dx + dy * dy <= 100;
-        if on_close {
+        if dx * dx + dy * dy <= 100 {
             if let Some(w) = wm.windows[i].as_mut() {
                 w.push_event(WinEvent {
                     kind: EV_CLOSE,
@@ -694,13 +929,54 @@ pub fn dispatch_mouse_down(mx: i32, my: i32) {
             }
             return;
         }
+        let mdx = mx - max_cx;
+        let mdy = my - max_cy;
+        if mdx * mdx + mdy * mdy <= 100 {
+            wm.last_title_press = None;
+            toggle_wid = Some(wid);
+            return;
+        }
+        let (maximized, edges) = {
+            let w = wm.windows[i].as_ref().expect("checked");
+            (w.maximized, edge_flags(w, mx, my))
+        };
+        if !maximized && edges != 0 {
+            if let Some(w) = wm.windows[i].as_ref() {
+                wm.resize = Some(Resize {
+                    wid,
+                    edges,
+                    start_mx: mx,
+                    start_my: my,
+                    start_x: w.x,
+                    start_y: w.y,
+                    start_w: w.w,
+                    start_h: w.h,
+                });
+            }
+            wm.drag = None;
+            wm.capture = None;
+            wm.last_title_press = None;
+            return;
+        }
         let (titlebar_bottom, win_x, win_y) = {
             let w = wm.windows[i].as_ref().expect("checked");
             (w.y + TITLEBAR_H, w.x, w.y)
         };
         if my < titlebar_bottom {
-            wm.drag = Some((wid, mx - win_x, my - win_y));
-            wm.wm_dirty = true;
+            let now = crate::interrupts::ticks();
+            let dbl = wm
+                .last_title_press
+                .is_some_and(|(lw, t)| lw == wid && now.saturating_sub(t) <= DOUBLE_CLICK_TICKS);
+            if dbl {
+                wm.last_title_press = None;
+                toggle_wid = Some(wid);
+                return;
+            }
+            wm.last_title_press = Some((wid, now));
+            if !maximized {
+                wm.drag = Some((wid, mx - win_x, my - win_y));
+                wm.wm_dirty = true;
+            }
             return;
         }
         wm.capture = Some(wid);
@@ -715,13 +991,16 @@ pub fn dispatch_mouse_down(mx: i32, my: i32) {
             });
         }
     });
+    if let Some(wid) = toggle_wid {
+        toggle_maximize(wid);
+    }
 }
 
-/// Handles a left-button release at screen `(mx, my)`: ends a drag, or delivers
-/// `EV_MOUSE_UP` to the window that received the press.
+/// Handles a left-button release at screen `(mx, my)`: ends a drag/resize, or
+/// delivers `EV_MOUSE_UP` to the window that received the press.
 pub fn dispatch_mouse_up(mx: i32, my: i32) {
     WM.with(|wm| {
-        if wm.drag.take().is_some() {
+        if wm.drag.take().is_some() || wm.resize.take().is_some() {
             wm.wm_dirty = true;
             return;
         }
@@ -744,10 +1023,74 @@ pub fn dispatch_mouse_up(mx: i32, my: i32) {
     });
 }
 
-/// Handles pointer motion at screen `(mx, my)`: drags the grabbed window or sends
-/// `EV_MOUSE_MOVE` to the captured/hovered window.
+/// Applies a resize-drag/restore rect: reallocates the surface when the content
+/// size changed and repositions the window.
+fn apply_resize_rect(wid: u32, nx: i32, ny: i32, nw: i32, nh: i32) {
+    if reallocate_surface(wid, nw, nh, false) {
+        WM.with(|wm| {
+            if let Some(i) = wm.find(wid)
+                && let Some(w) = wm.windows[i].as_mut()
+            {
+                w.x = nx;
+                w.y = ny;
+                wm.wm_dirty = true;
+            }
+        });
+    }
+}
+
+/// Handles pointer motion at screen `(mx, my)`: resizes the grabbed edge, drags
+/// the grabbed window or sends `EV_MOUSE_MOVE` to the captured/hovered window.
 pub fn dispatch_mouse_move(mx: i32, my: i32) {
+    let mut resize_to: Option<(u32, i32, i32, i32, i32)> = None;
     WM.with(|wm| {
+        if let Some(rs) = wm.resize {
+            let (screen_w, screen_h) = (wm.screen_w, wm.screen_h);
+            let Some(i) = wm.find(rs.wid) else {
+                return;
+            };
+            let Some(w) = wm.windows[i].as_ref() else {
+                return;
+            };
+            let dx = mx - rs.start_mx;
+            let dy = my - rs.start_my;
+            let mut nx = rs.start_x;
+            let mut ny = rs.start_y;
+            let mut nw = rs.start_w;
+            let mut nh = rs.start_h;
+            if rs.edges & EDGE_LEFT != 0 {
+                nx = rs.start_x + dx;
+                nw = rs.start_w - dx;
+                nw = nw.min(rs.start_x + rs.start_w);
+            }
+            if rs.edges & EDGE_RIGHT != 0 {
+                nw = rs.start_w + dx;
+                nw = nw.min(screen_w - rs.start_x);
+            }
+            if rs.edges & EDGE_TOP != 0 {
+                ny = rs.start_y + dy;
+                nh = rs.start_h - dy;
+                nh = nh.min(rs.start_y + rs.start_h);
+            }
+            if rs.edges & EDGE_BOTTOM != 0 {
+                nh = rs.start_h + dy;
+                nh = nh.min(screen_h - TITLEBAR_H - rs.start_y);
+            }
+            let (want_w, want_h) = (nw, nh);
+            let (cw, ch) = clamp_size(nw, nh);
+            if rs.edges & EDGE_LEFT != 0 && cw != want_w {
+                nx = rs.start_x + rs.start_w - cw;
+            }
+            if rs.edges & EDGE_TOP != 0 && ch != want_h {
+                ny = rs.start_y + rs.start_h - ch;
+            }
+            nx = nx.clamp(0, (screen_w - cw).max(0));
+            ny = ny.clamp(0, (screen_h - TITLEBAR_H - ch).max(0));
+            if cw != w.w || ch != w.h {
+                resize_to = Some((rs.wid, nx, ny, cw, ch));
+            }
+            return;
+        }
         if let Some((wid, ox, oy)) = wm.drag {
             let (screen_w, screen_h) = (wm.screen_w, wm.screen_h);
             let mut moved = false;
@@ -789,6 +1132,9 @@ pub fn dispatch_mouse_move(mx: i32, my: i32) {
             });
         }
     });
+    if let Some((wid, nx, ny, nw, nh)) = resize_to {
+        apply_resize_rect(wid, nx, ny, nw, nh);
+    }
 }
 
 impl Win {

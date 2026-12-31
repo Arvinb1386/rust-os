@@ -193,6 +193,58 @@ pub fn map_frames_current(frames: &[u64]) -> Option<u64> {
     })
 }
 
+/// Maps kernel-owned surface frames into task `pid`'s user address space at its
+/// next mmap address (writable, non-executable) and returns the base VA. Used by
+/// the window manager to hand a resized surface to a task other than the calling
+/// one.
+pub fn map_frames_for(pid: u32, frames: &[u64]) -> Option<u64> {
+    if frames.is_empty() || pid == 0 {
+        return None;
+    }
+    let len = (frames.len() as u64).checked_mul(vmm::PAGE)?;
+    SCHED.with(|s| {
+        let t = s.tasks.iter_mut().flatten().find(|t| t.id == pid)?;
+        let base = t.mmap_cursor;
+        let end = base.checked_add(len)?;
+        if end > MMAP_LIMIT {
+            return None;
+        }
+        let flags = vmm::WRITABLE | vmm::NO_EXECUTE;
+        for (p, &frame) in frames.iter().enumerate() {
+            let va = base + (p as u64) * vmm::PAGE;
+            if t.space.translate(va).is_some() || t.space.map(va, frame, flags).is_err() {
+                for q in 0..p {
+                    let _ = t.space.unmap(base + (q as u64) * vmm::PAGE);
+                }
+                return None;
+            }
+        }
+        t.mmap_cursor = end;
+        Some(base)
+    })
+}
+
+/// Unmaps `count` pages starting at `va` from task `pid` and frees the frames.
+/// Returns how many frames were released.
+pub fn unmap_frames_for(pid: u32, va: u64, count: usize) -> usize {
+    if pid == 0 {
+        return 0;
+    }
+    SCHED.with(|s| {
+        let Some(t) = s.tasks.iter().flatten().find(|t| t.id == pid) else {
+            return 0;
+        };
+        let mut freed = 0usize;
+        for p in 0..count {
+            if let Ok(phys) = t.space.unmap(va + (p as u64) * vmm::PAGE) {
+                memory::free_frame(phys);
+                freed += 1;
+            }
+        }
+        freed
+    })
+}
+
 /// Unmaps `count` pages starting at `va` from the calling task and frees the
 /// frames. Returns how many frames were released.
 pub fn unmap_frames_current(va: u64, count: usize) -> usize {

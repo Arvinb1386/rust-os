@@ -9,8 +9,9 @@ use user::*;
 ///
 /// Opens a 320x200 window, paints a small interactive panel into the shared
 /// pixel surface and reacts to input events delivered by the kernel window
-/// manager: clicking the button increments a counter, key presses are shown, and
-/// the window manager's close button ends the program (the kernel cleans up the
+/// manager: clicking the button increments a counter, key presses are shown,
+/// resizing/maximizing re-fetches the surface and relayouts the panel, and the
+/// window manager's close button ends the program (the kernel cleans up the
 /// window when the task exits).
 
 const WIN_W: i32 = 320;
@@ -129,25 +130,52 @@ fn glyph(ch: u8) -> [u8; 5] {
     }
 }
 
+fn button_w(win_w: i32) -> i32 {
+    BTN_W.min(win_w - BTN_X - 12).max(64)
+}
+
 fn paint(p: &mut Painter, clicks: u32, last_key: u8, hover: bool) {
-    p.rect(0, 0, WIN_W, WIN_H, BG);
-    p.rect(0, 0, WIN_W, 22, BAND);
+    let (w, h) = (p.w, p.h);
+    p.rect(0, 0, w, h, BG);
+    p.rect(0, 0, w, 22, BAND);
     p.text(8, 5, "GUI HELLO", 2, TEXT);
-    p.text(12, 32, "CLICKS:", 2, DIM);
-    p.text(96, 32, &num_text(clicks), 2, ACCENT);
+    let dims = size_text(w, h);
+    let dims_w = dims.len() as i32 * 8;
+    if w >= 8 + dims_w + 8 + 9 * 8 + 16 {
+        p.text(w - dims_w - 8, 5, &dims, 2, DIM);
+    }
+    if h >= 52 {
+        p.text(12, 32, "CLICKS:", 2, DIM);
+        p.text(96, 32, &num_text(clicks), 2, ACCENT);
+    }
 
-    let btn_color = if hover { BTN_HOVER } else { BTN };
-    p.rect(BTN_X, BTN_Y, BTN_W, BTN_H, btn_color);
-    p.frame(BTN_X, BTN_Y, BTN_W, BTN_H, BTN_EDGE);
-    p.text(BTN_X + 18, BTN_Y + 15, "CLICK ME", 2, TEXT);
+    if h >= BTN_Y + BTN_H + 4 {
+        let bw = button_w(w);
+        let btn_color = if hover { BTN_HOVER } else { BTN };
+        p.rect(BTN_X, BTN_Y, bw, BTN_H, btn_color);
+        p.frame(BTN_X, BTN_Y, bw, BTN_H, BTN_EDGE);
+        let label = if bw >= 128 { "CLICK ME" } else { "CLICK" };
+        p.text(BTN_X + 18, BTN_Y + 15, label, 2, TEXT);
+    }
 
-    p.text(12, 124, "KEY:", 2, DIM);
-    let key_label = key_text(last_key);
-    p.text(64, 124, &key_label, 2, TEXT);
-    p.rect(104, 120, 28, 28, BAND);
-    p.frame(104, 120, 28, 28, BTN_EDGE);
+    if h >= 152 {
+        p.text(12, 124, "KEY:", 2, DIM);
+        let key_label = key_text(last_key);
+        p.text(64, 124, &key_label, 2, TEXT);
+        p.rect(104, 120, 28, 28, BAND);
+        p.frame(104, 120, 28, 28, BTN_EDGE);
+    }
 
-    p.text(12, 176, "CLOSE THE WINDOW TO EXIT", 1, DIM);
+    if h >= 184 {
+        p.text(12, h - 24, "CLOSE THE WINDOW TO EXIT", 1, DIM);
+    }
+}
+
+fn size_text(w: i32, h: i32) -> alloc::string::String {
+    use core::fmt::Write;
+    let mut s = alloc::string::String::new();
+    let _ = write!(s, "{}X{}", w, h);
+    s
 }
 
 fn num_text(n: u32) -> alloc::string::String {
@@ -217,11 +245,12 @@ pub extern "C" fn user_main(_argc: i64, _argv: *const *const u8) -> i64 {
         };
         let mut changed = false;
         for ev in &events[..n] {
+            let bw = button_w(painter.w);
+            let on_button = ev.x >= BTN_X && ev.x < BTN_X + bw && ev.y >= BTN_Y && ev.y < BTN_Y + BTN_H;
             match ev.kind {
                 WIN_EV_MOUSE_MOVE => {
-                    let now_hover = ev.x >= BTN_X && ev.x < BTN_X + BTN_W && ev.y >= BTN_Y && ev.y < BTN_Y + BTN_H;
-                    if now_hover != hover {
-                        hover = now_hover;
+                    if on_button != hover {
+                        hover = on_button;
                         changed = true;
                     }
                 }
@@ -232,7 +261,7 @@ pub extern "C" fn user_main(_argc: i64, _argv: *const *const u8) -> i64 {
                     }
                 }
                 WIN_EV_MOUSE_DOWN => {
-                    if ev.x >= BTN_X && ev.x < BTN_X + BTN_W && ev.y >= BTN_Y && ev.y < BTN_Y + BTN_H {
+                    if on_button {
                         clicks += 1;
                         fprint(1, format_args!("guihello: click={}\n", clicks));
                         if !titled {
@@ -246,6 +275,32 @@ pub extern "C" fn user_main(_argc: i64, _argv: *const *const u8) -> i64 {
                     last_key = ev.key as u8;
                     fprint(1, format_args!("guihello: key={}\n", ev.key));
                     changed = true;
+                }
+                WIN_EV_RESIZE => {
+                    match win_surface(wid) {
+                        Ok(s) => {
+                            painter = Painter {
+                                pixels: s.ptr,
+                                w: s.width,
+                                h: s.height,
+                            };
+                            fprint(
+                                1,
+                                format_args!(
+                                    "guihello: resize={}x{} max={}\n",
+                                    s.width,
+                                    s.height,
+                                    if ev.maximized() { 1 } else { 0 }
+                                ),
+                            );
+                            hover = false;
+                            changed = true;
+                        }
+                        Err(_) => {
+                            print("guihello: win_surface failed after resize\n");
+                            return 1;
+                        }
+                    }
                 }
                 WIN_EV_CLOSE => {
                     print("guihello: closing\n");

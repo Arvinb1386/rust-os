@@ -17,10 +17,11 @@ A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust
 5. [Running in Oracle VirtualBox](#running-in-oracle-virtualbox)
 6. [Using the Desktop & Built-in Apps](#using-the-desktop--built-in-apps)
 7. [UI Library (`src/ui/`)](#ui-library-srcui)
-8. [Direct GitHub HTTPS OTA Updates & Local Test Server](#direct-github-https-ota-updates--local-test-server)
-9. [Versioning Rules](#versioning-rules)
-10. [Troubleshooting](#troubleshooting)
-11. [Known Limitations & Roadmap](#known-limitations--roadmap)
+8. [Ring-3 GUI Apps](#ring-3-gui-apps)
+9. [Direct GitHub HTTPS OTA Updates & Local Test Server](#direct-github-https-ota-updates--local-test-server)
+10. [Versioning Rules](#versioning-rules)
+11. [Troubleshooting](#troubleshooting)
+12. [Known Limitations & Roadmap](#known-limitations--roadmap)
 
 ---
 
@@ -315,6 +316,51 @@ Button::new(Rect::new(16, 16, 96, 28), "Open")
 ```
 
 The module docs (`src/ui/mod.rs`) describe each layer, and the headless self-test `SMOKE: ui_widgets` validates the pure layout/hit-test helpers plus an off-screen render of every widget.
+
+---
+
+## Ring-3 GUI Apps
+
+Ring-3 tasks with the `gui` capability can open real on-screen windows managed by the kernel window manager (`src/window.rs`). Each window owns a page-backed shared pixel surface mapped into the task; the desktop compositor draws visible task windows with the same glass/clay chrome as the built-in apps (above built-in apps, below the dock), and mouse/keyboard input is delivered per window as events.
+
+- **Capability:** every window syscall requires `CAP_GUI` (`1 << 11`, spelled `gui`/`window`/`display` in `parse_caps`). A task without it gets `ERR_CAP_DENIED`.
+- **Syscalls** (numbers follow the vault block, see `src/syscall.rs`):
+
+| # | name | signature | description |
+|---|---|---|---|
+| 51 | `win_create` | `(title_ptr, title_len, w, h) -> wid \| u64::MAX` | Creates an `w x h` content window, allocates + maps its surface and focuses it. Limits: title ≤ 48 B, content 8..=1280 × 8..=1024, surface ≤ 4 MiB. |
+| 52 | `win_surface` | `(wid, info_ptr) -> 0 \| u64::MAX` | Writes 4 LE u64s `[ptr, byte_len, width, height]` for the window's back buffer. |
+| 53 | `win_present` | `(wid) -> 0 \| u64::MAX` | Atomically copies the back buffer into the kernel's front buffer and schedules a repaint. |
+| 54 | `win_close` | `(wid) -> 0 \| u64::MAX` | Destroys the window, unmaps and frees its surface. |
+| 55 | `win_title` | `(wid, title_ptr, title_len) -> 0 \| u64::MAX` | Replaces the title-bar text (≤ 48 B). |
+| 56 | `win_poll` | `(wid, events_ptr, max) -> count \| u64::MAX` | Drains up to `max` (≤ 64) queued events; `0` means the queue is empty. |
+
+- **Window management (kernel side):** drag the title bar to move; drag an edge or corner (6 px band) to resize (minimum content size 160×120, clamped to the screen and the surface budget); click the maximize dot or double-click the title bar to maximize/restore (maximize fills the screen minus the title bar); click the close dot to queue `EV_CLOSE`. Closing the task — or a crash — tears its windows down automatically.
+- **Resize notification:** a size change (edge drag, maximize, restore) allocates a new surface, remaps it into the task and queues an `EV_RESIZE` event with the new width/height and a maximized flag. The old mapping is unmapped and freed, so the app must call `win_surface` again after `EV_RESIZE` before painting.
+- **Double buffering:** the surface returned by `win_surface` is the task's single **back buffer**. `win_present` snapshots it into the kernel's **front buffer**, which is the only buffer the compositor blits — so a compose never shows a partially drawn frame (one app buffer plus one kernel-presented copy).
+
+### `WinEvent` layout
+
+`win_poll` returns 24-byte, little-endian events (identical in kernel `window::WinEvent` and userland `user::WinEvent`):
+
+| offset | size | field | meaning |
+|---|---|---|---|
+| 0 | 4 | `kind` | 0 none, 1 mouse move, 2 mouse down, 3 mouse up, 4 key down, 5 key up, 6 close request, 7 resize |
+| 4 | 4 | `buttons` | mouse buttons held: bit 0 left, bit 1 right, bit 2 middle |
+| 8 | 4 | `x` | content-relative x for mouse events; new width for `EV_RESIZE` |
+| 12 | 4 | `y` | content-relative y for mouse events; new height for `EV_RESIZE` |
+| 16 | 4 | `key` | unicode scalar for key events, button bit for mouse, `1` when a resize made the window maximized else `0` |
+| 20 | 4 | `pad` | reserved, 0 |
+
+Content coordinates are relative to the content origin `(win.x, win.y + TITLEBAR_H)` (`TITLEBAR_H = 38`). A mouse press in the content is followed by moves and the release on the same window (pointer capture); title-bar presses, edge drags and the control dots are handled by the window manager only. Key events go to the focused window.
+
+### Userland API and `/bin/guihello`
+
+The `user` crate wraps the syscalls: `win_create(title, w, h) -> Result<u64>`, `win_surface(wid) -> Result<WinSurface{ptr, len, width, height}>`, `win_present(wid)`, `win_close(wid)`, `win_title(wid, title)`, `win_poll(wid, &mut [WinEvent])`, plus `WinEvent` (`maximized()`), `WIN_EV_*`, `WIN_BTN_LEFT` and `CAP_GUI`.
+
+`/bin/guihello` (`userland/src/bin/guihello.rs`) is the reference app: a 320×200 window with a click counter, hover button, last-key display, size readout and close-on-dot exit. On `WIN_EV_RESIZE` it re-fetches the surface with `win_surface` and repaints its layout at the new size; it logs `guihello: ready/click=N/key=K/resize=WxH max=M/closing` to the console. Add `guihello /bin/guihello` to `/etc/services` to start it at boot.
+
+The headless self-test `SMOKE: gui_app` (`src/selftest/gui_app.rs`) covers create/surface/title, synthetic click and key delivery, a corner-drag resize (384×240: new surface size and repaint), maximize/restore (screen-clamped size and restored rect), close/cleanup on task exit and the `CAP_GUI` denial.
 
 ---
 
