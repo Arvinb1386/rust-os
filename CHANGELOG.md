@@ -3,6 +3,26 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.40.0] - 2026-12-31
+### Added
+- **Userland system library and new tools (`userland/src/lib.rs`, `userland/src/bin/{rm,cp,touch,sh}.rs`, `userland/Cargo.toml`, `src/installer.rs`):**
+  - `userland/src/lib.rs` grows a system library (syscall wrappers, mmap-backed allocator heap, file and directory helpers) shared by every userland binary.
+  - New `/bin/rm`, `/bin/cp` and `/bin/touch` tools, bundled in the Setup ISO and installed onto the FAT32 volume.
+  - `sh` supports single/double quoting, `>` / `>>` redirection and `<` input redirection.
+- **Local Windows ISO/smoke tooling (`scripts/build_iso.py`, `scripts/smoke_test.py`, `README.md`):**
+  - `build_iso.py` assembles the Limine hybrid ISO on Windows without make.
+  - `smoke_test.py` boots it in QEMU under UEFI or BIOS, builds the FAT32 smoke disk and checks the `SMOKE:` serial markers, with `--skip-build` to reuse an existing `build/iso_root`.
+- **Ring-3 init process and service manager (`userland/src/bin/{init,svc,idle}.rs`, `src/service.rs`, `src/syscall.rs`, `src/task/mod.rs`, `src/selftest/mod.rs`, `src/main.rs`, `src/installer.rs`):**
+  - `/bin/init` runs as the first user process, reads `/etc/services` (`name path [args...]`, `#` comments, built-in `idle /bin/idle` default), spawns services as children and restarts exited or faulting ones with exponential backoff (20/40/80 ticks, capped at 3 restarts).
+  - New kernel service registry with syscalls `svc_register`, `svc_update`, `svc_list`, `svc_control`, `svc_poll`, `kill` and `try_wait`.
+  - `/bin/svc` lists services and sends start/stop/restart requests; `/bin/idle` is the default keep-alive service.
+- **Persian/Arabic shaped glyphs and RTL BiDi GUI rendering (`src/font.rs`, `src/text_bidi.rs`, `src/gui/widgets.rs`, `src/gui/mod.rs`, `scripts/gen_arabic_font.py`, `src/selftest/text_render.rs`):**
+  - Arabic/Persian Presentation Forms-B glyphs generated into the bitmap font by `scripts/gen_arabic_font.py`.
+  - RTL shaping and visual-order BiDi reordering now render in the GUI text paths, verified by the `SMOKE: text_render PASS` self-test.
+- **Public documented UI library (`src/ui/`):**
+  - The GUI toolkit moved from `src/gui/` into a documented library: `ui::canvas::Canvas`, `ui::theme` palette tokens, `ui::widgets` (button, toggle, list row, text field, glass panel, window chrome), `ui::geometry`, `ui::TextField`, `ui::motion` and `ui::selection`.
+  - The GUI and Settings app now build on the shared widgets and chrome geometry; verified by the `SMOKE: ui_widgets PASS` self-test.
+
 ## [0.39.0] - 2026-12-29
 ### Added
 - **Unified Driver Registry (`src/driver.rs`):** `DriverKind`, `DriverEntry`, `register`, `list`, `count` backed by `spin::Mutex`.
