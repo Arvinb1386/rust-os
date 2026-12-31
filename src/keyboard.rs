@@ -131,7 +131,17 @@ fn push_event(event: KeyEvent) {
     }
 }
 
+/// Enqueues an event coming from a non-PS/2 input device (USB HID keyboard).
+pub(crate) fn push_external_event(event: KeyEvent) {
+    KEY_PRESS_COUNT.fetch_add(1, Ordering::Relaxed);
+    push_event(event);
+}
+
 pub fn pop_event() -> Option<KeyEvent> {
+    let tail = TAIL.load(Ordering::Relaxed);
+    if tail == HEAD.load(Ordering::Acquire) {
+        crate::xhci::poll_keyboard();
+    }
     let tail = TAIL.load(Ordering::Relaxed);
     if tail == HEAD.load(Ordering::Acquire) {
         return None;

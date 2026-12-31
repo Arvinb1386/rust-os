@@ -1574,6 +1574,44 @@ fn run_audio(t: &mut Tally) {
     );
 }
 
+fn run_xhci(t: &mut Tally) {
+    let Some(s) = crate::xhci::summary() else {
+        t.fail("xhci", "reason=controller-not-found");
+        return;
+    };
+    let devs = crate::xhci::devices();
+    let kbd = devs.iter().find(|d| d.is_hid_keyboard);
+    match kbd {
+        Some(d) if s.connected_ports > 0 && s.max_ports > 0 => t.pass(
+            "xhci",
+            &format!(
+                "ports={} connected={} devices={} kbd={:04x}:{:04x} speed={} slot={} port={}",
+                s.max_ports,
+                s.connected_ports,
+                devs.len(),
+                d.vendor_id,
+                d.product_id,
+                d.speed,
+                d.slot,
+                d.port
+            ),
+        ),
+        Some(d) => t.fail(
+            "xhci",
+            &format!("reason=no-ports ports={} kbd={:04x}:{:04x}", s.max_ports, d.vendor_id, d.product_id),
+        ),
+        None => t.fail(
+            "xhci",
+            &format!(
+                "reason=keyboard-not-enumerated ports={} connected={} devices={}",
+                s.max_ports,
+                s.connected_ports,
+                devs.len()
+            ),
+        ),
+    }
+}
+
 /// Runs the smoke-test sequence and shuts the machine down; never returns.
 fn run_power(t: &mut Tally) {
     let Some(info) = crate::power::info() else {
@@ -1631,6 +1669,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     ipc_sec::run_ipc_sec(&mut t);
     run_audio(&mut t);
     storage::run_storage(&mut t);
+    run_xhci(&mut t);
     run_power(&mut t);
     pe::run_pe(&mut t);
     win_abi::run_win_abi(&mut t);

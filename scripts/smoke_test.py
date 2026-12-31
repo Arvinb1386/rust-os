@@ -336,6 +336,9 @@ def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: P
         "-device", f"{NIC_DEVICES[args.nic]},netdev=net0",
         # Intel 82801AA AC'97 audio controller (PCI 8086:2415) for the audio self-test.
         "-device", "AC97",
+        # USB xHCI controller with a HID boot keyboard for the xHCI self-test.
+        "-device", "qemu-xhci",
+        "-device", "usb-kbd",
     ]
     kvm = Path("/dev/kvm")
     if kvm.exists() and os.access(kvm, os.W_OK):

@@ -35,6 +35,7 @@ mod mouse;
 mod net;
 mod nic;
 mod nvme;
+mod xhci;
 mod objects;
 mod pci;
 mod pcnet;
@@ -256,6 +257,24 @@ pub extern "C" fn _start() -> ! {
     // Auto-detect any supported Ethernet NIC across all PCI buses and acquire DHCP.
     let virtio_count = virtio_bus::init();
     let nvme_count = nvme::init(hhdm_offset);
+    let xhci_devices = xhci::init(hhdm_offset);
+    if let Some(x) = xhci::summary() {
+        serial::_print(format_args!(
+            "[ OK ] xHCI: {:04x}:{:04x} at PCI {:02x}:{:02x} bar0={:#x} ports={} connected={} devices={} (kbd={})\n",
+            x.vendor_id,
+            x.device_id,
+            x.bus,
+            x.pci_slot,
+            x.bar0_phys,
+            x.max_ports,
+            x.connected_ports,
+            x.devices,
+            x.hid_keyboards
+        ));
+    } else {
+        serial::_print(format_args!("[WARN] No xHCI controller detected.\n"));
+    }
+    let _ = xhci_devices;
     let audio_info = ac97::init();
     if let Some(a) = audio_info {
         serial::_print(format_args!(
