@@ -34,6 +34,8 @@ KERNEL_ELF = ROOT / "target" / "x86_64-unknown-none" / "release" / "kernel"
 USERLAND_DIR = ROOT / "userland"
 USERLAND_ELF_DIR = USERLAND_DIR / "target" / "x86_64-unknown-none" / "release"
 USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget", "beep", "reg"]
+PE_BINS = ["pehello.exe", "regtest.exe"]
+MODULE_BINS = USERLAND_BINS + PE_BINS
 USERLAND_RUSTFLAGS = (
     "-C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib "
     "-C link-arg=-z -C link-arg=max-page-size=0x1000"
@@ -56,7 +58,7 @@ LIMINE_CONF = """timeout: 0
     module_string: limine-hdd-boot.bin
 """ + "".join(
     f"    module_path: boot():/boot/bin/{b}\n    module_string: user:{b}\n"
-    for b in USERLAND_BINS
+    for b in MODULE_BINS
 )
 
 IS_WINDOWS = os.name == "nt"
