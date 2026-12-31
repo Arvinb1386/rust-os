@@ -67,6 +67,8 @@ pub const SYS_RECV: u64 = 29;
 pub const SYS_SENDTO: u64 = 30;
 pub const SYS_RECVFROM: u64 = 31;
 pub const SYS_SHUTDOWN: u64 = 32;
+pub const SYS_AUDIO_TONE: u64 = 33;
+pub const SYS_AUDIO_PCM: u64 = 34;
 
 /// Socket address families and types understood by the `socket` syscall.
 pub const AF_INET: u64 = 2;
@@ -90,6 +92,22 @@ pub const SVC_CTRL_RESTART: u64 = 3;
 
 /// `try_wait` return value: the child is still running.
 pub const WAIT_STILL_RUNNING: u64 = u64::MAX - 1;
+
+/// Plays a sine tone of `freq_hz` for `duration_ms` on the system audio device
+/// (AC'97). Blocks until playback finishes; returns `Err` when no audio device is
+/// available.
+pub fn play_tone(freq_hz: u32, duration_ms: u32) -> Result<()> {
+    let r = unsafe { syscall4(SYS_AUDIO_TONE, freq_hz as u64, duration_ms as u64, 0, 0) };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
+
+/// Plays mono 16-bit PCM samples at 48 kHz (duplicated to both stereo channels).
+pub fn play_pcm(samples: &[i16]) -> Result<()> {
+    let r = unsafe {
+        syscall4(SYS_AUDIO_PCM, samples.as_ptr() as u64, samples.len() as u64, 0, 0)
+    };
+    if r == ERR { Err(SysError) } else { Ok(()) }
+}
 
 // --- Open and mapping flags --------------------------------------------------
 

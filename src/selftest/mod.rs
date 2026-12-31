@@ -1515,6 +1515,65 @@ fn run_socket_r3(t: &mut Tally, url: &str) {
     }
 }
 
+fn run_audio(t: &mut Tally) {
+    let Some(info) = crate::ac97::info() else {
+        t.fail("audio", "reason=controller-not-found");
+        return;
+    };
+    let ids = format!(
+        "pci={:02x}:{:02x} dev={:04x}:{:04x} nam={:#x} nabm={:#x} codec={:#06x} ext={:#06x} rate={}",
+        info.pci_bus,
+        info.pci_slot,
+        info.vendor_id,
+        info.device_id,
+        info.nam_base,
+        info.nabm_base,
+        info.codec_id,
+        info.ext_id,
+        info.sample_rate
+    );
+    if !info.codec_ready {
+        t.fail("audio", &format!("reason=codec-not-ready {}", ids));
+        return;
+    }
+    let ok = crate::ac97::play_tone(440, 80);
+    let Some(s) = crate::ac97::last_stats() else {
+        t.fail("audio", "reason=no-playback-stats");
+        return;
+    };
+    if !(ok && s.completed && s.samples > 0 && s.civ == s.lvi) {
+        t.fail(
+            "audio",
+            &format!(
+                "reason=playback-incomplete {} samples={} entries={} lvi={} civ={} sr={:#04x} ms={}",
+                ids, s.samples, s.entries, s.lvi, s.civ, s.status, s.elapsed_ms
+            ),
+        );
+        return;
+    }
+    let mut beep = "skip";
+    if program::has_boot_volume() {
+        match run_sh("/bin/beep 440 40", TIMER_HZ * 10) {
+            Ok(text) if text.contains("beep: 440 Hz for 40 ms") => beep = "ok",
+            Ok(text) => {
+                t.fail("audio", &format!("reason=beep-output output={}", one_line(&text)));
+                return;
+            }
+            Err(e) => {
+                t.fail("audio", &format!("reason=beep-run {}", one_line(&e)));
+                return;
+            }
+        }
+    }
+    t.pass(
+        "audio",
+        &format!(
+            "{} samples={} entries={} lvi={} civ={} sr={:#04x} ms={} beep={}",
+            ids, s.samples, s.entries, s.lvi, s.civ, s.status, s.elapsed_ms, beep
+        ),
+    );
+}
+
 /// Runs the smoke-test sequence and shuts the machine down; never returns.
 fn run_power(t: &mut Tally) {
     let Some(info) = crate::power::info() else {
@@ -1570,6 +1629,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     mem_stress::run_mem_stress(&mut t);
     sync_smp::run_sync_smp(&mut t);
     ipc_sec::run_ipc_sec(&mut t);
+    run_audio(&mut t);
     storage::run_storage(&mut t);
     run_power(&mut t);
     pe::run_pe(&mut t);

@@ -12,6 +12,7 @@ pub enum DriverKind {
     Network,
     Display,
     Input,
+    Audio,
 }
 
 #[derive(Clone, Copy, Debug)]

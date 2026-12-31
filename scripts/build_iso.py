@@ -33,7 +33,7 @@ LIMINE_DIR = ROOT / "limine"
 KERNEL_ELF = ROOT / "target" / "x86_64-unknown-none" / "release" / "kernel"
 USERLAND_DIR = ROOT / "userland"
 USERLAND_ELF_DIR = USERLAND_DIR / "target" / "x86_64-unknown-none" / "release"
-USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget"]
+USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget", "beep"]
 USERLAND_RUSTFLAGS = (
     "-C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib "
     "-C link-arg=-z -C link-arg=max-page-size=0x1000"

@@ -37,6 +37,8 @@
 //!   30 sendto(fd, buf, len, addr_ptr)      -> bytes sent or u64::MAX
 //!   31 recvfrom(fd, buf, len, addr_ptr)    -> bytes read (0 = EOF) or u64::MAX
 //!   32 shutdown(fd, how)                   -> 0 or u64::MAX (0=read, 1=write, 2=both)
+//!   33 audio_tone(freq_hz, duration_ms)   -> 0 or u64::MAX (blocking AC'97 tone playback)
+//!   34 audio_pcm(ptr, count)              -> 0 or u64::MAX (mono i16 samples at 48 kHz from user memory)
 //!
 //! A socket address is 8 bytes: family u16 LE (AF_INET=2), port u16 LE, IPv4 [u8; 4].
 //!
@@ -88,6 +90,8 @@ pub const SYS_RECV: u64 = 29;
 pub const SYS_SENDTO: u64 = 30;
 pub const SYS_RECVFROM: u64 = 31;
 pub const SYS_SHUTDOWN: u64 = 32;
+pub const SYS_AUDIO_TONE: u64 = 33;
+pub const SYS_AUDIO_PCM: u64 = 34;
 
 /// User RSP captured at `syscall` entry (single CPU, interrupts are off until it is saved).
 #[unsafe(no_mangle)]
@@ -279,6 +283,8 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         SYS_SENDTO => sys_sendto(a0, a1, a2, a3),
         SYS_RECVFROM => sys_recv(a0, a1, a2, a3, true),
         SYS_SHUTDOWN => sys_shutdown(a0, a1),
+        SYS_AUDIO_TONE => sys_audio_tone(a0, a1),
+        SYS_AUDIO_PCM => sys_audio_pcm(a0, a1),
         _ => u64::MAX, // ENOSYS
     };
 
@@ -698,4 +704,36 @@ fn sys_shutdown(fd: u64, how: u64) -> u64 {
     } else {
         u64::MAX
     }
+}
+
+/// `audio_tone`: plays a sine tone for `duration_ms` (blocking on the AC'97 channel).
+fn sys_audio_tone(freq_hz: u64, duration_ms: u64) -> u64 {
+    if duration_ms == 0 || duration_ms > 10_000 {
+        return u64::MAX;
+    }
+    if crate::audio::play_tone(freq_hz as u32, duration_ms as u32) { 0 } else { u64::MAX }
+}
+
+/// `audio_pcm`: copies mono 16-bit samples from user memory in 1024-sample chunks and
+/// plays them at 48 kHz.
+fn sys_audio_pcm(ptr: u64, count: u64) -> u64 {
+    if count == 0 || count > 480_000 {
+        return u64::MAX;
+    }
+    let mut buf = [0i16; 1024];
+    let mut addr = ptr;
+    let mut remaining = count as usize;
+    while remaining > 0 {
+        let n = remaining.min(buf.len());
+        let bytes = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, n * 2) };
+        if !task::copy_from_current(addr, bytes) {
+            return u64::MAX;
+        }
+        if !crate::audio::play_pcm(&buf[..n]) {
+            return u64::MAX;
+        }
+        addr += (n * 2) as u64;
+        remaining -= n;
+    }
+    0
 }

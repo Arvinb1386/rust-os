@@ -3,9 +3,11 @@
 
 extern crate alloc;
 
+mod ac97;
 mod acpi_info;
 mod allinfs;
 mod apic;
+mod audio;
 mod block_cache;
 mod boot_splash;
 mod browser;
@@ -254,6 +256,27 @@ pub extern "C" fn _start() -> ! {
     // Auto-detect any supported Ethernet NIC across all PCI buses and acquire DHCP.
     let virtio_count = virtio_bus::init();
     let nvme_count = nvme::init(hhdm_offset);
+    let audio_info = ac97::init();
+    if let Some(a) = audio_info {
+        serial::_print(format_args!(
+            "[ OK ] AC'97 audio: {:04x}:{:04x} at PCI {:02x}:{:02x} nam={:#x} nabm={:#x} codec={:#06x} ext={:#06x} rate={} master_vol={:#06x} pcm_vol={:#06x} codec_ready={}\n",
+            a.vendor_id,
+            a.device_id,
+            a.pci_bus,
+            a.pci_slot,
+            a.nam_base,
+            a.nabm_base,
+            a.codec_id,
+            a.ext_id,
+            a.sample_rate,
+            a.master_vol,
+            a.pcm_vol,
+            a.codec_ready
+        ));
+        driver::register("ac97", driver::DriverKind::Audio, a.pci_bus, a.pci_slot, a.codec_ready);
+    } else {
+        serial::_print(format_args!("[WARN] No AC'97 audio controller detected.\n"));
+    }
     let nic = nic::init_auto(hhdm_offset);
     if nic.present {
         driver::register(nic.driver_name, driver::DriverKind::Network, nic.pci_bus, nic.pci_slot, true);
@@ -320,6 +343,7 @@ pub extern "C" fn _start() -> ! {
                 "user:svc" => setup_payload.user_svc = bytes,
                 "user:idle" => setup_payload.user_idle = bytes,
                 "user:wget" => setup_payload.user_wget = bytes,
+                "user:beep" => setup_payload.user_beep = bytes,
                 _ => {}
             }
         }
