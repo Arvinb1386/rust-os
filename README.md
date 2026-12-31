@@ -344,6 +344,14 @@ Then type `http://10.0.2.2:8000/latest.json` into the **Update** window URL well
 
 ---
 
+## Verified Boot & Binary Signing
+
+The build signs the kernel ELF and every userland ELF/PE binary with Ed25519 (trailer: `<payload> <64-byte signature> <"RUSTOSIG">`). At boot the kernel verifies its own Limine-loaded image, logs `[ OK ] verified boot: kernel signature ok`, and panics if it is unsigned or tampered. `spawn`/`exec` reject unsigned (`unsigned-binary`) or tampered (`bad-signature`) userland programs. The headless smoke suite covers both paths in `SMOKE: signing PASS ...`.
+
+The development key pair lives in `keys/dev.ed25519` and `keys/dev.ed25519.pub`; the matching public key is baked into `src/verify.rs`. Signing/verification helper: `python scripts/sign_binary.py sign|verify|ensure <file>`. See [docs/verified-boot.md](docs/verified-boot.md) for the trust model and limits (UEFI Secure Boot / Limine are not covered).
+
+---
+
 ## Versioning Rules
 
 `Cargo.toml` is the **single source of truth**:

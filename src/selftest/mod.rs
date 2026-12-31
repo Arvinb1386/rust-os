@@ -17,6 +17,7 @@ mod ipc_sec;
 mod mem_stress;
 mod pe;
 mod registry;
+mod signing;
 mod storage;
 mod sync_smp;
 mod text_render;
@@ -1964,6 +1965,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     win32::run_win32(&mut t);
     registry::run_registry(&mut t);
     run_task(&mut t);
+    signing::run_signing(&mut t);
     run_shell(&mut t);
     run_aslr(&mut t);
     run_wx(&mut t);

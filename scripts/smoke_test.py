@@ -69,6 +69,9 @@ OVMF_PAIRS = [
 TOOLS_DIR = Path(os.environ.get("RUSTOS_TOOLS", Path.home() / "rustos-tools"))
 IS_WINDOWS = os.name == "nt"
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sign_binary  # noqa: E402
+
 
 def setup_toolchain_path() -> None:
     """Windows: prepend the local toolchain bin dir (xorriso, mtools) to PATH."""
@@ -162,6 +165,12 @@ def make_smoke_disk(iso_root: Path) -> Path:
             f"userland binaries missing from build/iso_root/boot/bin: {', '.join(missing)} "
             "(rebuild with 'make iso')"
         )
+    # Verified boot: make sure the kernel and every binary on the smoke disk carry
+    # a valid signature (older --skip-build iso_roots are re-signed in place).
+    sign_binary.check_keys()
+    sign_binary.ensure_signed(iso_root / "boot" / "kernel")
+    for b in USER_BINS:
+        sign_binary.ensure_signed(bins_dir / b)
     mformat = require_tool("mformat", "install mtools (Ubuntu: apt-get install mtools)")
     mmd = require_tool("mmd", "install mtools")
     mcopy = require_tool("mcopy", "install mtools")
@@ -399,8 +408,10 @@ def analyze(
         problems.append("kernel panic detected in serial log")
     if not any("SMOKE: START" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: START' (smoke ISO did not reach the self-test)")
+    if "[ OK ] verified boot: kernel signature ok" not in log_text:
+        problems.append("missing '[ OK ] verified boot: kernel signature ok' in boot log")
 
-    for name in ("vmm", "task", "shell", "aslr", "wx", "cpu", "exe", "init", "text_render", "ui_widgets", "audio", "dhcp", "ping", "update_check"):
+    for name in ("vmm", "task", "signing", "shell", "aslr", "wx", "cpu", "exe", "init", "text_render", "ui_widgets", "audio", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):

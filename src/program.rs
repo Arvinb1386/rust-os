@@ -282,6 +282,7 @@ pub fn spawn_path_named(
     parent: Option<u32>,
 ) -> Result<u32, &'static str> {
     let image = read_file(path)?;
+    verify_signature(&image)?;
     if !is_supported_exec(&image) {
         return Err("not-elf-or-pe");
     }
@@ -289,10 +290,17 @@ pub fn spawn_path_named(
     task::spawn_image(name, prepared, parent)
 }
 
+/// Verified boot: every spawned/exec'd userland image must carry a valid
+/// Ed25519 trailer from the baked kernel key (`docs/verified-boot.md`).
+fn verify_signature(image: &[u8]) -> Result<(), &'static str> {
+    crate::verify::verify_image(image).map_err(|e| e.as_str())
+}
+
 /// Replaces the current task with `path` from the boot FAT32 volume (`exec` syscall).
 /// On error the calling task is left untouched.
 pub fn exec_path(path: &str, argv: &[&str], frame: &mut InterruptFrame) -> Result<*mut InterruptFrame, &'static str> {
     let image = read_file(path)?;
+    verify_signature(&image)?;
     if !is_supported_exec(&image) {
         return Err("not-elf-or-pe");
     }

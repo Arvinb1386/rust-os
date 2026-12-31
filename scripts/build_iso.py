@@ -63,6 +63,9 @@ LIMINE_CONF = """timeout: 0
 
 IS_WINDOWS = os.name == "nt"
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import sign_binary  # noqa: E402
+
 
 def die(msg: str, code: int = 2) -> "NoReturn":  # noqa: F821
     print(f"build_iso: {msg}", file=sys.stderr)
@@ -183,6 +186,12 @@ def main() -> int:
     if missing:
         die(f"userland binaries missing: {', '.join(missing)}")
 
+    # Verified boot: sign the kernel and every userland binary with the dev key.
+    sign_binary.check_keys()
+    sign_binary.ensure_signed(KERNEL_ELF)
+    for b in USERLAND_BINS:
+        sign_binary.ensure_signed(USERLAND_ELF_DIR / b)
+
     if ISO_ROOT.exists():
         shutil.rmtree(ISO_ROOT)
     for sub in ("boot/limine", "EFI/BOOT", "boot/bin"):
@@ -195,6 +204,8 @@ def main() -> int:
          str(ISO_ROOT / "boot" / "bin" / "pehello.exe")])
     run([sys.executable, str(ROOT / "scripts" / "make_reg_exe.py"),
          str(ISO_ROOT / "boot" / "bin" / "regtest.exe")])
+    for b in PE_BINS:
+        sign_binary.ensure_signed(ISO_ROOT / "boot" / "bin" / b)
 
     install_limine_bios_mbr(limine)
 

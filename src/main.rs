@@ -64,6 +64,7 @@ mod text_bidi;
 mod tls;
 mod ui;
 mod updater;
+mod verify;
 mod version;
 mod vfs;
 mod virtio_bus;
@@ -151,6 +152,32 @@ pub extern "C" fn _start() -> ! {
         "x86_64 interrupts enabled: {}",
         x86_64::instructions::interrupts::are_enabled()
     );
+
+    // Verified boot: authenticate the Limine-loaded kernel image before anything else runs.
+    if let Some(exec_resp) = EXECUTABLE_FILE_REQUEST.response()
+        && let Some(exec_file) = exec_resp.data.file()
+    {
+        let bytes = exec_file.bytes();
+        verify::record_kernel_image(bytes);
+        match verify::verify_image(bytes) {
+            Ok(()) => serial::_print(format_args!(
+                "[ OK ] verified boot: kernel signature ok ({}; image={} bytes)\n",
+                verify::KEY_ALGO,
+                bytes.len()
+            )),
+            Err(e) => {
+                serial::_print(format_args!(
+                    "[FAIL] verified boot: kernel image rejected ({})\n",
+                    e.as_str()
+                ));
+                panic!("verified boot: kernel image is not signed by the trusted key");
+            }
+        }
+    } else {
+        serial::_print(format_args!(
+            "[WARN] verified boot: Limine executable file response missing\n"
+        ));
+    }
 
     if let Some(info) = BOOTLOADER_INFO_REQUEST.response() {
         serial::_print(format_args!(

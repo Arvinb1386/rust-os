@@ -32,12 +32,15 @@ userland:
 	cd $(USERLAND_DIR) && RUSTFLAGS='$(USERLAND_RUSTFLAGS)' cargo build --release
 
 iso: kernel userland
+	$(PYTHON) scripts/sign_binary.py ensure $(KERNEL_ELF)
+	for b in $(USERLAND_BINS); do $(PYTHON) scripts/sign_binary.py ensure $(USERLAND_ELF_DIR)/$$b; done
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT $(ISO_ROOT)/boot/bin
 	cp -v $(KERNEL_ELF) $(ISO_ROOT)/boot/kernel
 	for b in $(USERLAND_BINS); do cp -v $(USERLAND_ELF_DIR)/$$b $(ISO_ROOT)/boot/bin/$$b; done
 	$(PYTHON) scripts/make_pe_exe.py $(ISO_ROOT)/boot/bin/pehello.exe
 	$(PYTHON) scripts/make_reg_exe.py $(ISO_ROOT)/boot/bin/regtest.exe
+	$(PYTHON) scripts/sign_binary.py sign $(ISO_ROOT)/boot/bin/pehello.exe $(ISO_ROOT)/boot/bin/regtest.exe
 	python3 -c 'import struct,subprocess,os; img="/tmp/limine_mbr_tpl.img"; open(img,"wb").truncate(32*1024*1024); f=open(img,"r+b"); f.seek(0x1BE); f.write(struct.pack("<B3sB3sII",0x80,b"\xfe\xff\xff",0x0C,b"\xfe\xff\xff",2048,63488)); f.seek(0x1FE); f.write(b"\x55\xAA"); f.close(); subprocess.run(["mformat","-i",img+"@@1048576","-F","::"],check=True); subprocess.run(["./$(LIMINE_DIR)/limine","bios-install",img],check=True); open("$(ISO_ROOT)/boot/limine/limine-hdd-boot.bin","wb").write(open(img,"rb").read(64*512)); os.remove(img)'
 	printf 'timeout: 0\n\n/Rust OS v$(VERSION) Setup\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: setup=1\n    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n    module_string: bootx64.efi\n    module_path: boot():/boot/limine/limine-bios.sys\n    module_string: limine-bios.sys\n    module_path: boot():/boot/limine/limine-hdd-boot.bin\n    module_string: limine-hdd-boot.bin\n' > $(ISO_ROOT)/boot/limine/limine.conf
 	for b in $(USERLAND_BINS) $(PE_BINS); do printf '    module_path: boot():/boot/bin/%s\n    module_string: user:%s\n' "$$b" "$$b" >> $(ISO_ROOT)/boot/limine/limine.conf; done

@@ -509,6 +509,7 @@ name = "kernel"
 version = "0.41.0"
 dependencies = [
  "acpi",
+ "ed25519-dalek",
  "getrandom 0.4.4",
  "libm",
  "log",

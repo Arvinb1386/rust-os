@@ -14,6 +14,7 @@ rustls-webpki = { version = "0.103", default-features = false, features = ["allo
 rustls-pki-types = { version = "1", default-features = false, features = ["alloc"] }
 webpki-roots = { version = "1", default-features = false }
 getrandom = { version = "0.4", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["alloc"] }
 libm = { version = "0.2", default-features = false }
 log = { version = "0.4", default-features = false }
 spin = { version = "0.9", default-features = false, features = ["mutex", "spin_mutex", "once"] }
