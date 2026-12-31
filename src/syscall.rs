@@ -92,6 +92,8 @@ pub const SYS_RECVFROM: u64 = 31;
 pub const SYS_SHUTDOWN: u64 = 32;
 pub const SYS_AUDIO_TONE: u64 = 33;
 pub const SYS_AUDIO_PCM: u64 = 34;
+/// `SYS_WIN32_BASE + stub id` dispatches a `kernel32.dll` call (see `src/win32`).
+pub const SYS_WIN32_BASE: u64 = 0x1000;
 
 /// User RSP captured at `syscall` entry (single CPU, interrupts are off until it is saved).
 #[unsafe(no_mangle)]
@@ -285,6 +287,14 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
         SYS_SHUTDOWN => sys_shutdown(a0, a1),
         SYS_AUDIO_TONE => sys_audio_tone(a0, a1),
         SYS_AUDIO_PCM => sys_audio_pcm(a0, a1),
+        n if n >= SYS_WIN32_BASE => {
+            match crate::win32::api::dispatch((n - SYS_WIN32_BASE) as u32, frame) {
+                crate::win32::api::Win32Action::Exit(code) => {
+                    return task::exit_current(code, frame);
+                }
+                crate::win32::api::Win32Action::Value(v) => v,
+            }
+        }
         _ => u64::MAX, // ENOSYS
     };
 

@@ -31,6 +31,17 @@ pub const TEB_OFF_LAST_ERROR: usize = 0x68;
 
 pub const PEB_OFF_IMAGE_BASE: usize = 0x10;
 pub const PEB_OFF_PROCESS_HEAP: usize = 0x30;
+/// Pointers to the ANSI command line, wide command line and ANSI module path.
+pub const PEB_OFF_CMDLINE_A: usize = 0xE0;
+pub const PEB_OFF_CMDLINE_W: usize = 0xE8;
+pub const PEB_OFF_MODULE_PATH_A: usize = 0xF0;
+/// Fixed in-page buffers backing the strings above.
+pub const PEB_OFF_CMDLINE_A_BUF: usize = 0x100;
+const PEB_CMDLINE_A_CAP: usize = 256;
+pub const PEB_OFF_CMDLINE_W_BUF: usize = 0x200;
+const PEB_CMDLINE_W_CAP: usize = 512;
+pub const PEB_OFF_MODULE_PATH_A_BUF: usize = 0x400;
+const PEB_MODULE_PATH_A_CAP: usize = 256;
 
 /// Writes the x86_64 `IA32_GS_BASE` MSR used by Windows x64 user code (`gs:[...]`).
 #[inline]
@@ -141,4 +152,60 @@ pub fn set_teb_pid(space: &AddressSpace, pid: u64) {
             write_u64((hhdm + tr.phys) as *mut u8, TEB_OFF_UNIQUE_PROCESS, pid);
         }
     }
+}
+
+fn peb_write(space: &AddressSpace, offset: usize, bytes: &[u8]) -> bool {
+    let Some(tr) = space.translate(PEB_ADDR + offset as u64) else {
+        return false;
+    };
+    let hhdm = memory::hhdm_offset();
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), (hhdm + tr.phys) as *mut u8, bytes.len());
+    }
+    true
+}
+
+/// Stores the ANSI/wide command line and module path inside the PEB page so the
+/// Win32 stubs (`GetCommandLineA/W`, `GetModuleFileNameA`) can hand them back.
+pub fn write_peb_strings(
+    space: &AddressSpace,
+    cmdline: &str,
+    module_path: &str,
+) -> Result<(), &'static str> {
+    let cmd: &[u8] = cmdline.as_bytes();
+    let cmd = &cmd[..cmd.len().min(PEB_CMDLINE_A_CAP - 1)];
+    let mut buf = [0u8; PEB_CMDLINE_A_CAP];
+    buf[..cmd.len()].copy_from_slice(cmd);
+    if !peb_write(space, PEB_OFF_CMDLINE_A_BUF, &buf[..cmd.len() + 1]) {
+        return Err("peb-write-failed");
+    }
+    if !peb_write(space, PEB_OFF_CMDLINE_A, &((PEB_ADDR + PEB_OFF_CMDLINE_A_BUF as u64).to_le_bytes())) {
+        return Err("peb-write-failed");
+    }
+
+    let wide_chars = (PEB_CMDLINE_W_CAP / 2) - 1;
+    let mut wide = [0u8; PEB_CMDLINE_W_CAP];
+    let n = cmd.len().min(wide_chars);
+    for (i, &b) in cmd[..n].iter().enumerate() {
+        wide[i * 2] = b;
+        wide[i * 2 + 1] = 0;
+    }
+    if !peb_write(space, PEB_OFF_CMDLINE_W_BUF, &wide[..(n + 1) * 2]) {
+        return Err("peb-write-failed");
+    }
+    if !peb_write(space, PEB_OFF_CMDLINE_W, &((PEB_ADDR + PEB_OFF_CMDLINE_W_BUF as u64).to_le_bytes())) {
+        return Err("peb-write-failed");
+    }
+
+    let path: &[u8] = module_path.as_bytes();
+    let path = &path[..path.len().min(PEB_MODULE_PATH_A_CAP - 1)];
+    let mut pbuf = [0u8; PEB_MODULE_PATH_A_CAP];
+    pbuf[..path.len()].copy_from_slice(path);
+    if !peb_write(space, PEB_OFF_MODULE_PATH_A_BUF, &pbuf[..path.len() + 1]) {
+        return Err("peb-write-failed");
+    }
+    if !peb_write(space, PEB_OFF_MODULE_PATH_A, &((PEB_ADDR + PEB_OFF_MODULE_PATH_A_BUF as u64).to_le_bytes())) {
+        return Err("peb-write-failed");
+    }
+    Ok(())
 }

@@ -159,8 +159,28 @@ fn setup_args(space: &crate::vmm::AddressSpace, argv: &[&str]) -> Result<(u64, u
     Ok((rsp, argv_ptr, argv.len() as u64))
 }
 
+/// Joins the program path and arguments into a Windows-style command line.
+fn build_cmdline(path: &str, argv: &[&str]) -> String {
+    let mut out = String::new();
+    if argv.is_empty() {
+        out.push_str(path);
+        return out;
+    }
+    for (i, a) in argv.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if i == 0 {
+            out.push_str(path);
+        } else {
+            out.push_str(a);
+        }
+    }
+    out
+}
+
 /// Loads `image` (ELF64 or PE32+) into a fresh address space, maps its user stack and writes argv.
-fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
+fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'static str> {
     let Some(space) = crate::vmm::AddressSpace::new() else {
         return Err("out-of-memory");
     };
@@ -197,7 +217,7 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
         return Err("stack-map-failed");
     }
     let teb_addr = if let Some(image_base) = pe_base {
-        match crate::win_abi::setup_teb_peb(
+        let addr = match crate::win_abi::setup_teb_peb(
             &space,
             image_base,
             0,
@@ -205,6 +225,17 @@ fn prepare(image: &[u8], argv: &[&str]) -> Result<UserImage, &'static str> {
             task::USER_STACK_TOP,
         ) {
             Ok(addr) => addr,
+            Err(e) => {
+                task::cleanup_space(space);
+                return Err(e);
+            }
+        };
+        match crate::win_abi::write_peb_strings(
+            &space,
+            &build_cmdline(path, argv),
+            path,
+        ) {
+            Ok(()) => addr,
             Err(e) => {
                 task::cleanup_space(space);
                 return Err(e);
@@ -252,7 +283,7 @@ pub fn spawn_path_named(
     if !is_supported_exec(&image) {
         return Err("not-elf-or-pe");
     }
-    let prepared = prepare(&image, argv)?;
+    let prepared = prepare(&image, argv, path)?;
     task::spawn_image(name, prepared, parent)
 }
 
@@ -263,7 +294,7 @@ pub fn exec_path(path: &str, argv: &[&str], frame: &mut InterruptFrame) -> Resul
     if !is_supported_exec(&image) {
         return Err("not-elf-or-pe");
     }
-    let prepared = prepare(&image, argv)?;
+    let prepared = prepare(&image, argv, path)?;
     Ok(task::exec_current(prepared, frame))
 }
 

@@ -189,6 +189,8 @@ def main() -> int:
     shutil.copyfile(KERNEL_ELF, ISO_ROOT / "boot" / "kernel")
     for b in USERLAND_BINS:
         shutil.copyfile(USERLAND_ELF_DIR / b, ISO_ROOT / "boot" / "bin" / b)
+    run([sys.executable, str(ROOT / "scripts" / "make_pe_exe.py"),
+         str(ISO_ROOT / "boot" / "bin" / "pehello.exe")])
 
     install_limine_bios_mbr(limine)
 

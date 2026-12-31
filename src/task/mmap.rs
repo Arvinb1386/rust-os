@@ -94,3 +94,62 @@ pub fn munmap_current(addr: u64, len: u64) -> u64 {
         0
     })
 }
+
+/// Changes the access flags of `[addr, addr + len)` pages for the current task.
+/// `prot` uses the mmap bits (2 = write, 4 = exec; read is implicit). Returns the
+/// previous protection bitmask (1 = read-only, 2 = read/write, 4 = read/exec,
+/// 6 = read/write/exec) or `u64::MAX` when a page is not mapped.
+pub fn protect_current(addr: u64, len: u64, prot: u64) -> u64 {
+    if len == 0 || addr & (vmm::PAGE - 1) != 0 {
+        return u64::MAX;
+    }
+    let Some(aligned_len) = len.checked_next_multiple_of(vmm::PAGE) else {
+        return u64::MAX;
+    };
+    let Some(end) = addr.checked_add(aligned_len) else {
+        return u64::MAX;
+    };
+    if end > vmm::USER_LIMIT {
+        return u64::MAX;
+    }
+    let mut flags = 0u64;
+    if (prot & PROT_WRITE) != 0 {
+        flags |= vmm::WRITABLE;
+    }
+    if (prot & PROT_EXEC) == 0 {
+        flags |= vmm::NO_EXECUTE;
+    }
+    SCHED.with(|s| {
+        let Some(t) = s.current.and_then(|i| s.tasks[i].as_ref()) else {
+            return u64::MAX;
+        };
+        let mut old = u64::MAX;
+        let mut va = addr;
+        while va < end {
+            let Some(tr) = t.space.translate(va) else {
+                return u64::MAX;
+            };
+            let prev = (if tr.is_writable() { 2 } else { 0 })
+                | (if tr.is_executable() { 4 } else { 0 })
+                | 1;
+            if old == u64::MAX {
+                old = prev;
+            }
+            if t.space.protect(va, flags).is_err() {
+                return u64::MAX;
+            }
+            va += vmm::PAGE;
+        }
+        old
+    })
+}
+
+/// Returns true when `addr` is mapped in the current task's user address space.
+pub fn is_current_mapped(addr: u64) -> bool {
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.space.translate(addr).is_some())
+            .unwrap_or(false)
+    })
+}

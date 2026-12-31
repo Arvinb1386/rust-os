@@ -1,155 +1,155 @@
-//! Tiny x86_64 machine-code trampolines translating Microsoft x64 ABI (`kernel32.dll`)
-//! calls into Rust OS syscalls or direct `TEB`/`PEB` reads via `gs:[...]`.
+//! `kernel32.dll` stub table.
 //!
-//! Each stub lives in its own 32-byte slot at `WIN32_STUB_BASE + index * STUB_SLOT`.
+//! Every stub is a tiny x86_64 trampoline inside one shared RX page:
+//!
+//! ```text
+//! mov r10, rcx            ; Windows arg0 -> syscall arg slot (rcx is clobbered)
+//! mov eax, SYS_WIN32_BASE + <id>
+//! syscall
+//! ret
+//! ```
+//!
+//! The kernel syscall layer decodes the id and reads the remaining Microsoft x64
+//! argument registers (`rdx`, `r8`, `r9`) straight from the saved frame, implements
+//! the call against the current task and writes the result back into `rax`.
+//!
+//! Each stub lives in its own 64-byte slot at `WIN32_STUB_BASE + index * STUB_SLOT`.
 
 pub const WIN32_STUB_BASE: u64 = 0x0000_0000_6E00_0000;
 pub const STUB_SLOT: usize = 64;
+pub const TRAMPOLINE_LEN: usize = 11;
+
+/// Stable ids matching `crate::win32::api::dispatch`.
+pub mod id {
+    pub const EXIT_PROCESS: u32 = 0;
+    pub const GET_STD_HANDLE: u32 = 1;
+    pub const GET_LAST_ERROR: u32 = 2;
+    pub const SET_LAST_ERROR: u32 = 3;
+    pub const GET_CURRENT_PROCESS_ID: u32 = 4;
+    pub const GET_CURRENT_PROCESS: u32 = 5;
+    pub const GET_CURRENT_THREAD_ID: u32 = 6;
+    pub const GET_CURRENT_THREAD: u32 = 7;
+    pub const GET_MODULE_HANDLE_A: u32 = 8;
+    pub const GET_MODULE_HANDLE_W: u32 = 9;
+    pub const GET_TICK_COUNT: u32 = 10;
+    pub const GET_TICK_COUNT64: u32 = 11;
+    pub const QUERY_PERFORMANCE_COUNTER: u32 = 12;
+    pub const QUERY_PERFORMANCE_FREQUENCY: u32 = 13;
+    pub const WRITE_FILE: u32 = 14;
+    pub const READ_FILE: u32 = 15;
+    pub const GET_FILE_TYPE: u32 = 16;
+    pub const SET_HANDLE_COUNT: u32 = 17;
+    pub const WRITE_CONSOLE_A: u32 = 18;
+    pub const GET_CONSOLE_MODE: u32 = 19;
+    pub const SET_CONSOLE_MODE: u32 = 20;
+    pub const GET_COMMAND_LINE_A: u32 = 21;
+    pub const GET_COMMAND_LINE_W: u32 = 22;
+    pub const GET_MODULE_FILE_NAME_A: u32 = 23;
+    pub const GET_STARTUP_INFO_A: u32 = 24;
+    pub const GET_ENVIRONMENT_VARIABLE_A: u32 = 25;
+    pub const GET_PROCESS_HEAP: u32 = 26;
+    pub const HEAP_ALLOC: u32 = 27;
+    pub const HEAP_FREE: u32 = 28;
+    pub const HEAP_REALLOC: u32 = 29;
+    pub const VIRTUAL_ALLOC: u32 = 30;
+    pub const VIRTUAL_FREE: u32 = 31;
+    pub const VIRTUAL_PROTECT: u32 = 32;
+    pub const GET_SYSTEM_TIME_AS_FILE_TIME: u32 = 33;
+    pub const SLEEP: u32 = 34;
+    pub const LSTR_LEN_A: u32 = 35;
+    pub const LSTR_CPY_A: u32 = 36;
+    pub const LSTR_CAT_A: u32 = 37;
+    pub const GET_ACP: u32 = 38;
+    pub const GET_VERSION: u32 = 39;
+    pub const IS_PROCESSOR_FEATURE_PRESENT: u32 = 40;
+    pub const GET_SYSTEM_INFO: u32 = 41;
+    pub const GLOBAL_MEMORY_STATUS_EX: u32 = 42;
+    pub const UNHANDLED_EXCEPTION_FILTER: u32 = 43;
+    pub const SET_UNHANDLED_EXCEPTION_FILTER: u32 = 44;
+    pub const TERMINATE_PROCESS: u32 = 45;
+    pub const CLOSE_HANDLE: u32 = 46;
+    pub const CREATE_THREAD: u32 = 47;
+    pub const LOAD_LIBRARY_A: u32 = 48;
+    pub const GET_PROC_ADDRESS: u32 = 49;
+}
 
 pub struct StubDef {
     pub dll: &'static str,
     pub name: &'static str,
-    pub code: &'static [u8],
+    pub id: u32,
 }
 
-// ExitProcess(uExitCode: ecx) -> SYS_EXIT(2)
-const STUB_EXIT_PROCESS: &[u8] = &[
-    0x89, 0xCF,                         // mov edi, ecx
-    0xB8, 0x02, 0x00, 0x00, 0x00,       // mov eax, 2 (SYS_EXIT)
-    0x0F, 0x05,                         // syscall
-    0xF4,                               // hlt
-];
-
-// GetStdHandle(nStdHandle: ecx) -> -10=>0, -11=>1, -12=>2, else -1
-const STUB_GET_STD_HANDLE: &[u8] = &[
-    0x83, 0xF9, 0xF6,                   // cmp ecx, -10 (STD_INPUT_HANDLE)
-    0x75, 0x03,                         // jne +3
-    0x31, 0xC0, 0xC3,                   // xor eax, eax; ret
-    0x83, 0xF9, 0xF5,                   // cmp ecx, -11 (STD_OUTPUT_HANDLE)
-    0x75, 0x06,                         // jne +6
-    0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, // mov eax, 1; ret
-    0x83, 0xF9, 0xF4,                   // cmp ecx, -12 (STD_ERROR_HANDLE)
-    0x75, 0x06,                         // jne +6
-    0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3, // mov eax, 2; ret
-    0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, // mov rax, -1 (INVALID_HANDLE_VALUE)
-    0xC3,                               // ret
-];
-
-// GetLastError() -> mov eax, dword ptr gs:[0x68]; ret
-const STUB_GET_LAST_ERROR: &[u8] = &[
-    0x65, 0x8B, 0x04, 0x25, 0x68, 0x00, 0x00, 0x00,
-    0xC3,
-];
-
-// SetLastError(err: ecx) -> mov dword ptr gs:[0x68], ecx; ret
-const STUB_SET_LAST_ERROR: &[u8] = &[
-    0x65, 0x89, 0x0C, 0x25, 0x68, 0x00, 0x00, 0x00,
-    0xC3,
-];
-
-// GetCurrentProcessId() -> mov rax, qword ptr gs:[0x40]; ret
-const STUB_GET_CURRENT_PID: &[u8] = &[
-    0x65, 0x48, 0x8B, 0x04, 0x25, 0x40, 0x00, 0x00, 0x00,
-    0xC3,
-];
-
-// GetModuleHandleA(lpModuleName: rcx) -> PEB.ImageBaseAddress
-const STUB_GET_MODULE_HANDLE_A: &[u8] = &[
-    0x65, 0x48, 0x8B, 0x04, 0x25, 0x60, 0x00, 0x00, 0x00, // mov rax, gs:[0x60] (PEB)
-    0x48, 0x8B, 0x40, 0x10,                               // mov rax, [rax+0x10] (ImageBase)
-    0xC3,
-];
-
-// GetTickCount64() -> SYS_GETTICKS(5) * 10 (100 Hz -> ms)
-const STUB_GET_TICK_COUNT64: &[u8] = &[
-    0xB8, 0x05, 0x00, 0x00, 0x00,       // mov eax, 5 (SYS_GETTICKS)
-    0x0F, 0x05,                         // syscall
-    0x48, 0x6B, 0xC0, 0x0A,             // imul rax, rax, 10
-    0xC3,                               // ret
-];
-
-// WriteFile(handle: rcx, buf: rdx, len: r8d, written: r9, overlapped) -> BOOL
-const STUB_WRITE_FILE: &[u8] = &[
-    0x49, 0x89, 0xCA,                   // mov r10, r9 (save written ptr)
-    0x48, 0x89, 0xCF,                   // mov rdi, rcx
-    0x48, 0x89, 0xD6,                   // mov rsi, rdx
-    0x44, 0x89, 0xC2,                   // mov edx, r8d
-    0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1 (SYS_WRITE)
-    0x0F, 0x05,                         // syscall
-    0x4D, 0x85, 0xD2,                   // test r10, r10
-    0x74, 0x03,                         // jz +3
-    0x41, 0x89, 0x02,                   // mov [r10], eax
-    0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1 (TRUE) - Wait: needs ret!
-];
-
-// Compact WriteFile (fits inside 32 bytes including ret):
-// Save written ptr in r12? No, preserve callee-saved. Use r10? syscall clobbers rcx/r11 only!
-// Wait: Rust OS syscall handler preserves r8/r9/r10? Actually syscall frame saves/restores r9!
-const STUB_WRITE_FILE_OK: &[u8] = &[
-    0x48, 0x89, 0xCF,                   // mov rdi, rcx (fd)
-    0x48, 0x89, 0xD6,                   // mov rsi, rdx (buf)
-    0x44, 0x89, 0xC2,                   // mov edx, r8d (len)
-    0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1 (SYS_WRITE)
-    0x0F, 0x05,                         // syscall
-    0x4D, 0x85, 0xC9,                   // test r9, r9
-    0x74, 0x03,                         // jz +3
-    0x41, 0x89, 0x01,                   // mov [r9], eax
-    0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1 (TRUE)
-    0xC3,                               // ret
-];
-
-// VirtualAlloc(addr: rcx, size: rdx, type: r8d, prot: r9d) -> SYS_MMAP(14) RW
-const STUB_VIRTUAL_ALLOC: &[u8] = &[
-    0x48, 0x89, 0xCF,                   // mov rdi, rcx
-    0x48, 0x89, 0xD6,                   // mov rsi, rdx
-    0xBA, 0x03, 0x00, 0x00, 0x00,       // mov edx, 3 (PROT_READ|PROT_WRITE)
-    0xB8, 0x0E, 0x00, 0x00, 0x00,       // mov eax, 14 (SYS_MMAP)
-    0x0F, 0x05,                         // syscall
-    0xC3,                               // ret
-];
-
-// VirtualFree(addr: rcx, size: rdx, type: r8d) -> SYS_MUNMAP(15)
-const STUB_VIRTUAL_FREE: &[u8] = &[
-    0x48, 0x89, 0xCF,                   // mov rdi, rcx
-    0x48, 0x89, 0xD6,                   // mov rsi, rdx
-    0xB8, 0x0F, 0x00, 0x00, 0x00,       // mov eax, 15 (SYS_MUNMAP)
-    0x0F, 0x05,                         // syscall
-    0xB8, 0x01, 0x00, 0x00, 0x00,       // mov eax, 1 (TRUE)
-    0xC3,                               // ret
-];
-
-// CloseHandle(handle: rcx) -> SYS_CLOSE(11)
-const STUB_CLOSE_HANDLE: &[u8] = &[
-    0x48, 0x89, 0xCF,                   // mov rdi, rcx
-    0xB8, 0x0B, 0x00, 0x00, 0x00,       // mov eax, 11 (SYS_CLOSE)
-    0x0F, 0x05,                         // syscall
-    0x48, 0x85, 0xC0,                   // test rax, rax
-    0x0F, 0x94, 0xC0,                   // sete al
-    0x0F, 0xB6, 0xC0,                   // movzx eax, al
-    0xC3,                               // ret
-];
-
-// Sleep(ms: ecx) -> SYS_YIELD(3)
-const STUB_SLEEP: &[u8] = &[
-    0xB8, 0x03, 0x00, 0x00, 0x00,       // mov eax, 3 (SYS_YIELD)
-    0x0F, 0x05,                         // syscall
-    0xC3,                               // ret
-];
-
 pub const STUBS: &[StubDef] = &[
-    StubDef { dll: "kernel32.dll", name: "ExitProcess", code: STUB_EXIT_PROCESS },
-    StubDef { dll: "kernel32.dll", name: "GetStdHandle", code: STUB_GET_STD_HANDLE },
-    StubDef { dll: "kernel32.dll", name: "GetLastError", code: STUB_GET_LAST_ERROR },
-    StubDef { dll: "kernel32.dll", name: "SetLastError", code: STUB_SET_LAST_ERROR },
-    StubDef { dll: "kernel32.dll", name: "GetCurrentProcessId", code: STUB_GET_CURRENT_PID },
-    StubDef { dll: "kernel32.dll", name: "GetModuleHandleA", code: STUB_GET_MODULE_HANDLE_A },
-    StubDef { dll: "kernel32.dll", name: "GetTickCount64", code: STUB_GET_TICK_COUNT64 },
-    StubDef { dll: "kernel32.dll", name: "WriteFile", code: STUB_WRITE_FILE_OK },
-    StubDef { dll: "kernel32.dll", name: "VirtualAlloc", code: STUB_VIRTUAL_ALLOC },
-    StubDef { dll: "kernel32.dll", name: "VirtualFree", code: STUB_VIRTUAL_FREE },
-    StubDef { dll: "kernel32.dll", name: "CloseHandle", code: STUB_CLOSE_HANDLE },
-    StubDef { dll: "kernel32.dll", name: "Sleep", code: STUB_SLEEP },
+    StubDef { dll: "kernel32.dll", name: "ExitProcess", id: id::EXIT_PROCESS },
+    StubDef { dll: "kernel32.dll", name: "GetStdHandle", id: id::GET_STD_HANDLE },
+    StubDef { dll: "kernel32.dll", name: "GetLastError", id: id::GET_LAST_ERROR },
+    StubDef { dll: "kernel32.dll", name: "SetLastError", id: id::SET_LAST_ERROR },
+    StubDef { dll: "kernel32.dll", name: "GetCurrentProcessId", id: id::GET_CURRENT_PROCESS_ID },
+    StubDef { dll: "kernel32.dll", name: "GetCurrentProcess", id: id::GET_CURRENT_PROCESS },
+    StubDef { dll: "kernel32.dll", name: "GetCurrentThreadId", id: id::GET_CURRENT_THREAD_ID },
+    StubDef { dll: "kernel32.dll", name: "GetCurrentThread", id: id::GET_CURRENT_THREAD },
+    StubDef { dll: "kernel32.dll", name: "GetModuleHandleA", id: id::GET_MODULE_HANDLE_A },
+    StubDef { dll: "kernel32.dll", name: "GetModuleHandleW", id: id::GET_MODULE_HANDLE_W },
+    StubDef { dll: "kernel32.dll", name: "GetTickCount", id: id::GET_TICK_COUNT },
+    StubDef { dll: "kernel32.dll", name: "GetTickCount64", id: id::GET_TICK_COUNT64 },
+    StubDef { dll: "kernel32.dll", name: "QueryPerformanceCounter", id: id::QUERY_PERFORMANCE_COUNTER },
+    StubDef { dll: "kernel32.dll", name: "QueryPerformanceFrequency", id: id::QUERY_PERFORMANCE_FREQUENCY },
+    StubDef { dll: "kernel32.dll", name: "WriteFile", id: id::WRITE_FILE },
+    StubDef { dll: "kernel32.dll", name: "ReadFile", id: id::READ_FILE },
+    StubDef { dll: "kernel32.dll", name: "GetFileType", id: id::GET_FILE_TYPE },
+    StubDef { dll: "kernel32.dll", name: "SetHandleCount", id: id::SET_HANDLE_COUNT },
+    StubDef { dll: "kernel32.dll", name: "WriteConsoleA", id: id::WRITE_CONSOLE_A },
+    StubDef { dll: "kernel32.dll", name: "GetConsoleMode", id: id::GET_CONSOLE_MODE },
+    StubDef { dll: "kernel32.dll", name: "SetConsoleMode", id: id::SET_CONSOLE_MODE },
+    StubDef { dll: "kernel32.dll", name: "GetCommandLineA", id: id::GET_COMMAND_LINE_A },
+    StubDef { dll: "kernel32.dll", name: "GetCommandLineW", id: id::GET_COMMAND_LINE_W },
+    StubDef { dll: "kernel32.dll", name: "GetModuleFileNameA", id: id::GET_MODULE_FILE_NAME_A },
+    StubDef { dll: "kernel32.dll", name: "GetStartupInfoA", id: id::GET_STARTUP_INFO_A },
+    StubDef { dll: "kernel32.dll", name: "GetEnvironmentVariableA", id: id::GET_ENVIRONMENT_VARIABLE_A },
+    StubDef { dll: "kernel32.dll", name: "GetProcessHeap", id: id::GET_PROCESS_HEAP },
+    StubDef { dll: "kernel32.dll", name: "HeapAlloc", id: id::HEAP_ALLOC },
+    StubDef { dll: "kernel32.dll", name: "HeapFree", id: id::HEAP_FREE },
+    StubDef { dll: "kernel32.dll", name: "HeapReAlloc", id: id::HEAP_REALLOC },
+    StubDef { dll: "kernel32.dll", name: "VirtualAlloc", id: id::VIRTUAL_ALLOC },
+    StubDef { dll: "kernel32.dll", name: "VirtualFree", id: id::VIRTUAL_FREE },
+    StubDef { dll: "kernel32.dll", name: "VirtualProtect", id: id::VIRTUAL_PROTECT },
+    StubDef { dll: "kernel32.dll", name: "GetSystemTimeAsFileTime", id: id::GET_SYSTEM_TIME_AS_FILE_TIME },
+    StubDef { dll: "kernel32.dll", name: "Sleep", id: id::SLEEP },
+    StubDef { dll: "kernel32.dll", name: "lstrlenA", id: id::LSTR_LEN_A },
+    StubDef { dll: "kernel32.dll", name: "lstrcpyA", id: id::LSTR_CPY_A },
+    StubDef { dll: "kernel32.dll", name: "lstrcatA", id: id::LSTR_CAT_A },
+    StubDef { dll: "kernel32.dll", name: "GetACP", id: id::GET_ACP },
+    StubDef { dll: "kernel32.dll", name: "GetVersion", id: id::GET_VERSION },
+    StubDef { dll: "kernel32.dll", name: "IsProcessorFeaturePresent", id: id::IS_PROCESSOR_FEATURE_PRESENT },
+    StubDef { dll: "kernel32.dll", name: "GetSystemInfo", id: id::GET_SYSTEM_INFO },
+    StubDef { dll: "kernel32.dll", name: "GlobalMemoryStatusEx", id: id::GLOBAL_MEMORY_STATUS_EX },
+    StubDef { dll: "kernel32.dll", name: "UnhandledExceptionFilter", id: id::UNHANDLED_EXCEPTION_FILTER },
+    StubDef { dll: "kernel32.dll", name: "SetUnhandledExceptionFilter", id: id::SET_UNHANDLED_EXCEPTION_FILTER },
+    StubDef { dll: "kernel32.dll", name: "TerminateProcess", id: id::TERMINATE_PROCESS },
+    StubDef { dll: "kernel32.dll", name: "CloseHandle", id: id::CLOSE_HANDLE },
+    StubDef { dll: "kernel32.dll", name: "CreateThread", id: id::CREATE_THREAD },
+    StubDef { dll: "kernel32.dll", name: "LoadLibraryA", id: id::LOAD_LIBRARY_A },
+    StubDef { dll: "kernel32.dll", name: "GetProcAddress", id: id::GET_PROC_ADDRESS },
 ];
+
+/// Writes the trampoline for stub `id` into `out` and returns its length.
+pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
+    let mut code = [0u8; TRAMPOLINE_LEN];
+    // mov r10, rcx
+    code[0] = 0x4C;
+    code[1] = 0x8B;
+    code[2] = 0xD1;
+    // mov eax, SYS_WIN32_BASE + id
+    code[3] = 0xB8;
+    code[4..8].copy_from_slice(&(crate::syscall::SYS_WIN32_BASE + id as u64).to_le_bytes()[..4]);
+    // syscall; ret
+    code[8] = 0x0F;
+    code[9] = 0x05;
+    code[10] = 0xC3;
+    let n = TRAMPOLINE_LEN.min(out.len());
+    out[..n].copy_from_slice(&code[..n]);
+    n
+}
 
 /// Returns the virtual address for stub `name` inside `dll` (case-insensitive DLL match).
 pub fn lookup(dll: &str, name: &str) -> Option<u64> {
@@ -161,7 +161,3 @@ pub fn lookup(dll: &str, name: &str) -> Option<u64> {
         }
     })
 }
-
-/// Ensures `STUB_WRITE_FILE` isn't flagged dead_code while keeping the compact variant.
-#[allow(dead_code)]
-const _UNUSED_CHECK: &[u8] = STUB_WRITE_FILE;

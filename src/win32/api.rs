@@ -1,0 +1,744 @@
+//! Kernel-side implementations of the `kernel32.dll` stubs.
+//!
+//! A stub trampoline (see `stubs.rs`) enters the kernel with the Microsoft x64
+//! call's first argument in `r10` (moved there from `rcx` before `syscall`) and the
+//! remaining register arguments in `rdx`, `r8` and `r9`. `dispatch` decodes the stub
+//! id and performs the call against the current task: stdio through the console /
+//! capture path, memory through the task's address space, errors through `TEB`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::arch::asm;
+
+use crate::interrupts::{InterruptFrame, TIMER_HZ};
+use crate::memory;
+use crate::rtc;
+use crate::serial;
+use crate::task;
+use crate::vmm;
+use crate::win32::stubs::{self, id};
+
+pub enum Win32Action {
+    Value(u64),
+    Exit(i64),
+}
+
+const INVALID_HANDLE_VALUE: u64 = u64::MAX;
+const PSEUDO_PROCESS_HANDLE: u64 = u64::MAX;
+const PSEUDO_THREAD_HANDLE: u64 = u64::MAX - 1;
+const PROCESS_HEAP: u64 = 0x0000_0000_6000_0000;
+const KERNEL32_BASE: u64 = 0x0000_7FFE_0000_0000;
+
+const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
+const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
+const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // -12
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_INVALID_ADDRESS: u32 = 487;
+
+const ENV: &[(&str, &str)] = &[
+    ("SystemRoot", "C:\\RustOS"),
+    ("SystemDrive", "C:"),
+    ("PATH", "C:\\bin;C:\\RustOS\\bin"),
+    ("OS", "Windows_NT"),
+    ("COMPUTERNAME", "RUSTOS"),
+];
+
+#[derive(Clone, Copy)]
+struct WinAlloc {
+    pid: u32,
+    addr: u64,
+    size: u64,
+}
+
+const MAX_WIN_ALLOCS: usize = 64;
+static WIN_ALLOCS: task::IrqLock<[Option<WinAlloc>; MAX_WIN_ALLOCS]> =
+    task::IrqLock::new([None; MAX_WIN_ALLOCS]);
+
+fn track_alloc(addr: u64, size: u64) {
+    let pid = task::current_id();
+    WIN_ALLOCS.with(|t| {
+        for slot in t.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(WinAlloc { pid, addr, size });
+                return;
+            }
+        }
+        // Table full: recycle the first entry belonging to a dead task, else slot 0.
+        let cur = task::current_id();
+        for slot in t.iter_mut() {
+            if let Some(a) = slot
+                && a.pid != cur
+            {
+                *slot = Some(WinAlloc { pid, addr, size });
+                return;
+            }
+        }
+        t[0] = Some(WinAlloc { pid, addr, size });
+    });
+}
+
+fn untrack_alloc(addr: u64) -> Option<WinAlloc> {
+    WIN_ALLOCS.with(|t| {
+        for slot in t.iter_mut() {
+            if let Some(a) = *slot
+                && a.addr == addr
+            {
+                *slot = None;
+                return Some(a);
+            }
+        }
+        None
+    })
+}
+
+fn lookup_alloc(addr: u64) -> Option<WinAlloc> {
+    WIN_ALLOCS.with(|t| {
+        t.iter()
+            .flatten()
+            .copied()
+            .find(|a| a.addr == addr)
+    })
+}
+
+fn rd_bytes(addr: u64, buf: &mut [u8]) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    task::copy_from_current(addr, buf)
+}
+
+fn wr_bytes(addr: u64, data: &[u8]) -> bool {
+    if addr == 0 && !data.is_empty() {
+        return false;
+    }
+    task::copy_to_current(addr, data)
+}
+
+fn rd_u32(addr: u64) -> Option<u32> {
+    let mut b = [0u8; 4];
+    if rd_bytes(addr, &mut b) {
+        Some(u32::from_le_bytes(b))
+    } else {
+        None
+    }
+}
+
+fn wr_u32(addr: u64, v: u32) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    wr_bytes(addr, &v.to_le_bytes())
+}
+
+fn wr_u64(addr: u64, v: u64) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    wr_bytes(addr, &v.to_le_bytes())
+}
+
+fn rd_cstr(addr: u64, max: usize) -> Option<Vec<u8>> {
+    if addr == 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut page_buf = [0u8; 64];
+    let mut offset = 0u64;
+    while out.len() < max {
+        let chunk = (max - out.len()).min(page_buf.len());
+        if !rd_bytes(addr + offset, &mut page_buf[..chunk]) {
+            return None;
+        }
+        for &b in &page_buf[..chunk] {
+            if b == 0 {
+                return Some(out);
+            }
+            out.push(b);
+        }
+        offset += chunk as u64;
+    }
+    Some(out)
+}
+
+fn rd_wide(addr: u64, max_chars: usize) -> Option<String> {
+    if addr == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    let mut tmp = [0u8; 2];
+    for i in 0..max_chars {
+        if !rd_bytes(addr + (i as u64) * 2, &mut tmp) {
+            return None;
+        }
+        let ch = u16::from_le_bytes(tmp);
+        if ch == 0 {
+            return Some(out);
+        }
+        out.push(char::from_u32(ch as u32).unwrap_or('?'));
+    }
+    Some(out)
+}
+
+fn last_error() -> u32 {
+    let mut b = [0u8; 4];
+    if rd_bytes(crate::win_abi::TEB_ADDR + crate::win_abi::TEB_OFF_LAST_ERROR as u64, &mut b) {
+        u32::from_le_bytes(b)
+    } else {
+        0
+    }
+}
+
+fn set_last_error(e: u32) {
+    let _ = wr_bytes(
+        crate::win_abi::TEB_ADDR + crate::win_abi::TEB_OFF_LAST_ERROR as u64,
+        &e.to_le_bytes(),
+    );
+}
+
+fn peb_u64(off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    if rd_bytes(crate::win_abi::PEB_ADDR + off as u64, &mut b) {
+        u64::from_le_bytes(b)
+    } else {
+        0
+    }
+}
+
+fn image_base() -> u64 {
+    peb_u64(crate::win_abi::PEB_OFF_IMAGE_BASE)
+}
+
+fn write_console_bytes(data: &[u8]) -> usize {
+    for chunk in data.chunks(128) {
+        for &b in chunk {
+            serial::write_byte(b);
+        }
+        serial::push_output(chunk);
+        task::capture_output(chunk);
+    }
+    data.len()
+}
+
+/// Writes a user buffer to the console path (fd 1/2). Returns bytes written or None.
+fn write_user_console(buf: u64, len: u64) -> Option<u64> {
+    let mut tmp = [0u8; 128];
+    let mut done = 0u64;
+    while done < len {
+        let n = ((len - done) as usize).min(tmp.len());
+        if !rd_bytes(buf + done, &mut tmp[..n]) {
+            return None;
+        }
+        write_console_bytes(&tmp[..n]);
+        done += n as u64;
+    }
+    Some(done)
+}
+
+fn win_prot_to_mmap(protect: u32) -> u64 {
+    let base = protect & 0xFF;
+    let mut bits = 0u64;
+    if matches!(base, 0x04 | 0x08 | 0x40 | 0x80) {
+        bits |= task::PROT_WRITE;
+    }
+    if (protect & 0xF0) != 0 {
+        bits |= task::PROT_EXEC;
+    }
+    bits
+}
+
+fn mmap_to_win_prot(bits: u64) -> u32 {
+    let exec = (bits & 4) != 0;
+    let write = (bits & 2) != 0;
+    match (exec, write) {
+        (false, false) => 0x02, // PAGE_READONLY
+        (false, true) => 0x04,  // PAGE_READWRITE
+        (true, false) => 0x20,  // PAGE_EXECUTE_READ
+        (true, true) => 0x40,   // PAGE_EXECUTE_READWRITE
+    }
+}
+
+fn is_kernel32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("kernel32.dll") || n.eq_ignore_ascii_case("kernel32")
+}
+
+fn module_handle_for(name: &str) -> u64 {
+    if name.is_empty() {
+        return image_base();
+    }
+    if is_kernel32(name) {
+        return KERNEL32_BASE;
+    }
+    if let Some(path) = rd_cstr(peb_u64(crate::win_abi::PEB_OFF_MODULE_PATH_A), 512) {
+        if let Ok(path) = core::str::from_utf8(&path) {
+            if path.eq_ignore_ascii_case(name) {
+                return image_base();
+            }
+            if let Some(base) = path.rsplit(['/', '\\']).next()
+                && base.eq_ignore_ascii_case(name)
+            {
+                return image_base();
+            }
+        }
+    }
+    0
+}
+
+fn dispatch_get_std_handle(n: u32) -> u64 {
+    match n {
+        STD_INPUT_HANDLE => 0,
+        STD_OUTPUT_HANDLE => 1,
+        STD_ERROR_HANDLE => 2,
+        _ => {
+            set_last_error(ERROR_INVALID_HANDLE);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+fn dispatch_write_file(handle: u64, buf: u64, len: u64, written_ptr: u64) -> u64 {
+    if handle == 1 || handle == 2 {
+        match write_user_console(buf, len) {
+            Some(n) => {
+                let _ = wr_u32(written_ptr, n as u32);
+                return 1;
+            }
+            None => {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return 0;
+            }
+        }
+    }
+    if handle >= task::FIRST_FILE_FD && handle < task::FIRST_SOCKET_FD {
+        let r = task::write_file_current(handle, buf, len);
+        if r == u64::MAX {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let _ = wr_u32(written_ptr, r as u32);
+        return 1;
+    }
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+}
+
+fn dispatch_read_file(handle: u64, buf: u64, len: u64, read_ptr: u64) -> u64 {
+    if handle == 0 {
+        let want = (len as usize).min(256);
+        if want == 0 {
+            let _ = wr_u32(read_ptr, 0);
+            return 1;
+        }
+        let mut tmp = [0u8; 256];
+        let n = serial::read_input(&mut tmp[..want]);
+        if n > 0 && !wr_bytes(buf, &tmp[..n]) {
+            set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let _ = wr_u32(read_ptr, n as u32);
+        return 1;
+    }
+    if handle >= task::FIRST_FILE_FD && handle < task::FIRST_SOCKET_FD {
+        let r = task::read_current(handle, buf, len);
+        if r == u64::MAX {
+            set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        let _ = wr_u32(read_ptr, r as u32);
+        return 1;
+    }
+    set_last_error(ERROR_INVALID_HANDLE);
+    0
+}
+
+fn heap_alloc(size: u64) -> u64 {
+    if size == 0 {
+        return 0;
+    }
+    let addr = task::mmap_current(0, size, task::PROT_WRITE);
+    if addr == u64::MAX {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    track_alloc(addr, size);
+    addr
+}
+
+fn heap_free(ptr: u64) -> u64 {
+    if ptr == 0 {
+        return 1;
+    }
+    if let Some(a) = untrack_alloc(ptr) {
+        let _ = task::munmap_current(a.addr, a.size);
+    }
+    1
+}
+
+fn copy_within_task(dst: u64, src: u64, len: u64) -> bool {
+    let mut tmp = [0u8; 512];
+    let mut done = 0u64;
+    while done < len {
+        let n = ((len - done) as usize).min(tmp.len());
+        if !rd_bytes(src + done, &mut tmp[..n]) {
+            return false;
+        }
+        if !wr_bytes(dst + done, &tmp[..n]) {
+            return false;
+        }
+        done += n as u64;
+    }
+    true
+}
+
+fn dispatch_virtual_alloc(addr: u64, size: u64, alloc_type: u32, protect: u32) -> u64 {
+    if size == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let prot = win_prot_to_mmap(protect);
+    if addr != 0 && (alloc_type & 0x1000) != 0 && task::is_current_mapped(addr) {
+        return addr;
+    }
+    let got = task::mmap_current(addr, size, prot);
+    if got == u64::MAX {
+        set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    track_alloc(got, size);
+    got
+}
+
+fn dispatch_virtual_free(addr: u64, size: u64, free_type: u32) -> u64 {
+    if addr == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let release = (free_type & 0x8000) != 0;
+    let tracked = lookup_alloc(addr);
+    let size = if size != 0 {
+        size
+    } else if let Some(a) = tracked {
+        a.size
+    } else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if task::munmap_current(addr, size) == u64::MAX {
+        set_last_error(ERROR_INVALID_ADDRESS);
+        return 0;
+    }
+    if release {
+        untrack_alloc(addr);
+    }
+    1
+}
+
+fn dispatch_virtual_protect(addr: u64, size: u64, new_prot: u32, old_ptr: u64) -> u64 {
+    let old = task::protect_current(addr, size, win_prot_to_mmap(new_prot));
+    if old == u64::MAX {
+        set_last_error(ERROR_INVALID_ADDRESS);
+        return 0;
+    }
+    let _ = wr_u32(old_ptr, mmap_to_win_prot(old));
+    1
+}
+
+fn dispatch_system_info(ptr: u64) -> u64 {
+    let mut b = [0u8; 48];
+    b[0..2].copy_from_slice(&9u16.to_le_bytes()); // PROCESSOR_ARCHITECTURE_AMD64
+    b[4..8].copy_from_slice(&(vmm::PAGE as u32).to_le_bytes());
+    b[8..16].copy_from_slice(&0x1_0000u64.to_le_bytes());
+    b[16..24].copy_from_slice(&0x0000_0000_7FFF_FFFFu64.to_le_bytes());
+    b[24..32].copy_from_slice(&1u64.to_le_bytes());
+    b[32..36].copy_from_slice(&1u32.to_le_bytes());
+    b[36..40].copy_from_slice(&8664u32.to_le_bytes());
+    b[40..44].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    b[44..46].copy_from_slice(&6u16.to_le_bytes());
+    b[46..48].copy_from_slice(&0x3A09u16.to_le_bytes());
+    if wr_bytes(ptr, &b) { 1 } else { 0 }
+}
+
+fn dispatch_memory_status(ptr: u64) -> u64 {
+    let Some(len) = rd_u32(ptr) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if (len as usize) < 64 {
+        set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    let st = memory::stats();
+    let page = vmm::PAGE;
+    let total = st.total_frames as u64 * page;
+    let avail = st.free_frames as u64 * page;
+    let load = if total > 0 { ((total - avail) * 100 / total) as u32 } else { 0 };
+    let mut b = [0u8; 64];
+    b[0..4].copy_from_slice(&64u32.to_le_bytes());
+    b[4..8].copy_from_slice(&load.to_le_bytes());
+    b[8..16].copy_from_slice(&total.to_le_bytes());
+    b[16..24].copy_from_slice(&avail.to_le_bytes());
+    b[24..32].copy_from_slice(&total.to_le_bytes());
+    b[32..40].copy_from_slice(&avail.to_le_bytes());
+    b[40..48].copy_from_slice(&vmm::USER_LIMIT.to_le_bytes());
+    b[48..56].copy_from_slice(&vmm::USER_LIMIT.to_le_bytes());
+    if wr_bytes(ptr, &b) { 1 } else { 0 }
+}
+
+fn dispatch_get_env_var(name_ptr: u64, buf: u64, buf_size: u64) -> u64 {
+    let Some(raw) = rd_cstr(name_ptr, 256) else {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let name = String::from_utf8_lossy(&raw);
+    let name: &str = name.as_ref();
+    let Some((_, val)) = ENV.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)) else {
+        set_last_error(ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    let bytes = val.as_bytes();
+    if buf == 0 || buf_size <= bytes.len() as u64 {
+        return bytes.len() as u64 + 1;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 1);
+    out.extend_from_slice(bytes);
+    out.push(0);
+    if !wr_bytes(buf, &out) {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    bytes.len() as u64
+}
+
+fn dispatch_sleep(ms: u64) {
+    if ms == 0 {
+        return;
+    }
+    let wait_ticks = (ms.saturating_mul(TIMER_HZ) + 999) / 1000;
+    let target = crate::interrupts::ticks().saturating_add(wait_ticks.max(1));
+    while crate::interrupts::ticks() < target {
+        unsafe {
+            asm!("sti; hlt; cli", options(nomem, nostack));
+        }
+    }
+}
+
+/// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
+/// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
+pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    let a0 = frame.r10;
+    let a1 = frame.rdx;
+    let a2 = frame.r8;
+    let a3 = frame.r9;
+    let ret: u64 = match stub_id {
+        id::EXIT_PROCESS => return Win32Action::Exit(a0 as u32 as i32 as i64),
+        id::TERMINATE_PROCESS => return Win32Action::Exit(a1 as u32 as i32 as i64),
+        id::GET_STD_HANDLE => dispatch_get_std_handle(a0 as u32),
+        id::GET_LAST_ERROR => last_error() as u64,
+        id::SET_LAST_ERROR => {
+            set_last_error(a0 as u32);
+            0
+        }
+        id::GET_CURRENT_PROCESS_ID | id::GET_CURRENT_THREAD_ID => task::current_id() as u64,
+        id::GET_CURRENT_PROCESS => PSEUDO_PROCESS_HANDLE,
+        id::GET_CURRENT_THREAD => PSEUDO_THREAD_HANDLE,
+        id::GET_MODULE_HANDLE_A => {
+            if a0 == 0 {
+                image_base()
+            } else if let Some(raw) = rd_cstr(a0, 256) {
+                module_handle_for(core::str::from_utf8(&raw).unwrap_or(""))
+            } else {
+                0
+            }
+        }
+        id::GET_MODULE_HANDLE_W => {
+            if a0 == 0 {
+                image_base()
+            } else if let Some(name) = rd_wide(a0, 256) {
+                module_handle_for(&name)
+            } else {
+                0
+            }
+        }
+        id::GET_TICK_COUNT => crate::interrupts::ticks() * 10,
+        id::GET_TICK_COUNT64 => crate::interrupts::ticks() * 10,
+        id::QUERY_PERFORMANCE_COUNTER => {
+            let _ = wr_u64(a0, crate::interrupts::ticks() * 100_000);
+            1
+        }
+        id::QUERY_PERFORMANCE_FREQUENCY => {
+            let _ = wr_u64(a0, 10_000_000);
+            1
+        }
+        id::WRITE_FILE => dispatch_write_file(a0, a1, a2, a3),
+        id::READ_FILE => dispatch_read_file(a0, a1, a2, a3),
+        id::GET_FILE_TYPE => match a0 {
+            0..=2 => 2, // FILE_TYPE_CHAR
+            h if h >= task::FIRST_FILE_FD && h < task::FIRST_SOCKET_FD => 1, // FILE_TYPE_DISK
+            _ => 0,     // FILE_TYPE_UNKNOWN
+        },
+        id::SET_HANDLE_COUNT => a0 as u32 as u64,
+        id::WRITE_CONSOLE_A => dispatch_write_file(a0, a1, a2, a3),
+        id::GET_CONSOLE_MODE => {
+            if wr_u32(a1, 0x0003) { 1 } else { 0 }
+        }
+        id::SET_CONSOLE_MODE => 1,
+        id::GET_COMMAND_LINE_A => peb_u64(crate::win_abi::PEB_OFF_CMDLINE_A),
+        id::GET_COMMAND_LINE_W => peb_u64(crate::win_abi::PEB_OFF_CMDLINE_W),
+        id::GET_MODULE_FILE_NAME_A => {
+            let max = a2 as u32 as usize;
+            let Some(path) = rd_cstr(peb_u64(crate::win_abi::PEB_OFF_MODULE_PATH_A), 512) else {
+                set_last_error(ERROR_MOD_NOT_FOUND);
+                return Win32Action::Value(0);
+            };
+            if max == 0 || a1 == 0 {
+                set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                return Win32Action::Value(0);
+            }
+            let n = path.len().min(max - 1);
+            let mut out = path[..n].to_vec();
+            out.push(0);
+            if !wr_bytes(a1, &out) {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return Win32Action::Value(0);
+            }
+            n as u64
+        }
+        id::GET_STARTUP_INFO_A => {
+            let mut si = [0u8; 104];
+            si[0..4].copy_from_slice(&104u32.to_le_bytes());
+            let _ = wr_bytes(a0, &si);
+            0
+        }
+        id::GET_ENVIRONMENT_VARIABLE_A => dispatch_get_env_var(a0, a1, a2),
+        id::GET_PROCESS_HEAP => {
+            let _ = wr_bytes(
+                crate::win_abi::PEB_ADDR + crate::win_abi::PEB_OFF_PROCESS_HEAP as u64,
+                &PROCESS_HEAP.to_le_bytes(),
+            );
+            PROCESS_HEAP
+        }
+        id::HEAP_ALLOC => heap_alloc(a2),
+        id::HEAP_FREE => heap_free(a2),
+        id::HEAP_REALLOC => {
+            if a2 == 0 {
+                heap_alloc(a3)
+            } else if a3 == 0 {
+                heap_free(a2)
+            } else {
+                let new_ptr = heap_alloc(a3);
+                if new_ptr == 0 {
+                    return Win32Action::Value(0);
+                }
+                let old_size = lookup_alloc(a2).map(|a| a.size).unwrap_or(0);
+                let copy = old_size.min(a3);
+                if copy > 0 && !copy_within_task(new_ptr, a2, copy) {
+                    heap_free(new_ptr);
+                    set_last_error(ERROR_INVALID_PARAMETER);
+                    return Win32Action::Value(0);
+                }
+                heap_free(a2);
+                new_ptr
+            }
+        }
+        id::VIRTUAL_ALLOC => dispatch_virtual_alloc(a0, a1, a2 as u32, a3 as u32),
+        id::VIRTUAL_FREE => dispatch_virtual_free(a0, a1, a2 as u32),
+        id::VIRTUAL_PROTECT => dispatch_virtual_protect(a0, a1, a2 as u32, a3),
+        id::GET_SYSTEM_TIME_AS_FILE_TIME => {
+            let unix = rtc::unix_timestamp();
+            let ft = unix.saturating_add(11_644_473_600).saturating_mul(10_000_000);
+            let _ = wr_u64(a0, ft);
+            0
+        }
+        id::SLEEP => {
+            dispatch_sleep(a0 as u32 as u64);
+            0
+        }
+        id::LSTR_LEN_A => rd_cstr(a0, 65536).map(|s| s.len() as u64).unwrap_or(0),
+        id::LSTR_CPY_A => {
+            let Some(mut s) = rd_cstr(a1, 65536) else {
+                return Win32Action::Value(0);
+            };
+            s.push(0);
+            if wr_bytes(a0, &s) { a0 } else { 0 }
+        }
+        id::LSTR_CAT_A => {
+            let (Some(mut dst), Some(src)) = (rd_cstr(a0, 65536), rd_cstr(a1, 65536)) else {
+                return Win32Action::Value(0);
+            };
+            let base_len = dst.len();
+            dst.extend_from_slice(&src);
+            dst.push(0);
+            if wr_bytes(a0 + base_len as u64, &dst[base_len..]) { a0 } else { 0 }
+        }
+        id::GET_ACP => 1252,
+        id::GET_VERSION => 0x4A65_000A,
+        id::IS_PROCESSOR_FEATURE_PRESENT => {
+            if (a0 as u32) <= 1 { 0 } else { 1 }
+        }
+        id::GET_SYSTEM_INFO => dispatch_system_info(a0),
+        id::GLOBAL_MEMORY_STATUS_EX => dispatch_memory_status(a0),
+        id::UNHANDLED_EXCEPTION_FILTER => 0,
+        id::SET_UNHANDLED_EXCEPTION_FILTER => 0,
+        id::CLOSE_HANDLE => match a0 {
+            0..=2 | PSEUDO_PROCESS_HANDLE | PSEUDO_THREAD_HANDLE | PROCESS_HEAP => 1,
+            h if h >= task::FIRST_FILE_FD && h < task::FIRST_SOCKET_FD => {
+                if task::close_current(h) == u64::MAX {
+                    set_last_error(ERROR_INVALID_HANDLE);
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => {
+                set_last_error(ERROR_INVALID_HANDLE);
+                0
+            }
+        },
+        id::CREATE_THREAD => {
+            set_last_error(ERROR_NOT_SUPPORTED);
+            0
+        }
+        id::LOAD_LIBRARY_A => {
+            if a0 == 0 {
+                image_base()
+            } else if let Some(raw) = rd_cstr(a0, 256) {
+                let name = core::str::from_utf8(&raw).unwrap_or("");
+                if is_kernel32(name) {
+                    KERNEL32_BASE
+                } else {
+                    set_last_error(ERROR_MOD_NOT_FOUND);
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        id::GET_PROC_ADDRESS => {
+            let Some(raw) = rd_cstr(a1, 128) else {
+                set_last_error(ERROR_PROC_NOT_FOUND);
+                return Win32Action::Value(0);
+            };
+            let name = core::str::from_utf8(&raw).unwrap_or("");
+            match stubs::lookup("kernel32.dll", name) {
+                Some(va) => va,
+                None => {
+                    set_last_error(ERROR_PROC_NOT_FOUND);
+                    0
+                }
+            }
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED);
+            u64::MAX
+        }
+    };
+    Win32Action::Value(ret)
+}

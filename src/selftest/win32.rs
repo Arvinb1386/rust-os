@@ -5,8 +5,11 @@ use alloc::string::String;
 use alloc::vec;
 use core::ptr;
 
+use crate::interrupts::TIMER_HZ;
 use crate::memory;
 use crate::pe;
+use crate::program;
+use crate::task;
 use crate::vmm::AddressSpace;
 use crate::win32;
 
@@ -127,4 +130,76 @@ fn win32_checks() -> Result<String, String> {
         return Err(format!("reason=win32-leak used={} expected={}", used_after, used_before));
     }
     Ok(format!("bound=3 stubs={} leak=0", win32::stubs::STUBS.len()))
+}
+
+
+/// Spawns the real PE32+ console payload (`/bin/pehello.exe`) as a ring-3 task,
+/// waits for it to exit and checks its console output and exit code.
+pub(super) fn run_exe(t: &mut Tally) {
+    match exe_checks() {
+        Ok(detail) => t.pass("exe", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("exe", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("exe", &one_line(&detail));
+        }
+    }
+}
+
+fn exe_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let used_before = memory::stats().used_frames;
+    task::clear_output();
+    program::spawn_path_named("pehello", "/bin/pehello.exe", &["pehello.exe", "smoke"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 20)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=exe-output-not-utf8"))?
+        .into();
+    if text.contains("PE:FAIL") {
+        return Err(format!("reason=exe-selfcheck-failed output={}", one_line(&text)));
+    }
+    for needle in ["PE:HELLO", "PE:OK"] {
+        if !text.contains(needle) {
+            return Err(format!(
+                "reason=exe-output-missing needle={} output={}",
+                needle,
+                one_line(&text)
+            ));
+        }
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "pehello") else {
+        return Err(format!(
+            "reason=exe-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!("reason=exe-fault vector={} output={}", v, one_line(&text)));
+    }
+    if s.exit_code != 42 {
+        return Err(format!(
+            "reason=exe-exit code={} expected=42 output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=exe-not-reaped alive={}", task::alive()));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=exe-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!("exit={} output=ok reaped=1 leak=0", s.exit_code))
 }

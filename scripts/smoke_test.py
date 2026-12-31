@@ -38,7 +38,7 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "pehello.exe"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
 SMOKE_HELLO_TEXT = "HELLO:FROM:FAT32\n"
@@ -397,7 +397,7 @@ def analyze(
     if not any("SMOKE: START" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: START' (smoke ISO did not reach the self-test)")
 
-    for name in ("vmm", "task", "shell", "init", "text_render", "ui_widgets", "audio", "dhcp", "ping", "update_check"):
+    for name in ("vmm", "task", "shell", "exe", "init", "text_render", "ui_widgets", "audio", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):

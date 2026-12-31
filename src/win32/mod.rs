@@ -5,6 +5,7 @@
 //! `IMAGE_IMPORT_DESCRIPTOR` in the loaded PE32+ image and patches matching
 //! `FirstThunk` (IAT) entries to point directly at those stubs.
 
+pub mod api;
 pub mod stubs;
 
 use alloc::string::String;
@@ -86,8 +87,10 @@ pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
         ptr::write_bytes(dst, 0xCC, vmm::PAGE as usize); // INT3 fill for safety
         for (i, stub) in stubs::STUBS.iter().enumerate() {
             let off = i * stubs::STUB_SLOT;
-            if off + stub.code.len() <= vmm::PAGE as usize {
-                ptr::copy_nonoverlapping(stub.code.as_ptr(), dst.add(off), stub.code.len());
+            let mut code = [0u8; stubs::TRAMPOLINE_LEN];
+            let n = stubs::write_trampoline(stub.id, &mut code);
+            if off + n <= vmm::PAGE as usize {
+                ptr::copy_nonoverlapping(code.as_ptr(), dst.add(off), n);
             }
         }
     }
