@@ -3,6 +3,30 @@
 All notable changes to **Rust OS** follow Semantic Versioning (`MAJOR.MINOR.PATCH`).
 The version in `Cargo.toml` is the single source of truth for both the kernel and the ISO filename (`build/rust-os-vX.Y.Z.iso`).
 
+## [0.41.0] - 2026-12-31
+### Added
+- **smoltcp TCP/IP stack and ring-3 socket API (`src/net.rs`, `src/syscall.rs`, `src/task/fd.rs`, `src/task/mod.rs`, `Cargo.toml`, `userland/src/lib.rs`, `userland/src/bin/wget.rs`, `scripts/update_server.py`):**
+  - The hand-written Ethernet/ARP/IPv4/ICMP/UDP/TCP/DHCP/DNS stack is replaced by smoltcp 0.14 (`no_std` + `alloc`) behind a `phy::Device` over `src/nic.rs`; PIT ticks drive its clock and the interface is polled from the GUI and job/syscall paths.
+  - DHCP lease, ICMP ping, DNS resolution and TCP/HTTP now run on smoltcp sockets; new socket syscalls 23..32 (`socket`, `bind`, `connect`, `listen`, `accept`, `send`, `recv`, `sendto`, `recvfrom`, `shutdown`) with per-task socket fds, plus userland wrappers and the `/bin/wget` tool.
+  - Ring-3 `SMOKE: socket` check fetches `/net.txt` from the local test server.
+- **Power management (`src/power.rs`, `src/acpi_info.rs`, `src/sysinfo.rs`, `src/io.rs`, `src/gui/mod.rs`):**
+  - Reads the ACPI FADT (PM1a/PM1b control and event blocks, reset register) and DSDT `\_S5` package: S5 soft-off, FADT reset-register reboot with 8042/PCI/triple-fault fallbacks.
+  - Idle runs `HLT` (or `PAUSE` with IRQs off); the fixed-feature power button is armed at boot and triggers a controlled S5 shutdown. Power states S0..S5 show in the System app.
+  - `SMOKE: power` self-test verifies the FADT-derived S5 wiring.
+- **Intel AC'97 audio driver (`src/ac97.rs`, `src/audio.rs`, `src/driver.rs`, `src/syscall.rs`, `userland/src/bin/beep.rs`, `scripts/smoke_test.py`):**
+  - Probes PCI 0401 (Intel 8086:2415), maps NAM/NABM BARs, resets the codec, unmutes the Master/PCM mixer, enables 48 kHz 16-bit stereo VRA and runs the PCM Out channel with a page-backed Buffer Descriptor List.
+  - Syscalls 33 `audio_tone` / 34 `audio_pcm`, userland `play_tone` / `play_pcm`, and the `/bin/beep [freq] [ms]` tool; the smoke run adds `-device AC97`.
+  - `SMOKE: audio` verifies codec readiness and completed playback.
+- **xHCI host controller driver with USB HID boot keyboard (`src/xhci.rs`, `src/keyboard.rs`, `src/main.rs`, `scripts/smoke_test.py`):**
+  - `SMOKE: xhci` self-test covers controller bring-up and HID boot keyboard input.
+- **Win32 API expansion (`src/win32/api.rs`, `src/win32/stubs.rs`, `src/win_abi.rs`, `src/program.rs`, `src/task/mmap.rs`, `src/syscall.rs`, `scripts/make_pe_exe.py`):**
+  - 50 kernel32 stubs dispatched through the `SYS_WIN32` syscall range (`0x1000 + id`): stdio/console, process, heap, virtual memory, time, strings/errors, system info and module queries.
+  - `scripts/make_pe_exe.py` emits a real PE32+ console program importing 16 kernel32 functions, shipped as `/bin/pehello.exe`; `SMOKE: exe` checks its console output, exit code 42 and task reaping.
+- **Windows-style registry (`src/registry.rs`, `src/win32/registry.rs`, `src/win32/api.rs`, `src/syscall.rs`, `userland/src/bin/reg.rs`, `scripts/make_reg_exe.py`, `src/selftest/registry.rs`):**
+  - In-memory registry tree with HKLM/HKCU/HKCR hives, `REG_SZ`/`REG_DWORD`/`REG_BINARY` values, seeded defaults, text export/import and persistence to `/registry.dat` on the boot FAT32 volume.
+  - 19 advapi32 `Reg*` stubs (A/W open/create/query/set/delete/enum/close/query-info) on a second stub page returning Win32 `ERROR_*` codes; syscalls 35..38 `reg_get`/`reg_set`/`reg_list`/`reg_delete`; the `/bin/reg` tool and a `regtest.exe` PE32+ program.
+  - `SMOKE: registry` checks tree operations, export/import, a disk round-trip, the Win32 PE round-trip and `/bin/reg`.
+
 ## [0.40.0] - 2026-12-31
 ### Added
 - **Userland system library and new tools (`userland/src/lib.rs`, `userland/src/bin/{rm,cp,touch,sh}.rs`, `userland/Cargo.toml`, `src/installer.rs`):**

@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "kernel"
-version = "0.40.0"
+version = "0.41.0"
 dependencies = [
  "acpi",
  "getrandom 0.4.4",

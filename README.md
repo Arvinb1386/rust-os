@@ -2,8 +2,8 @@
 
 A modern, direct-to-GUI `x86_64` operating system written from scratch in **Rust** (`no_std` + `alloc`), booted with **Limine 11** as a hybrid **UEFI + BIOS** ISO image.
 
-> **Current Version:** `v0.40.0`  
-> **Setup ISO Output:** `build/rust-os-v0.40.0.iso`  
+> **Current Version:** `v0.41.0`  
+> **Setup ISO Output:** `build/rust-os-v0.41.0.iso`  
 > **Repository:** https://github.com/Arvinb1386/rust-os  
 > **Persian Guide:** See [README.fa.md](README.fa.md) for a complete step-by-step guide in Farsi.
 
