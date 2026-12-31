@@ -335,7 +335,10 @@ def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: P
         "-netdev", "user,id=net0",
         "-device", f"{NIC_DEVICES[args.nic]},netdev=net0",
         # Intel 82801AA AC'97 audio controller (PCI 8086:2415) for the audio self-test.
-        "-device", "AC97",
+        # The timer-driven `none` backend advances playback even on headless runners
+        # with no sound card (where the default ALSA/SDL backend fails to open).
+        "-audiodev", "none,id=audio0",
+        "-device", "AC97,audiodev=audio0",
         # USB xHCI controller with a HID boot keyboard for the xHCI self-test.
         "-device", "qemu-xhci",
         "-device", "usb-kbd",
