@@ -95,3 +95,4 @@ opt-level = "s"
 inherits = "release"
 lto = "thin"
 codegen-units = 16
+incremental = true
