@@ -38,6 +38,7 @@ pub(crate) const KERNEL32_BASE: u64 = 0x0000_7FFE_0000_0000;
 pub(crate) const ADVAPI32_BASE: u64 = 0x0000_7FFE_0001_0000;
 pub(crate) const USER32_BASE: u64 = 0x0000_7FFE_0002_0000;
 pub(crate) const GDI32_BASE: u64 = 0x0000_7FFE_0003_0000;
+pub(crate) const MSVCRT_BASE: u64 = 0x0000_7FFE_0004_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -116,6 +117,11 @@ fn lookup_alloc(addr: u64) -> Option<WinAlloc> {
             .copied()
             .find(|a| a.addr == addr)
     })
+}
+
+/// Size tracked for a Win32 heap/VirtualAlloc block (`_msize`).
+pub(super) fn heap_alloc_size(addr: u64) -> Option<u64> {
+    lookup_alloc(addr).map(|a| a.size)
 }
 
 pub(super) fn rd_bytes(addr: u64, buf: &mut [u8]) -> bool {
@@ -231,7 +237,7 @@ fn image_base() -> u64 {
     peb_u64(crate::win_abi::PEB_OFF_IMAGE_BASE)
 }
 
-fn write_console_bytes(data: &[u8]) -> usize {
+pub(super) fn write_console_bytes(data: &[u8]) -> usize {
     for chunk in data.chunks(128) {
         for &b in chunk {
             serial::write_byte(b);
@@ -300,6 +306,11 @@ fn is_gdi32(name: &str) -> bool {
     n.eq_ignore_ascii_case("gdi32.dll") || n.eq_ignore_ascii_case("gdi32")
 }
 
+fn is_msvcrt(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("msvcrt.dll") || n.eq_ignore_ascii_case("msvcrt")
+}
+
 fn load_library_name(name: &str) -> u64 {
     match crate::win32::dll::load_library(task::current_id(), name) {
         Ok(base) => base,
@@ -325,6 +336,9 @@ fn module_handle_for(name: &str) -> u64 {
     }
     if is_gdi32(name) {
         return GDI32_BASE;
+    }
+    if is_msvcrt(name) {
+        return MSVCRT_BASE;
     }
     if let Some(path) = rd_cstr(peb_u64(crate::win_abi::PEB_OFF_MODULE_PATH_A), 512) {
         if let Ok(path) = core::str::from_utf8(&path) {
@@ -353,7 +367,7 @@ fn dispatch_get_std_handle(n: u32) -> u64 {
     }
 }
 
-fn heap_alloc(size: u64) -> u64 {
+pub(super) fn heap_alloc(size: u64) -> u64 {
     if size == 0 {
         return 0;
     }
@@ -366,7 +380,7 @@ fn heap_alloc(size: u64) -> u64 {
     addr
 }
 
-fn heap_free(ptr: u64) -> u64 {
+pub(super) fn heap_free(ptr: u64) -> u64 {
     if ptr == 0 {
         return 1;
     }
@@ -527,6 +541,11 @@ fn dispatch_sleep(ms: u64) {
 /// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
 /// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
 pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    if stub_id >= crate::win32::crt::CRT_ID_BASE {
+        if let Some(action) = crate::win32::crt::dispatch(stub_id, frame) {
+            return action;
+        }
+    }
     if stub_id >= crate::win32::gui::GDI32_ID_BASE {
         return crate::win32::gui::dispatch_gdi(stub_id, frame);
     }

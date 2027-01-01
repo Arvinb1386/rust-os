@@ -1009,3 +1009,134 @@ pub fn dispatch(stub_id: u32, frame: &InterruptFrame) -> Option<Win32Action> {
     };
     Some(Win32Action::Value(ret))
 }
+
+// --- CRT (`msvcrt.dll`) helpers -------------------------------------------------
+// These wrap the Win32 handle table so the kernel-side C runtime can read, write,
+// seek and flush opened files without round-tripping through user buffers.
+
+/// Opens `path` for the C runtime: `disposition` uses the `CREATE_*` constants.
+pub(crate) fn crt_open(path: &str, writable: bool, disposition: u32) -> u64 {
+    let desired = if writable { GENERIC_WRITE } else { 0 };
+    create_file(path, desired, disposition)
+}
+
+/// Reads up to `max` bytes from a CRT stream handle (`0` = stdin, else a file).
+pub(crate) fn crt_read(h: u64, max: usize) -> Option<Vec<u8>> {
+    if h == 0 {
+        if max == 0 {
+            return Some(Vec::new());
+        }
+        let want = max.min(256);
+        let mut tmp = alloc::vec![0u8; want];
+        let n = serial::read_input(&mut tmp[..want]);
+        tmp.truncate(n);
+        return Some(tmp);
+    }
+    let handle = take_handle(h)?;
+    let WinHandle::File(mut f) = handle else {
+        put_handle(h, handle);
+        return None;
+    };
+    let want = max.min(f.data.len().saturating_sub(f.pos));
+    let out = f.data[f.pos..f.pos + want].to_vec();
+    f.pos += want;
+    put_handle(h, WinHandle::File(f));
+    Some(out)
+}
+
+/// Writes `data` to a CRT stream handle (`1`/`2` = console).
+pub(crate) fn crt_write(h: u64, data: &[u8]) -> Option<usize> {
+    if h == 1 || h == 2 {
+        return Some(api::write_console_bytes(data));
+    }
+    let handle = take_handle(h)?;
+    let WinHandle::File(mut f) = handle else {
+        put_handle(h, handle);
+        return None;
+    };
+    if !f.writable {
+        put_handle(h, WinHandle::File(f));
+        return None;
+    }
+    let Some(end) = f.pos.checked_add(data.len()) else {
+        put_handle(h, WinHandle::File(f));
+        return None;
+    };
+    if end > MAX_WIN_FILE_SIZE {
+        put_handle(h, WinHandle::File(f));
+        return None;
+    }
+    if end > f.data.len() {
+        f.data.resize(end, 0);
+    }
+    if !data.is_empty() {
+        f.data[f.pos..end].copy_from_slice(data);
+    }
+    f.pos = end;
+    f.dirty = true;
+    put_handle(h, WinHandle::File(f));
+    Some(data.len())
+}
+
+/// `fseek`: `whence` 0 = SET, 1 = CUR, 2 = END. Returns the new position.
+pub(crate) fn crt_seek(h: u64, off: i64, whence: u32) -> Option<u64> {
+    let handle = take_handle(h)?;
+    let WinHandle::File(mut f) = handle else {
+        put_handle(h, handle);
+        return None;
+    };
+    let base = match whence {
+        0 => 0i64,
+        1 => f.pos as i64,
+        2 => f.data.len() as i64,
+        _ => {
+            put_handle(h, WinHandle::File(f));
+            return None;
+        }
+    };
+    let Some(target) = base.checked_add(off) else {
+        put_handle(h, WinHandle::File(f));
+        return None;
+    };
+    if target < 0 || target as usize > MAX_WIN_FILE_SIZE {
+        put_handle(h, WinHandle::File(f));
+        return None;
+    }
+    f.pos = target as usize;
+    put_handle(h, WinHandle::File(f));
+    Some(target as u64)
+}
+
+/// `ftell`: current stream position.
+pub(crate) fn crt_tell(h: u64) -> Option<u64> {
+    if h <= 2 {
+        return Some(0);
+    }
+    with_handle(h, |w| match w {
+        WinHandle::File(f) => Some(f.pos as u64),
+        _ => None,
+    })
+    .flatten()
+}
+
+/// `fflush`: persists a dirty file back to FAT32.
+pub(crate) fn crt_flush(h: u64) -> bool {
+    if h <= 2 {
+        return true;
+    }
+    let Some(handle) = take_handle(h) else {
+        return false;
+    };
+    let WinHandle::File(mut f) = handle else {
+        put_handle(h, handle);
+        return false;
+    };
+    let ok = flush_file(&mut f).is_ok();
+    put_handle(h, WinHandle::File(f));
+    ok
+}
+
+/// `fclose`: flushes and releases the handle.
+pub(crate) fn crt_close(h: u64) -> bool {
+    close_handle(h) != 0
+}

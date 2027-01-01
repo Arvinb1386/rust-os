@@ -714,3 +714,98 @@ fn win32_threads_checks() -> Result<String, String> {
     }
     Ok(String::from("exit=0 threads=5 tls=ok fls=ok cs=ok event=ok wait=ok seh=ok leak=0"))
 }
+
+/// Spawns the real PE32+ C-runtime payload (`/bin/pecrt.exe`), which imports
+/// `msvcrt.dll` (printf/snprintf, malloc/free, strings, fopen/fread/fwrite,
+/// qsort/bsearch, ctype, exit), and checks its output, exit code, the file it
+/// wrote on the boot volume and frame cleanup.
+pub(super) fn run_win32_crt(t: &mut Tally) {
+    match win32_crt_checks() {
+        Ok(detail) => t.pass("win32_crt", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_crt", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_crt", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_crt_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let _ = program::delete_file("/CRTOUT.TXT");
+    let used_before = memory::stats().used_frames;
+    task::clear_output();
+    program::spawn_path_named("pecrt", "/bin/pecrt.exe", &["pecrt.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 40)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_crt-output-not-utf8"))?
+        .into();
+    let code = summaries
+        .iter()
+        .find(|s| s.name == "pecrt")
+        .map(|s| s.exit_code)
+        .unwrap_or(-1);
+    for needle in [
+        "CRT:START",
+        "CRT:LINE n=42 s=abc x=BEEF f=1.50",
+        "CRT:FILE crt:file:data",
+        "CRT:SORT 1 2 3 4 5",
+        "CRT:MISC ok",
+        "CRT:OK",
+    ] {
+        if !text.contains(needle) {
+            return Err(format!(
+                "reason=win32_crt-output-missing needle={} code={} output={}",
+                needle,
+                code,
+                one_line(&text)
+            ));
+        }
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "pecrt") else {
+        return Err(format!(
+            "reason=win32_crt-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!(
+            "reason=win32_crt-fault vector={} output={}",
+            v,
+            one_line(&text)
+        ));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_crt-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_crt-not-reaped alive={}", task::alive()));
+    }
+    let file_ok = program::read_file("/CRTOUT.TXT")
+        .map(|d| d.as_slice() == b"crt:file:data\n")
+        .unwrap_or(false);
+    let _ = program::delete_file("/CRTOUT.TXT");
+    if !file_ok {
+        return Err(String::from("reason=win32_crt-file-missing"));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_crt-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(String::from("exit=0 output=ok file=ok qsort=ok leak=0"))
+}

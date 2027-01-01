@@ -154,6 +154,10 @@ pub mod id {
     /// EXIT_THREAD; syscall; ret`): a thread routine returning into it exits the
     /// thread with its `eax` result. Must be the last kernel32 stub entry.
     pub const THREAD_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFFD;
+    /// Sentinel id for the CRT callback-return trampoline (`mov r10, rax; mov
+    /// eax, CALLBACK_STEP; syscall; ret`): user comparators called from qsort /
+    /// bsearch return into it with their result in `eax`.
+    pub const CALLBACK_RET_TRAMPOLINE: u32 = 0xFFFF_FFFC;
 }
 
 pub struct StubDef {
@@ -302,8 +306,8 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
         out[..n].copy_from_slice(&code[..n]);
         return n;
     }
-    if id == id::THREAD_RETURN_TRAMPOLINE {
-        // mov r10, rax (the thread routine's return value becomes the exit code)
+    if id == id::THREAD_RETURN_TRAMPOLINE || id == id::CALLBACK_RET_TRAMPOLINE {
+        // mov r10, rax (the callee's return value becomes the first syscall arg)
         code[0] = 0x49;
         code[1] = 0x89;
         code[2] = 0xC2;
@@ -313,7 +317,13 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
         code[1] = 0x8B;
         code[2] = 0xD1;
     }
-    let syscall_id = if id == id::THREAD_RETURN_TRAMPOLINE { id::EXIT_THREAD } else { id };
+    let syscall_id = if id == id::THREAD_RETURN_TRAMPOLINE {
+        id::EXIT_THREAD
+    } else if id == id::CALLBACK_RET_TRAMPOLINE {
+        crate::win32::crt::id::CALLBACK_STEP
+    } else {
+        id
+    };
     // mov eax, SYS_WIN32_BASE + id
     code[3] = 0xB8;
     code[4..8].copy_from_slice(&(crate::syscall::SYS_WIN32_BASE + syscall_id as u64).to_le_bytes()[..4]);
@@ -350,6 +360,22 @@ pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x2000;
 pub const USER32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x3000;
 /// Base of the `gdi32.dll` drawing stub page.
 pub const GDI32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x4000;
+/// Base of the `msvcrt.dll` C runtime stub pages.
+pub const CRT_STUB_BASE: u64 = WIN32_STUB_BASE + 0x5000;
+
+/// User address of the CRT callback-return trampoline (see `CALLBACK_RET_TRAMPOLINE`).
+pub fn callback_ret_trampoline() -> u64 {
+    crate::win32::crt::CRT_STUBS
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == id::CALLBACK_RET_TRAMPOLINE)
+        .map(|(i, _)| {
+            CRT_STUB_BASE
+                + (i / STUB_SLOTS_PER_PAGE) as u64 * 0x1000
+                + (i % STUB_SLOTS_PER_PAGE) as u64 * STUB_SLOT as u64
+        })
+        .unwrap_or(0)
+}
 
 /// User-mode address of the `add rsp, 0x28; ret` gadget (last user32 stub slot).
 pub const DISPATCH_RET_GADGET: u64 = USER32_STUB_BASE
@@ -376,11 +402,12 @@ pub fn lookup(dll: &str, name: &str) -> Option<u64> {
         .or_else(|| lookup_in(crate::win32::registry::ADVAPI_STUBS, ADVAPI_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::gui::USER32_STUBS, USER32_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::gui::GDI32_STUBS, GDI32_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::crt::CRT_STUBS, CRT_STUB_BASE, dll, name))
 }
 
 /// Looks up a function by name across every stub table (`GetProcAddress` fallback).
 pub fn lookup_name(name: &str) -> Option<u64> {
-    ["kernel32.dll", "advapi32.dll", "user32.dll", "gdi32.dll"]
+    ["kernel32.dll", "advapi32.dll", "user32.dll", "gdi32.dll", "msvcrt.dll"]
         .into_iter()
         .find_map(|dll| lookup(dll, name))
 }

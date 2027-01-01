@@ -39,7 +39,7 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe"]
 SMOKE_DLLS = ["hello.dll"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
@@ -421,7 +421,7 @@ def analyze(
     if "[ OK ] verified boot: kernel signature ok" not in log_text:
         problems.append("missing '[ OK ] verified boot: kernel signature ok' in boot log")
 
-    for name in ("vmm", "task", "signing", "shell", "sandbox", "vault", "fuzz", "aslr", "wx", "cpu", "exe", "win32_fs", "init", "text_render", "ui_widgets", "gui_app", "win32_gui", "audio", "dhcp", "ping", "update_check"):
+    for name in ("vmm", "task", "signing", "shell", "sandbox", "vault", "fuzz", "aslr", "wx", "cpu", "exe", "win32_fs", "init", "text_render", "ui_widgets", "gui_app", "win32_gui", "win32_crt", "audio", "dhcp", "ping", "update_check"):
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     fuzz_line = next((ln for ln in smoke_lines if "SMOKE: fuzz PASS" in ln), None)

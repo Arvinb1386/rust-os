@@ -6,6 +6,7 @@
 //! `FirstThunk` (IAT) entries to point directly at those stubs.
 
 pub mod api;
+pub mod crt;
 pub mod dll;
 pub mod fs;
 pub mod gui;
@@ -117,6 +118,7 @@ pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
     map_stub_table(space, stubs::ADVAPI_STUB_BASE, registry::ADVAPI_STUBS)?;
     map_stub_table(space, stubs::USER32_STUB_BASE, gui::USER32_STUBS)?;
     map_stub_table(space, stubs::GDI32_STUB_BASE, gui::GDI32_STUBS)?;
+    map_stub_table(space, stubs::CRT_STUB_BASE, crt::CRT_STUBS)?;
     Ok(WIN32_STUB_BASE)
 }
 

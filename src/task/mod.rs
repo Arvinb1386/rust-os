@@ -655,6 +655,7 @@ pub fn exec_current_caps(
             crate::window::close_all_for_task(t.id);
             crate::win32::gui::cleanup_task(t.id);
             crate::win32::dll::cleanup_task(t.id);
+            crate::win32::crt::cleanup_task(t.id);
             // Close every file descriptor except stdin/stdout/stderr.
             for f in t.files.iter_mut() {
                 *f = None;
@@ -1060,6 +1061,7 @@ fn destroy_task(mut t: Task) -> TaskSummary {
         crate::window::close_all_for_task(t.id);
         crate::win32::gui::cleanup_task(t.id);
         crate::win32::dll::cleanup_task(t.id);
+            crate::win32::crt::cleanup_task(t.id);
         crate::net::sock_close_owner(t.id);
         win_sync::purge_process(t.id);
         // Flush dirty Win32 file handles owned by the exiting task.
