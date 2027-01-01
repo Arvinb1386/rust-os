@@ -443,6 +443,39 @@ fn load_image(image: &[u8], space: &AddressSpace, want_dll: bool) -> Result<PeIn
     let mut sections_mapped = 0u32;
     let mut saw_exec = false;
 
+    // Map the PE headers at the image base (as Windows does) so kernel code can
+    // read the optional header / data directories (e.g. the `.pdata` exception
+    // directory) from the image itself.
+    let size_of_headers = rd32(image, opt + 60).unwrap_or(0) as usize;
+    if size_of_headers > 0 {
+        let len = size_of_headers.min(image.len()).min(vmm::PAGE as usize);
+        let mut hdr_off = 0usize;
+        while hdr_off < len {
+            let frame = memory::alloc_frame().ok_or(PeError::OutOfMemory)?;
+            unsafe {
+                ptr::write_bytes((hhdm + frame) as *mut u8, 0, vmm::PAGE as usize);
+            }
+            let chunk = (len - hdr_off).min(vmm::PAGE as usize);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    image.as_ptr().add(hdr_off),
+                    (hhdm + frame) as *mut u8,
+                    chunk,
+                );
+            }
+            let va = load_base.checked_add(hdr_off as u64).ok_or(PeError::AddressOutOfRange)?;
+            if space.translate(va).is_some() {
+                memory::free_frame(frame);
+                return Err(PeError::BadSection);
+            }
+            if let Err(e) = space.map(va, frame, vmm::NO_EXECUTE) {
+                memory::free_frame(frame);
+                return Err(PeError::Vmm(e));
+            }
+            hdr_off += vmm::PAGE as usize;
+        }
+    }
+
     for i in 0..num_sections {
         let sh = sec_table + i * 40;
         let virt_size = rd32(image, sh + 8).ok_or(PeError::BadSection)? as u64;

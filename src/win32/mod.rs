@@ -16,6 +16,7 @@ pub mod registry;
 pub mod seh;
 pub mod stubs;
 pub mod thread;
+pub mod unwind;
 pub mod winhttp;
 pub mod winsock;
 

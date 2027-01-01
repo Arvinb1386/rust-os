@@ -49,6 +49,7 @@ pub struct SetupPayload {
     pub user_pecom_exe: &'static [u8],
     pub user_pecrypto_exe: &'static [u8],
     pub user_peuictl_exe: &'static [u8],
+    pub user_peseh_exe: &'static [u8],
     pub user_hello_dll: &'static [u8],
 }
 
@@ -88,12 +89,13 @@ impl SetupPayload {
             user_pecom_exe: &[],
             user_pecrypto_exe: &[],
             user_peuictl_exe: &[],
+            user_peseh_exe: &[],
             user_hello_dll: &[],
         }
     }
 
     /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
-    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 28] {
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 29] {
         [
             ("/bin/sh", self.user_sh),
             ("/bin/hello", self.user_hello),
@@ -123,6 +125,7 @@ impl SetupPayload {
             ("/bin/pecom.exe", self.user_pecom_exe),
             ("/bin/pecrypto.exe", self.user_pecrypto_exe),
             ("/bin/peuictl.exe", self.user_peuictl_exe),
+            ("/bin/peseh.exe", self.user_peseh_exe),
         ]
     }
 

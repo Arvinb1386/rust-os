@@ -872,9 +872,19 @@ fn kill_process_threads(s: &mut Sched, leader_id: u32, keep_slot: usize, code: i
     }
 }
 
-/// Exception in ring 3: kill the faulting task (and its whole process when it is a
-/// Win32 thread) and schedule the next one.
+/// Exception in ring 3: hand it to the Win32 SEH dispatcher (vectored handlers,
+/// then `__except`/scope-table handlers); when nothing catches it the faulting
+/// task is killed.
 pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut InterruptFrame {
+    if let Some(next) = crate::win32::seh::dispatch_fault(frame, vector) {
+        return next;
+    }
+    terminate_user_exception(frame, vector)
+}
+
+/// Unhandled ring-3 exception: kill the faulting task (and its whole process when
+/// it is a Win32 thread) and schedule the next one.
+pub fn terminate_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     let cr2: u64 = if vector == 14 {
         let v: u64;

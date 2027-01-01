@@ -2136,6 +2136,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     win32::run_win32_fs(&mut t);
     win32::run_win32_dll(&mut t);
     win32::run_win32_threads(&mut t);
+    win32::run_win32_seh(&mut t);
     win32::run_win32_crt(&mut t);
     win32::run_win32_com(&mut t);
     run_init(&mut t);

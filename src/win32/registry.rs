@@ -63,6 +63,8 @@ pub const ADVAPI_STUBS: &[StubDef] = &[
     StubDef { dll: "advapi32.dll", name: "RegCloseKey", id: id::REG_CLOSE_KEY },
     StubDef { dll: "advapi32.dll", name: "RegQueryInfoKeyA", id: id::REG_QUERY_INFO_KEY_A },
     StubDef { dll: "advapi32.dll", name: "RegQueryInfoKeyW", id: id::REG_QUERY_INFO_KEY_W },
+    StubDef { dll: "kernel32.dll", name: "RaiseFailFastException", id: crate::win32::stubs::id::RAISE_FAIL_FAST_EXCEPTION },
+    StubDef { dll: "internal", name: "__seh_ret", id: crate::win32::stubs::id::SEH_RET_TRAMPOLINE },
 ];
 
 const HKEY_CLASSES_ROOT: u32 = 0x8000_0000;

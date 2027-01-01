@@ -320,7 +320,7 @@ fn peb_u64(off: usize) -> u64 {
     }
 }
 
-fn image_base() -> u64 {
+pub(super) fn image_base() -> u64 {
     peb_u64(crate::win_abi::PEB_OFF_IMAGE_BASE)
 }
 

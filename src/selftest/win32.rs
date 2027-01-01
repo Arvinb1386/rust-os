@@ -932,6 +932,137 @@ fn win32_threads_checks() -> Result<String, String> {
     Ok(String::from("exit=0 threads=5 tls=ok fls=ok cs=ok event=ok wait=ok seh=ok leak=0"))
 }
 
+/// Spawns the real PE32+ SEH payload (`/bin/peseh.exe`). The image carries a
+/// real `.pdata` exception directory and `UNWIND_INFO`/`C_SCOPE_TABLE` records:
+/// guarded access violation and `RaiseException` caught by scope filters (with
+/// a vectored handler invoked first), nested frames unwound with
+/// `RtlVirtualUnwind`, a vectored handler that fixes `ContextRecord->Rip`, and a
+/// custom language handler that transfers with `RtlUnwindEx`. A second run with
+/// the `zz` argument ends in an unhandled access violation, which must kill only
+/// that task.
+pub(super) fn run_win32_seh(t: &mut Tally) {
+    match win32_seh_checks() {
+        Ok(detail) => t.pass("win32_seh", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_seh", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_seh", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_seh_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let used_before = memory::stats().used_frames;
+    task::clear_output();
+    program::spawn_path_named("peseh", "/bin/peseh.exe", &["peseh.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 40)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_seh-output-not-utf8"))?
+        .into();
+    let code = summaries
+        .iter()
+        .find(|s| s.name == "peseh")
+        .map(|s| s.exit_code)
+        .unwrap_or(-1);
+    if !text.contains("SEH:OK") {
+        return Err(format!(
+            "reason=win32_seh-selfcheck-failed code={} output={}",
+            code,
+            one_line(&text)
+        ));
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "peseh") else {
+        return Err(format!(
+            "reason=win32_seh-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!(
+            "reason=win32_seh-fault vector={} output={}",
+            v,
+            one_line(&text)
+        ));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_seh-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_seh-not-reaped alive={}", task::alive()));
+    }
+    if crate::win32::seh::active_state_count() != 0 {
+        return Err(format!(
+            "reason=win32_seh-state-leak states={}",
+            crate::win32::seh::active_state_count()
+        ));
+    }
+    // Second run: an unhandled access violation must kill only that task.
+    task::clear_output();
+    program::spawn_path_named("pesehx", "/bin/peseh.exe", &["peseh.exe", "zz"], None)
+        .map_err(|e| format!("reason=spawn-unhandled error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 40)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_seh-unhandled-output-not-utf8"))?
+        .into();
+    let Some(s) = summaries.iter().find(|s| s.name == "pesehx") else {
+        return Err(format!(
+            "reason=win32_seh-unhandled-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if s.fault != Some(14) {
+        return Err(format!(
+            "reason=win32_seh-unhandled-not-killed fault={:?} code={} output={}",
+            s.fault,
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if text.contains("SEH:OK") {
+        return Err(String::from("reason=win32_seh-unhandled-printed-ok"));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_seh-unhandled-alive alive={}", task::alive()));
+    }
+    if crate::win32::seh::active_state_count() != 0 {
+        return Err(format!(
+            "reason=win32_seh-unhandled-state-leak states={}",
+            crate::win32::seh::active_state_count()
+        ));
+    }
+    if crate::win32::seh::function_table_count() != 0 {
+        return Err(format!(
+            "reason=win32_seh-fn-table-leak tables={}",
+            crate::win32::seh::function_table_count()
+        ));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_seh-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(String::from(
+        "exe=/bin/peseh.exe guarded=ok nested=ok veh=ok raise=ok unwind=ok unhandled=kill leak=0",
+    ))
+}
+
 /// Spawns the real PE32+ C-runtime payload (`/bin/pecrt.exe`), which imports
 /// `msvcrt.dll` (printf/snprintf, malloc/free, strings, fopen/fread/fwrite,
 /// qsort/bsearch, ctype, exit), and checks its output, exit code, the file it

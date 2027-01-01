@@ -152,6 +152,11 @@ pub mod id {
     pub const REMOVE_VECTORED_EXCEPTION_HANDLER: u32 = 118;
     pub const GET_EXIT_CODE_PROCESS: u32 = 119;
     pub const LOCAL_FREE: u32 = 120;
+    pub const RAISE_EXCEPTION: u32 = 130;
+    pub const C_SPECIFIC_HANDLER: u32 = 131;
+    pub const RAISE_FAIL_FAST_EXCEPTION: u32 = 132;
+    /// Internal: resumes the SEH dispatcher with the handler result in `r10`.
+    pub const SEH_STEP: u32 = 133;
     /// Sentinel id for the `ret`-style gadget used to call window procedures
     /// from `DispatchMessageA`/`SendMessageA` (see `src/win32/gui.rs`).
     pub const DISPATCH_RET_GADGET: u32 = 0xFFFF_FFFE;
@@ -163,6 +168,10 @@ pub mod id {
     /// eax, CALLBACK_STEP; syscall; ret`): user comparators called from qsort /
     /// bsearch return into it with their result in `eax`.
     pub const CALLBACK_RET_TRAMPOLINE: u32 = 0xFFFF_FFFC;
+    /// Sentinel id for the SEH handler-return trampoline (`mov r10, rax; mov
+    /// eax, SEH_STEP; syscall; ret`): exception handlers / filters / vectored
+    /// handlers invoked by the kernel dispatcher return into it.
+    pub const SEH_RET_TRAMPOLINE: u32 = 0xFFFF_FFFB;
 }
 
 pub struct StubDef {
@@ -301,6 +310,8 @@ pub const STUBS: &[StubDef] = &[
     StubDef { dll: "kernel32.dll", name: "RemoveVectoredExceptionHandler", id: id::REMOVE_VECTORED_EXCEPTION_HANDLER },
     StubDef { dll: "kernel32.dll", name: "GetExitCodeProcess", id: id::GET_EXIT_CODE_PROCESS },
     StubDef { dll: "kernel32.dll", name: "LocalFree", id: id::LOCAL_FREE },
+    StubDef { dll: "kernel32.dll", name: "RaiseException", id: id::RAISE_EXCEPTION },
+    StubDef { dll: "kernel32.dll", name: "__C_specific_handler", id: id::C_SPECIFIC_HANDLER },
     // Internal: thread return trampoline (consumes a slot, never looked up by name).
     StubDef { dll: "internal", name: "__thread_return", id: id::THREAD_RETURN_TRAMPOLINE },
 ];
@@ -316,7 +327,7 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
         out[..n].copy_from_slice(&code[..n]);
         return n;
     }
-    if id == id::THREAD_RETURN_TRAMPOLINE || id == id::CALLBACK_RET_TRAMPOLINE {
+    if id == id::THREAD_RETURN_TRAMPOLINE || id == id::CALLBACK_RET_TRAMPOLINE || id == id::SEH_RET_TRAMPOLINE {
         // mov r10, rax (the callee's return value becomes the first syscall arg)
         code[0] = 0x49;
         code[1] = 0x89;
@@ -331,6 +342,8 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
         id::EXIT_THREAD
     } else if id == id::CALLBACK_RET_TRAMPOLINE {
         crate::win32::crt::id::CALLBACK_STEP
+    } else if id == id::SEH_RET_TRAMPOLINE {
+        id::SEH_STEP
     } else {
         id
     };
@@ -359,6 +372,21 @@ const _: () = assert!(crate::win32::crypto::BCRYPT_STUBS.len() <= STUB_SLOTS_PER
 const _: () = assert!(crate::win32::crypto::BCRYPT_PRIMITIVES_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::crypto::CRYPT32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::winhttp::WINHTTP_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+
+/// User address of the SEH handler-return trampoline (`SEH_RET_TRAMPOLINE`),
+/// hosted in the advapi32 stub page as an internal entry.
+pub fn seh_ret_trampoline() -> u64 {
+    crate::win32::registry::ADVAPI_STUBS
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == id::SEH_RET_TRAMPOLINE)
+        .map(|(i, _)| {
+            ADVAPI_STUB_BASE
+                + (i / STUB_SLOTS_PER_PAGE) as u64 * 0x1000
+                + (i % STUB_SLOTS_PER_PAGE) as u64 * STUB_SLOT as u64
+        })
+        .unwrap_or(0)
+}
 
 /// User address of the thread-return trampoline (see `THREAD_RETURN_TRAMPOLINE`).
 pub fn thread_return_trampoline() -> u64 {
