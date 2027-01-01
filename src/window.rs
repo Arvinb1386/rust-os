@@ -499,7 +499,28 @@ pub fn create_current(title: &str, w: u32, h: u32) -> u64 {
         task::unmap_frames_current(user_va, pages);
         return u64::MAX;
     }
+    CREATED_TOTAL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    RECENT.with(|r| {
+        if r.len() >= 16 {
+            r.remove(0);
+        }
+        r.push((owner, String::from(title), w, h));
+    });
     wid as u64
+}
+
+static RECENT: task::IrqLock<Vec<(u32, String, u32, u32)>> = task::IrqLock::new(Vec::new());
+static CREATED_TOTAL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Titles of the last windows created by any task (newest last). Used by the
+/// headless compatibility checks to report windows that lived briefly.
+pub fn recent_windows() -> Vec<(u32, String, u32, u32)> {
+    RECENT.with(|r| r.clone())
+}
+
+/// Total number of windows ever created since boot.
+pub fn created_total() -> u32 {
+    CREATED_TOTAL.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// `SYS_WIN_SURFACE`: returns `(ptr, byte_len, width, height)` for the shared

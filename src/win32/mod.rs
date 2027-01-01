@@ -10,6 +10,7 @@ pub mod com;
 pub mod crt;
 pub mod crypto;
 pub mod dll;
+pub mod extras;
 pub mod fs;
 pub mod gui;
 pub mod registry;
@@ -133,6 +134,8 @@ pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
     map_stub_table(space, stubs::BCRYPT_PRIMITIVES_STUB_BASE, crypto::BCRYPT_PRIMITIVES_STUBS)?;
     map_stub_table(space, stubs::CRYPT32_STUB_BASE, crypto::CRYPT32_STUBS)?;
     map_stub_table(space, stubs::WINHTTP_STUB_BASE, winhttp::WINHTTP_STUBS)?;
+    map_stub_table(space, stubs::EXTRA_STUB_BASE, extras::EXTRA_STUBS)?;
+    map_stub_table(space, stubs::EXTRA_STUB_BASE + 0x8000, extras::EXTRA_STUBS_2)?;
     Ok(WIN32_STUB_BASE)
 }
 
@@ -281,11 +284,12 @@ pub fn bind_imports_for(
                 stub.or(from_dll)
             }
             ImportTarget::Ordinal(ord) => {
-                if pid != 0 {
+                let from_loaded = if pid != 0 {
                     dll::resolve_loaded(pid, &slot.dll, None, Some(*ord as u32))
                 } else {
                     None
-                }
+                };
+                from_loaded.or_else(|| stubs::ordinal_lookup(&slot.dll, *ord as u32))
             }
         };
         match resolved {

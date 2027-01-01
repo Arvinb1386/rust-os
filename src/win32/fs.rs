@@ -6,6 +6,7 @@
 //! File contents are buffered in memory and flushed to FAT32 on
 //! `FlushFileBuffers`/`CloseHandle` (and when the task exits).
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -28,7 +29,7 @@ const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
 const INVALID_FILE_SIZE: u32 = 0xFFFF_FFFF;
 const INVALID_SET_FILE_POINTER: u32 = 0xFFFF_FFFF;
 
-const MAX_WIN_FILE_SIZE: usize = 256 * 1024;
+const MAX_WIN_FILE_SIZE: usize = 16 * 1024 * 1024;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
@@ -881,7 +882,7 @@ fn find_first_file_a(path_addr: u64, out_addr: u64) -> u64 {
     }
 }
 
-fn find_next_file_a(h: u64, out_addr: u64) -> u64 {
+pub(super) fn find_next_file_a(h: u64, out_addr: u64) -> u64 {
     let Some(handle) = take_handle(h) else {
         api::set_last_error(ERROR_INVALID_HANDLE);
         return 0;
@@ -1158,4 +1159,509 @@ pub(crate) fn crt_flush(h: u64) -> bool {
 /// `fclose`: flushes and releases the handle.
 pub(crate) fn crt_close(h: u64) -> bool {
     close_handle(h) != 0
+}
+
+// --- wide-string file API helpers used by `src/win32/extras.rs` -----------------
+
+pub(super) fn to_fs_path_pub(raw: &str, cwd: &str) -> Result<String, u32> {
+    to_fs_path(raw, cwd)
+}
+
+pub(super) fn path_w(addr: u64) -> Result<String, u32> {
+    resolve_w(addr)
+}
+
+pub(super) fn get_file_attributes_w(path_addr: u64) -> u64 {
+    let fs_path = match resolve_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return INVALID_FILE_ATTRIBUTES as u64;
+        }
+    };
+    match program::metadata(&fs_path) {
+        Ok(e) => {
+            api::set_last_error(0);
+            if e.is_dir {
+                FILE_ATTRIBUTE_DIRECTORY as u64
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE as u64
+            }
+        }
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            INVALID_FILE_ATTRIBUTES as u64
+        }
+    }
+}
+
+pub(super) fn get_file_attributes_ex_w(path_addr: u64, level: u32, out: u64) -> u64 {
+    let fs_path = match resolve_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    let meta = match program::metadata(&fs_path) {
+        Ok(e) => e,
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            return 0;
+        }
+    };
+    let attrs = if meta.is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_ARCHIVE };
+    let ft = meta
+        .mtime
+        .saturating_add(11_644_473_600)
+        .saturating_mul(10_000_000);
+    if level == 1 {
+        // GetFileAttributesExW -> WIN32_FILE_ATTRIBUTE_DATA (36 bytes)
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(&attrs.to_le_bytes());
+        b[4..12].copy_from_slice(&ft.to_le_bytes());
+        b[12..20].copy_from_slice(&ft.to_le_bytes());
+        b[20..28].copy_from_slice(&ft.to_le_bytes());
+        let size = if meta.is_dir { 0u64 } else { meta.size as u64 };
+        b[28..32].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+        b[32..36].copy_from_slice(&((size & 0xFFFF_FFFF) as u32).to_le_bytes());
+        if !api::wr_bytes(out, &b) {
+            api::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    } else {
+        let mut b = [0u8; 32];
+        b[0..4].copy_from_slice(&attrs.to_le_bytes());
+        let size = if meta.is_dir { 0u64 } else { meta.size as u64 };
+        b[4..8].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+        b[8..12].copy_from_slice(&((size & 0xFFFF_FFFF) as u32).to_le_bytes());
+        b[12..20].copy_from_slice(&ft.to_le_bytes());
+        b[20..28].copy_from_slice(&ft.to_le_bytes());
+        b[28..36.min(32)].copy_from_slice(&ft.to_le_bytes()[..4.min(4)]);
+        if !api::wr_bytes(out, &b) {
+            api::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    api::set_last_error(0);
+    1
+}
+
+pub(super) fn delete_file_w(path_addr: u64) -> u64 {
+    let fs_path = match resolve_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    if fs_path == "/" || program::metadata(&fs_path).map(|e| e.is_dir).unwrap_or(false) {
+        api::set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    match program::delete_file(&fs_path) {
+        Ok(()) => {
+            api::set_last_error(0);
+            1
+        }
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            0
+        }
+    }
+}
+
+pub(super) fn create_directory_w(path_addr: u64) -> u64 {
+    let fs_path = match resolve_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    match program::mkdir(&fs_path) {
+        Ok(()) => {
+            api::set_last_error(0);
+            1
+        }
+        Err(e) => {
+            api::set_last_error(if e == "already exists" {
+                ERROR_ALREADY_EXISTS
+            } else {
+                map_fs_error(e)
+            });
+            0
+        }
+    }
+}
+
+pub(super) fn remove_directory_w(path_addr: u64) -> u64 {
+    let fs_path = match resolve_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    match program::rmdir(&fs_path) {
+        Ok(()) => {
+            api::set_last_error(0);
+            1
+        }
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            0
+        }
+    }
+}
+
+pub(super) fn move_file_ex_w(from_addr: u64, to_addr: u64, flags: u32) -> u64 {
+    let from = match resolve_w(from_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    let to = match resolve_w(to_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    if flags & 1 != 0 && program::metadata(&to).is_ok() {
+        api::set_last_error(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    match program::rename(&from, &to) {
+        Ok(()) => {
+            api::set_last_error(0);
+            1
+        }
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            0
+        }
+    }
+}
+
+pub(super) fn copy_file_w(from_addr: u64, to_addr: u64) -> u64 {
+    let from = match resolve_w(from_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    let to = match resolve_w(to_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    let data = match program::read_file(&from) {
+        Ok(d) => d,
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            return 0;
+        }
+    };
+    match program::write_file(&to, &data) {
+        Ok(()) => {
+            api::set_last_error(0);
+            1
+        }
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            0
+        }
+    }
+}
+
+pub(super) fn find_first_file_w(path_addr: u64, out_addr: u64) -> u64 {
+    let raw = match read_path_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return INVALID_HANDLE_VALUE;
+        }
+    };
+    let cwd = task::win_cwd_current();
+    let fs_path = match to_fs_path(&raw, &cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return INVALID_HANDLE_VALUE;
+        }
+    };
+    find_first_common(&fs_path, out_addr)
+}
+
+fn find_first_common(fs_path: &str, out_addr: u64) -> u64 {
+    let (dir, pattern) = resolve_find(fs_path);
+    let entries = match program::list_dir(&dir) {
+        Ok(e) => e,
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            return INVALID_HANDLE_VALUE;
+        }
+    };
+    let matches: Vec<FatEntry> = entries
+        .into_iter()
+        .filter(|e| wildcard_match(&pattern, &e.name))
+        .collect();
+    if matches.is_empty() {
+        api::set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    if !write_find_data(out_addr, &matches[0]) {
+        api::set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    match insert_handle(WinHandle::Find(FindState { entries: matches, index: 1 })) {
+        Some(h) => {
+            api::set_last_error(0);
+            h
+        }
+        None => {
+            api::set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
+pub(super) fn get_current_directory_w(len: u64, buf: u64) -> u64 {
+    let cwd = task::win_cwd_current();
+    let need = cwd.chars().count() + 1;
+    if buf == 0 || (len as usize) < need {
+        api::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return need as u64;
+    }
+    if !api::wr_wide(buf, len as usize, &cwd) {
+        api::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    api::set_last_error(0);
+    (need - 1) as u64
+}
+
+pub(super) fn set_current_directory_w(path_addr: u64) -> u64 {
+    let fs_path = match resolve_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    match program::metadata(&fs_path) {
+        Ok(e) if e.is_dir => {
+            let cwd = fs_to_win(&fs_path);
+            task::set_win_cwd_current(&cwd);
+            api::set_last_error(0);
+            1
+        }
+        Ok(_) => {
+            api::set_last_error(ERROR_DIRECTORY);
+            0
+        }
+        Err(e) => {
+            api::set_last_error(map_fs_error(e));
+            0
+        }
+    }
+}
+
+pub(super) fn get_full_path_name_w(path_addr: u64, len: u64, out: u64, file_part_out: u64) -> u64 {
+    let raw = match read_path_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    let cwd = task::win_cwd_current();
+    let fs_path = match to_fs_path(&raw, &cwd) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    let win = fs_to_win(&fs_path);
+    let need = win.chars().count() + 1;
+    if out == 0 || (len as usize) < need {
+        return need as u64;
+    }
+    if !api::wr_wide(out, len as usize, &win) {
+        api::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if file_part_out != 0 {
+        let chars: Vec<char> = win.chars().collect();
+        let mut idx = 0;
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '\\' || *c == '/' {
+                idx = i + 1;
+            }
+        }
+        let _ = api::wr_u32(file_part_out, 0);
+        // lpFilePart receives a pointer into lpBuffer
+        let units: usize = chars[..idx].iter().map(|c| c.len_utf16()).sum();
+        let ptr = out + (units as u64) * 2;
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&ptr.to_le_bytes());
+        api::wr_bytes(file_part_out, &b[..8.min(4)]);
+        api::wr_bytes(file_part_out, &b[..4]);
+    }
+    api::set_last_error(0);
+    (need - 1) as u64
+}
+
+pub(super) fn get_long_path_name_w(path_addr: u64, out: u64, len: u64) -> u64 {
+    let raw = match read_path_w(path_addr) {
+        Ok(p) => p,
+        Err(e) => {
+            api::set_last_error(e);
+            return 0;
+        }
+    };
+    let need = raw.chars().count() + 1;
+    if out == 0 || (len as usize) < need {
+        return need as u64;
+    }
+    api::wr_wide(out, len as usize, &raw);
+    api::set_last_error(0);
+    (need - 1) as u64
+}
+
+pub(super) fn get_final_path_name_by_handle_w(h: u64, out: u64, len: u64) -> u64 {
+    let path = with_handle(h, |e| match e {
+        WinHandle::File(f) => Some(f.path.clone()),
+        _ => None,
+    })
+    .flatten();
+    let Some(fs_path) = path else {
+        api::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let win = format!("\\\\?\\{}", fs_to_win(&fs_path));
+    let need = win.chars().count() + 1;
+    if out == 0 || (len as usize) < need {
+        return need as u64;
+    }
+    api::wr_wide(out, len as usize, &win);
+    (need - 1) as u64
+}
+
+pub(super) fn get_temp_path_w(len: u64, buf: u64) -> u64 {
+    let tmp = String::from("C:\\TEMP\\");
+    let need = tmp.chars().count() + 1;
+    if buf == 0 || (len as usize) < need {
+        return need as u64;
+    }
+    api::wr_wide(buf, len as usize, &tmp);
+    (need - 1) as u64
+}
+
+pub(super) fn get_file_size_ex(h: u64, out: u64) -> u64 {
+    let Some(handle) = take_handle(h) else {
+        api::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let WinHandle::File(f) = handle else {
+        put_handle(h, handle);
+        api::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let size = f.data.len() as u64;
+    put_handle(h, WinHandle::File(f));
+    if out != 0 && !api::wr_bytes(out, &size.to_le_bytes()) {
+        api::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    api::set_last_error(0);
+    1
+}
+
+pub(super) fn set_file_pointer_ex(h: u64, dist: i64, out: u64, method: u32) -> u64 {
+    let Some(handle) = take_handle(h) else {
+        api::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let WinHandle::File(mut f) = handle else {
+        put_handle(h, handle);
+        api::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    let base = match method {
+        0 => 0i64,
+        1 => f.pos as i64,
+        2 => f.data.len() as i64,
+        _ => {
+            put_handle(h, WinHandle::File(f));
+            api::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    };
+    let target = base.saturating_add(dist);
+    if target < 0 {
+        put_handle(h, WinHandle::File(f));
+        api::set_last_error(ERROR_NEGATIVE_SEEK);
+        return 0;
+    }
+    if target as usize > MAX_WIN_FILE_SIZE {
+        put_handle(h, WinHandle::File(f));
+        api::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    f.pos = target as usize;
+    put_handle(h, WinHandle::File(f));
+    if out != 0 {
+        api::wr_bytes(out, &(target as u64).to_le_bytes());
+    }
+    api::set_last_error(0);
+    1
+}
+
+pub(super) fn set_file_time_handle(h: u64, _creation: i64, _access: i64, _write: i64) -> u64 {
+    if !handle_exists(h) {
+        api::set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    api::set_last_error(0);
+    1
+}
+
+pub(super) fn disk_free_space_ex_w(dir_addr: u64, avail: u64, total: u64, free: u64) -> u64 {
+    if dir_addr != 0 && resolve_w(dir_addr).is_err() {
+        api::set_last_error(ERROR_PATH_NOT_FOUND);
+        return 0;
+    }
+    let total_bytes: u64 = 64 * 1024 * 1024;
+    let free_bytes: u64 = 48 * 1024 * 1024;
+    if avail != 0 {
+        api::wr_bytes(avail, &free_bytes.to_le_bytes());
+    }
+    if total != 0 {
+        api::wr_bytes(total, &total_bytes.to_le_bytes());
+    }
+    if free != 0 {
+        api::wr_bytes(free, &free_bytes.to_le_bytes());
+    }
+    api::set_last_error(0);
+    1
+}
+
+pub(super) fn read_file_handle_pub(h: u64, buf: u64, len: u64, got: u64) -> u64 {
+    read_file_handle(h, buf, len, got)
+}
+
+pub(super) fn write_file_handle_pub(h: u64, buf: u64, len: u64, wrote: u64) -> u64 {
+    write_file_handle(h, buf, len, wrote)
+}
+
+pub(super) fn close_handle_pub(h: u64) -> u64 {
+    close_handle(h)
 }

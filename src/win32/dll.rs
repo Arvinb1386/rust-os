@@ -37,9 +37,10 @@ pub const MAX_LOADED_DLLS: usize = 64;
 const MAX_FORWARD_DEPTH: u8 = 8;
 
 use super::api::{
-    ADVAPI32_BASE, BCRYPT_BASE, BCRYPT_PRIMITIVES_BASE, COMCTL32_BASE, CRYPT32_BASE, GDI32_BASE,
-    KERNEL32_BASE, MSVCRT_BASE, OLE32_BASE, OLEAUT32_BASE, SHELL32_BASE, USER32_BASE, WINHTTP_BASE,
-    WS2_32_BASE,
+    ADVAPI32_BASE, BCRYPT_BASE, BCRYPT_PRIMITIVES_BASE, COMCTL32_BASE, COMDLG32_BASE, CRYPT32_BASE,
+    DBGHELP_BASE, DWMAPI_BASE, GDI32_BASE, IMM32_BASE, KERNEL32_BASE, MSIMG32_BASE, MSVCRT_BASE,
+    OLE32_BASE, OLEAUT32_BASE, SENSAPI_BASE, SHELL32_BASE, SHLWAPI_BASE, USER32_BASE, UXTHEME_BASE,
+    VERSION_BASE, WINHTTP_BASE, WININET_BASE, WINTRUST_BASE, WS2_32_BASE,
 };
 
 #[derive(Clone, Debug)]
@@ -97,6 +98,18 @@ pub fn builtin_base(name: &str) -> Option<u64> {
         "bcryptprimitives.dll" => Some(BCRYPT_PRIMITIVES_BASE),
         "crypt32.dll" => Some(CRYPT32_BASE),
         "winhttp.dll" => Some(WINHTTP_BASE),
+        "comdlg32.dll" => Some(COMDLG32_BASE),
+        "shlwapi.dll" => Some(SHLWAPI_BASE),
+        "uxtheme.dll" => Some(UXTHEME_BASE),
+        "version.dll" => Some(VERSION_BASE),
+        "dwmapi.dll" => Some(DWMAPI_BASE),
+        "imm32.dll" => Some(IMM32_BASE),
+        "dbghelp.dll" => Some(DBGHELP_BASE),
+        "msimg32.dll" => Some(MSIMG32_BASE),
+        "sensapi.dll" => Some(SENSAPI_BASE),
+        "wininet.dll" => Some(WININET_BASE),
+        "wintrust.dll" => Some(WINTRUST_BASE),
+        "gdiplus.dll" => Some(UXTHEME_BASE),
         _ => None,
     }
 }
@@ -118,6 +131,17 @@ pub fn builtin_name(base: u64) -> Option<&'static str> {
         BCRYPT_PRIMITIVES_BASE => Some("bcryptprimitives.dll"),
         CRYPT32_BASE => Some("crypt32.dll"),
         WINHTTP_BASE => Some("winhttp.dll"),
+        COMDLG32_BASE => Some("comdlg32.dll"),
+        SHLWAPI_BASE => Some("shlwapi.dll"),
+        UXTHEME_BASE => Some("uxtheme.dll"),
+        VERSION_BASE => Some("version.dll"),
+        DWMAPI_BASE => Some("dwmapi.dll"),
+        IMM32_BASE => Some("imm32.dll"),
+        DBGHELP_BASE => Some("dbghelp.dll"),
+        MSIMG32_BASE => Some("msimg32.dll"),
+        SENSAPI_BASE => Some("sensapi.dll"),
+        WININET_BASE => Some("wininet.dll"),
+        WINTRUST_BASE => Some("wintrust.dll"),
         _ => None,
     }
 }
@@ -365,8 +389,10 @@ fn resolve_export_depth(
         return None;
     }
     if let Some(dll) = builtin_name(hmodule) {
-        let n = name?;
-        return stubs::lookup(dll, n);
+        if let Some(n) = name {
+            return stubs::lookup(dll, n);
+        }
+        return ordinal.and_then(|o| stubs::ordinal_lookup(dll, o));
     }
     let export = find_export(pid, hmodule, name, ordinal)?;
     if let Some(fwd) = export.forwarder {

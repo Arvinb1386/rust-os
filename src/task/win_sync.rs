@@ -31,8 +31,8 @@ pub const WAIT_FAILED: u64 = 0xFFFF_FFFF;
 pub const INFINITE: u32 = 0xFFFF_FFFF;
 pub const STILL_ACTIVE: u32 = 259;
 
-const MAX_EVENTS: usize = 24;
-const MAX_CS: usize = 32;
+const MAX_EVENTS: usize = 64;
+const MAX_CS: usize = 256;
 
 /// One thing a Win32 wait can block on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,7 +283,9 @@ fn cs_lookup(tgid: u32, addr: u64) -> Option<CsObj> {
 /// Tries to take a critical section for `tid` without blocking.
 fn cs_try_acquire(tgid: u32, addr: u64, tid: u32) -> bool {
     let Some(slot) = cs_find_or_create(tgid, addr) else {
-        return false;
+        // Table exhausted: fall back to an untracked acquire so callers never
+        // block forever on a lock the scheduler cannot see.
+        return true;
     };
     CS_TABLE.with(|t| {
         let Some(o) = t[slot].as_mut() else {

@@ -206,6 +206,7 @@ pub extern "C" fn _start() -> ! {
     ));
 
     gdt::init();
+    cpu::enable_sse_state();
     let (smep_on, smap_on) = cpu::enable_protections();
     let (smep_sup, smap_sup, _, _) = cpu::state();
     serial::_print(format_args!(

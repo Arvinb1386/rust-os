@@ -224,8 +224,31 @@ def make_smoke_disk(iso_root: Path, tag: str) -> Path:
     services = BUILD / f"smoke-services-{tag}.conf"
     services.write_text(SMOKE_SERVICES_TEXT, encoding="ascii", newline="\n")
     run_checked([mcopy, "-i", addr, str(services), "::/etc/services"])
+    stage_notepadpp(addr, mmd, mcopy, tag)
     print(f"smoke disk: {disk.relative_to(ROOT)} ({SMOKE_DISK_MIB} MiB, FAT32 @ LBA {SMOKE_PART_START})")
     return disk
+
+
+NOTEPADPP_CACHE = BUILD / "notepadpp" / "extracted"
+
+
+def stage_notepadpp(addr: str, mmd: str, mcopy: str, tag: str) -> bool:
+    """Copies the cached Notepad++ portable tree onto the smoke disk at
+    /apps/notepadpp (signed with the dev key so verified boot accepts the exe).
+    The staged copy is per-tag so parallel UEFI/BIOS runs never share it."""
+    exe = NOTEPADPP_CACHE / "notepad++.exe"
+    if not exe.is_file():
+        print("smoke disk: Notepad++ not cached (run scripts/fetch_notepadpp.py to include it)")
+        return False
+    staged = BUILD / "notepadpp" / f"staged-{tag}"
+    if staged.exists():
+        shutil.rmtree(staged)
+    shutil.copytree(NOTEPADPP_CACHE, staged)
+    sign_binary.ensure_signed(staged / "notepad++.exe")
+    run_checked([mmd, "-i", addr, "::/apps"])
+    run_checked([mcopy, "-i", addr, "-s", str(staged), "::/apps/notepadpp"])
+    print("smoke disk: Notepad++ x64 portable staged at /apps/notepadpp")
+    return True
 
 
 def make_smoke_iso(iso_root: Path, cmdline_extra: str, version: str, tag: str) -> Path:
@@ -461,9 +484,19 @@ def analyze(
     expect_js: bool = False,
     expected_seed: int | None = None,
     quick: bool = False,
+    only_notepadpp: bool = False,
 ) -> tuple[list[str], list[str]]:
     smoke_lines = [ln.strip() for ln in log_text.splitlines() if "SMOKE:" in ln]
     problems: list[str] = []
+    if only_notepadpp:
+        if "KERNEL PANIC" in log_text:
+            problems.append("kernel panic detected in serial log")
+        if not any("SMOKE: notepadpp PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: notepadpp PASS'")
+        for ln in smoke_lines:
+            if " FAIL " in f" {ln} ":
+                problems.append(f"kernel reported failure: {ln}")
+        return smoke_lines, problems
 
     if "KERNEL PANIC" in log_text:
         problems.append("kernel panic detected in serial log")
@@ -555,6 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-build", action="store_true", help="reuse the existing build/iso_root instead of running 'make iso'")
     ap.add_argument("--fast", action="store_true", help="build and run the release-fast cargo profile (thin LTO) instead of release")
     ap.add_argument("--quick", action="store_true", help="local iteration mode: builds --fast and skips the slow fuzz + JS-engine self-tests in the guest")
+    ap.add_argument("--only-notepadpp", action="store_true", help="run only the Notepad++ compatibility check in the guest (fast local loop)")
     ap.add_argument("--accel", choices=["auto", "kvm", "whpx", "tcg"], default="auto",
                     help="QEMU accelerator (default: auto = kvm on Linux, whpx on Windows, else tcg)")
     ap.add_argument("--qemu", default=None, help="path to qemu-system-x86_64")
@@ -621,10 +655,13 @@ def main() -> int:
 
     server_proc: subprocess.Popen | None = None
     try:
-        expect_download = args.manifest_url is None
+        expect_download = args.manifest_url is None and not args.only_notepadpp
         if args.js_test and not expect_download:
             ap.error("--js-test uses the local update server; do not pass --manifest-url")
-        if expect_download:
+        if args.only_notepadpp:
+            server_proc, port = None, 0
+            manifest_url = "http://10.0.2.2:1/latest.json"
+        elif expect_download:
             server_proc, port = start_update_server(kernel_elf(profile), args.mode)
             manifest_url = f"http://10.0.2.2:{port}/latest.json"
         else:
@@ -642,6 +679,8 @@ def main() -> int:
             smoke_cmdline += f" smoke_js=http://10.0.2.2:{port}/js-test.html"
         if args.quick:
             smoke_cmdline += " smoke_quick=1"
+        if args.only_notepadpp:
+            smoke_cmdline += " smoke_only=notepadpp"
         iso = make_smoke_iso(iso_root, smoke_cmdline, version, args.mode)
 
         serial_rel = f"build/smoke-serial-{args.mode}.log"
@@ -679,6 +718,7 @@ def main() -> int:
         smoke_lines, problems = analyze(
             text, expect_download, args.browser_url is not None, args.js_test,
             expected_seed=fuzz_seed, quick=args.quick,
+            only_notepadpp=args.only_notepadpp,
         )
         if timed_out:
             problems.insert(0, f"QEMU did not power off within {args.timeout}s (killed)")

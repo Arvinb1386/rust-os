@@ -12,6 +12,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 pub const CR4_SMEP: u64 = 1 << 20;
 pub const CR4_SMAP: u64 = 1 << 21;
+pub const CR4_OSFXSR: u64 = 1 << 9;
+pub const CR4_OSXMMEXCPT: u64 = 1 << 10;
 
 const CPUID_SMEP_BIT: u32 = 1 << 7;
 const CPUID_SMAP_BIT: u32 = 1 << 20;
@@ -24,6 +26,17 @@ const STATE_SMAP_ENABLED: u8 = 1 << 3;
 static STATE: AtomicU8 = AtomicU8::new(0);
 
 #[inline]
+/// Enables SSE/SSE2 state saving in the kernel (CR4.OSFXSR/OSXMMEXCPT). x86_64
+/// requires SSE2, but firmware may leave the enable bits clear, which turns the
+/// first XMM instruction (MSVC's `memset` uses `movq xmm`) into a #UD.
+pub fn enable_sse_state() {
+    let cr4 = read_cr4();
+    let want = cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT;
+    if want != cr4 {
+        unsafe { write_cr4(want) };
+    }
+}
+
 pub fn read_cr4() -> u64 {
     let cr4: u64;
     unsafe {

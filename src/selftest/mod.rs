@@ -64,6 +64,9 @@ pub struct SmokeConfig {
     pub fuzz_seed: Option<u64>,
     /// Local quick mode (smoke_quick=1): skip the slow fuzz and JS-engine checks.
     pub quick: bool,
+    /// Run only one named check (smoke_only=notepadpp), used by the local app
+    /// compatibility loop.
+    pub only: Option<String>,
 }
 
 fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
@@ -104,6 +107,9 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
         .map(String::from);
     let fuzz_seed = cmdline_value(cmdline, "smoke_seed").and_then(parse_fuzz_seed);
     let quick = cmdline_value(cmdline, "smoke_quick").is_some_and(|v| v == "1" || v == "true");
+    let only = cmdline_value(cmdline, "smoke_only")
+        .filter(|v| !v.is_empty())
+        .map(String::from);
     Some(SmokeConfig {
         manifest_url,
         ping_target,
@@ -113,6 +119,7 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
         crypto_url,
         fuzz_seed,
         quick,
+        only,
     })
 }
 
@@ -2104,6 +2111,13 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     ));
 
     let mut t = Tally { pass: 0, fail: 0 };
+    if let Some(only) = cfg.only.as_deref() {
+        if only == "notepadpp" {
+            win32::run_win32_notepadpp(&mut t);
+            marker(&format!("DONE pass={} fail={}", t.pass, t.fail));
+            sysinfo::power_shutdown();
+        }
+    }
     let fuzz_seed = cfg.fuzz_seed.unwrap_or_else(crate::rng::next_u64);
 
     // CPU-side checks first: they need no network and run before DHCP touches the NIC.
@@ -2150,6 +2164,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     gui_app::run_gui_app(&mut t);
     win32::run_win32_gui(&mut t);
     win32::run_win32_uictl(&mut t);
+    win32::run_win32_notepadpp(&mut t);
 
     if let Some(lease) = run_dhcp(&mut t) {
         let target = cfg.ping_target.unwrap_or(lease.gateway);

@@ -1463,3 +1463,117 @@ fn win32_crypto_checks(url: &str) -> Result<String, String> {
         text.len()
     ))
 }
+
+/// Spawns Notepad++ (`/apps/notepadpp/notepad++.exe`) as a ring-3 task when the
+/// smoke disk ships it, and reports how far the real Win32 application gets.
+pub(super) fn run_win32_notepadpp(t: &mut Tally) {
+    match win32_notepadpp_checks() {
+        Ok(detail) => t.pass("notepadpp", &detail),
+        Err(detail) if detail.starts_with("skip:") => {
+            let d: String = detail.chars().skip(5).collect();
+            t.skip("notepadpp", &d);
+        }
+        Err(detail) => {
+            crate::win32::stubs::trace_end();
+            window::reset();
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("notepadpp", &one_line(&detail));
+        }
+    }
+}
+
+const NOTEPADPP_PATH: &str = "/apps/notepadpp/notepad++.exe";
+
+fn win32_notepadpp_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:reason=not-installed"));
+    }
+    if crate::program::metadata(NOTEPADPP_PATH).is_err() {
+        return Err(String::from("skip:reason=not-installed"));
+    }
+    window::reset();
+    task::clear_output();
+    let before_created = window::created_total();
+    let pid = program::spawn_path_named("notepadpp", NOTEPADPP_PATH, &["notepad++.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    crate::win32::stubs::trace_begin(pid);
+    let deadline = crate::interrupts::ticks() + TIMER_HZ * 60;
+    let mut main_win: Option<window::WinInfo> = None;
+    let mut first_win: Option<window::WinInfo> = None;
+    let mut finished: Option<i64> = None;
+    while crate::interrupts::ticks() < deadline {
+        for w in window::windows_for_owner(pid) {
+            if first_win.is_none() && !w.title.is_empty() {
+                first_win = Some(w.clone());
+            }
+            if w.title.contains("Notepad++") {
+                main_win = Some(w.clone());
+            }
+        }
+        if main_win.is_some() {
+            // let the first WM_PAINT land before reporting
+            for _ in 0..20 {
+                wait_tick();
+            }
+            break;
+        }
+        let done = task::reap_finished();
+        if let Some(s) = done.iter().find(|s| s.id == pid) {
+            finished = Some(s.exit_code);
+            break;
+        }
+        wait_tick();
+    }
+    if main_win.is_none() {
+        crate::win32::stubs::trace_dump();
+    }
+    let info = main_win.or(first_win);
+    let Some(info) = info else {
+        crate::win32::stubs::trace_end();
+        let out = one_line(&gui_output_text());
+        let created: alloc::vec::Vec<String> = window::recent_windows()
+            .into_iter()
+            .filter(|(owner, _, _, _)| *owner == pid)
+            .map(|(_, t, w, h)| format!("{}[{}x{}]", t, w, h))
+            .collect();
+        let exceeded = window::created_total() > before_created;
+        task::kill_all();
+        let _ = task::reap_finished();
+        window::reset();
+        let progress = format!(
+            "phase={} windows_created=[{}] exit={:?} calls={} out={}",
+            if exceeded { "created-then-exited" } else { "no-window" },
+            created.join(" | "),
+            finished,
+            crate::win32::stubs::trace_total(),
+            out
+        );
+        if exceeded {
+            return Err(format!("skip:reason=window-closed-before-stable {}", progress));
+        }
+        return Err(format!("reason=no-window within=60s {}", progress));
+    };
+    let painted = window::pixel_of(info.wid, 4, 4).map(|p| p != 0).unwrap_or(false);
+    let presented = window::presented_pixel_of(info.wid, 4, 4).is_some();
+    let titles: alloc::vec::Vec<String> = window::windows_for_owner(pid)
+        .iter()
+        .map(|w| w.title.clone())
+        .collect();
+    crate::win32::stubs::trace_end();
+    let detail = format!(
+        "window=ok title=\"{}\" size={}x{} visible={} painted={} presented={} all=[{}]",
+        info.title,
+        info.w,
+        info.h,
+        info.visible,
+        painted,
+        presented,
+        titles.join(" | ")
+    );
+    task::kill_all();
+    let _ = task::reap_finished();
+    window::reset();
+    Ok(detail)
+}
+

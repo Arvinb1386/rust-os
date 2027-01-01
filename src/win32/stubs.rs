@@ -174,6 +174,8 @@ pub mod id {
     pub const SEH_RET_TRAMPOLINE: u32 = 0xFFFF_FFFB;
 }
 
+use alloc::vec::Vec;
+
 pub struct StubDef {
     pub dll: &'static str,
     pub name: &'static str,
@@ -359,9 +361,14 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
     n
 }
 
-/// Compile-time guard: kernel32 stubs (two pages) must not overlap advapi32's
-/// stub page at `ADVAPI_STUB_BASE`.
-const _: () = assert!(STUBS.len() <= 2 * STUB_SLOTS_PER_PAGE);
+/// Compile-time guard: every stub table stays inside its 64 KiB (16-page) block.
+const STUB_BLOCK_SLOTS: usize = 16 * STUB_SLOTS_PER_PAGE;
+const _: () = assert!(STUBS.len() <= STUB_BLOCK_SLOTS);
+const _: () = assert!(crate::win32::extras::EXTRA_STUBS.len() <= 8 * STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::extras::EXTRA_STUBS_2.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::registry::ADVAPI_STUBS.len() <= STUB_BLOCK_SLOTS);
+const _: () = assert!(crate::win32::gui::USER32_STUBS.len() <= STUB_BLOCK_SLOTS);
+const _: () = assert!(crate::win32::gui::GDI32_STUBS.len() <= STUB_BLOCK_SLOTS);
 const _: () = assert!(crate::win32::crt::CRT_STUBS.len() <= 2 * STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::winsock::WINSOCK_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::com::OLE32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
@@ -403,31 +410,35 @@ pub fn thread_return_trampoline() -> u64 {
 }
 
 /// Base of the `advapi32.dll` registry stub pages (after the two kernel32 pages).
-pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x2000;
+pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x1_0000;
 /// Base of the `user32.dll` GUI stub page.
-pub const USER32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x3000;
+pub const USER32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x2_0000;
 /// Base of the `gdi32.dll` drawing stub page.
-pub const GDI32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x4000;
+pub const GDI32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x3_0000;
 /// Base of the `msvcrt.dll` C runtime stub pages (two pages).
-pub const CRT_STUB_BASE: u64 = WIN32_STUB_BASE + 0x5000;
+pub const CRT_STUB_BASE: u64 = WIN32_STUB_BASE + 0x4_0000;
 /// Base of the `ws2_32.dll` WinSock stub page (after the two CRT pages).
-pub const WINSOCK_STUB_BASE: u64 = WIN32_STUB_BASE + 0x7000;
+pub const WINSOCK_STUB_BASE: u64 = WIN32_STUB_BASE + 0x5_0000;
 /// Base of the `ole32.dll` COM stub page.
-pub const OLE32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x8000;
+pub const OLE32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x6_0000;
 /// Base of the `oleaut32.dll` BSTR/VARIANT stub page.
-pub const OLEAUT32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x9000;
+pub const OLEAUT32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x7_0000;
 /// Base of the `comctl32.dll` common-controls stub page.
-pub const COMCTL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xA000;
+pub const COMCTL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x8_0000;
 /// Base of the `shell32.dll` shell stub page.
-pub const SHELL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xB000;
+pub const SHELL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x9_0000;
 /// Base of the `bcrypt.dll` CNG stub page.
-pub const BCRYPT_STUB_BASE: u64 = WIN32_STUB_BASE + 0xC000;
+pub const BCRYPT_STUB_BASE: u64 = WIN32_STUB_BASE + 0xA_0000;
 /// Base of the `bcryptprimitives.dll` stub page.
-pub const BCRYPT_PRIMITIVES_STUB_BASE: u64 = WIN32_STUB_BASE + 0xD000;
+pub const BCRYPT_PRIMITIVES_STUB_BASE: u64 = WIN32_STUB_BASE + 0xB_0000;
 /// Base of the `crypt32.dll` stub page.
-pub const CRYPT32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xE000;
+pub const CRYPT32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xC_0000;
 /// Base of the `winhttp.dll` stub page.
-pub const WINHTTP_STUB_BASE: u64 = WIN32_STUB_BASE + 0xF000;
+pub const WINHTTP_STUB_BASE: u64 = WIN32_STUB_BASE + 0xD_0000;
+/// Base of the extra Win32 DLL stub pages (`comdlg32`, `shlwapi`, `uxtheme`,
+/// `version`, `dwmapi`, `imm32`, `dbghelp`, `msimg32`, `sensapi`, `wininet`,
+/// `wintrust` and the additional entry points of the existing DLLs).
+pub const EXTRA_STUB_BASE: u64 = WIN32_STUB_BASE + 0xE_0000;
 
 /// User address of the CRT callback-return trampoline (see `CALLBACK_RET_TRAMPOLINE`).
 pub fn callback_ret_trampoline() -> u64 {
@@ -478,6 +489,28 @@ pub fn lookup(dll: &str, name: &str) -> Option<u64> {
         .or_else(|| lookup_in(crate::win32::crypto::BCRYPT_PRIMITIVES_STUBS, BCRYPT_PRIMITIVES_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::crypto::CRYPT32_STUBS, CRYPT32_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::winhttp::WINHTTP_STUBS, WINHTTP_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::extras::EXTRA_STUBS, EXTRA_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::extras::EXTRA_STUBS_2, EXTRA_STUB_BASE + 0x8000, dll, name))
+}
+
+/// Resolves a by-ordinal import against a built-in DLL's stub table. Windows
+/// system DLLs export a handful of entry points only by ordinal; the table maps
+/// the ordinals Notepad++ (and the like) imports onto their documented names.
+pub fn ordinal_lookup(dll: &str, ordinal: u32) -> Option<u64> {
+    let name = match (dll.to_ascii_lowercase().as_str(), ordinal) {
+        ("comctl32.dll", 17) => "InitCommonControls",
+        ("comctl32.dll", 345) => "#345",
+        ("comctl32.dll", 381) => "#381",
+        ("comctl32.dll", 410) => "SetWindowSubclass",
+        ("comctl32.dll", 411) => "GetWindowSubclass",
+        ("comctl32.dll", 412) => "RemoveWindowSubclass",
+        ("comctl32.dll", 413) => "DefSubclassProc",
+        ("oleaut32.dll", 4) => "SysAllocStringLen",
+        ("oleaut32.dll", 6) => "SysFreeString",
+        ("shell32.dll", 165) => "SHAddFromPropSheetExtArray",
+        _ => return None,
+    };
+    lookup(dll, name)
 }
 
 /// Looks up a function by name across every stub table (`GetProcAddress` fallback).
@@ -497,7 +530,107 @@ pub fn lookup_name(name: &str) -> Option<u64> {
         "bcryptprimitives.dll",
         "crypt32.dll",
         "winhttp.dll",
+        "comdlg32.dll",
+        "shlwapi.dll",
+        "uxtheme.dll",
+        "version.dll",
+        "dwmapi.dll",
+        "imm32.dll",
+        "dbghelp.dll",
+        "msimg32.dll",
+        "sensapi.dll",
+        "wininet.dll",
+        "wintrust.dll",
     ]
     .into_iter()
     .find_map(|dll| lookup(dll, name))
+}
+
+/// Returns `(dll, name)` for a stub id across every table (diagnostics only).
+pub fn describe(id: u32) -> Option<(&'static str, &'static str)> {
+    fn find(defs: &[StubDef], id: u32) -> Option<(&'static str, &'static str)> {
+        defs.iter()
+            .find(|s| s.id == id)
+            .map(|s| (s.dll, s.name))
+    }
+    find(STUBS, id)
+        .or_else(|| find(crate::win32::registry::ADVAPI_STUBS, id))
+        .or_else(|| find(crate::win32::gui::USER32_STUBS, id))
+        .or_else(|| find(crate::win32::gui::GDI32_STUBS, id))
+        .or_else(|| find(crate::win32::crt::CRT_STUBS, id))
+        .or_else(|| find(crate::win32::winsock::WINSOCK_STUBS, id))
+        .or_else(|| find(crate::win32::com::OLE32_STUBS, id))
+        .or_else(|| find(crate::win32::com::OLEAUT32_STUBS, id))
+        .or_else(|| find(crate::win32::com::COMCTL32_STUBS, id))
+        .or_else(|| find(crate::win32::com::SHELL32_STUBS, id))
+        .or_else(|| find(crate::win32::crypto::BCRYPT_STUBS, id))
+        .or_else(|| find(crate::win32::crypto::BCRYPT_PRIMITIVES_STUBS, id))
+        .or_else(|| find(crate::win32::crypto::CRYPT32_STUBS, id))
+        .or_else(|| find(crate::win32::winhttp::WINHTTP_STUBS, id))
+        .or_else(|| find(crate::win32::extras::EXTRA_STUBS, id))
+        .or_else(|| find(crate::win32::extras::EXTRA_STUBS_2, id))
+}
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+/// Diagnostics: when enabled, records the last Win32 calls of task `TRACE_PID`
+/// in a ring buffer (dumped to COM1 with `trace_dump`).
+pub static TRACE_ON: AtomicBool = AtomicBool::new(false);
+pub static TRACE_PID: AtomicU32 = AtomicU32::new(0);
+static TRACE_COUNT: AtomicU32 = AtomicU32::new(0);
+static TRACE_RING: crate::task::IrqLock<Vec<(&'static str, &'static str, u32)>> =
+    crate::task::IrqLock::new(Vec::new());
+const TRACE_RING_LEN: usize = 200;
+
+pub fn trace_call(stub_id: u32) {
+    if !TRACE_ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let trace_tgid = TRACE_PID.load(Ordering::Relaxed);
+    if crate::task::current_tgid() != trace_tgid && crate::task::current_id() != trace_tgid {
+        return;
+    }
+    let n = TRACE_COUNT.fetch_add(1, Ordering::Relaxed);
+    if n % 1000 == 0 {
+        crate::serial::_print(format_args!("[W32P] calls={} tick={}
+", n, crate::interrupts::ticks()));
+    }
+    let (dll, name) = describe(stub_id).unwrap_or(("?", "?"));
+    if matches!(name, "GetDC" | "ReleaseDC" | "GetDeviceCaps") {
+        return;
+    }
+    let tid = crate::task::current_id();
+    TRACE_RING.with(|r| {
+        if r.len() >= TRACE_RING_LEN {
+            r.remove(0);
+        }
+        r.push((dll, name, tid));
+    });
+}
+
+pub fn trace_begin(pid: u32) {
+    TRACE_COUNT.store(0, Ordering::Relaxed);
+    TRACE_RING.with(|r| r.clear());
+    TRACE_PID.store(pid, Ordering::Relaxed);
+    TRACE_ON.store(true, Ordering::Relaxed);
+}
+
+/// Total Win32 calls recorded for the traced task (diagnostics).
+pub fn trace_total() -> u32 {
+    TRACE_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn trace_end() {
+    TRACE_ON.store(false, Ordering::Relaxed);
+    TRACE_PID.store(0, Ordering::Relaxed);
+}
+
+pub fn trace_dump() {
+    let total = TRACE_COUNT.load(Ordering::Relaxed);
+    crate::serial::_print(format_args!("[W32] total={} last={}:\n", total, TRACE_RING_LEN));
+    TRACE_RING.with(|r| {
+        for (dll, name, tid) in r.iter() {
+            crate::serial::_print(format_args!("  t{} {}!{}\n", tid, dll, name));
+        }
+    });
 }

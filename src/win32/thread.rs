@@ -172,10 +172,12 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Option<Win32Action>
     let a3 = frame.r9;
     let action = match stub_id {
         id::CREATE_THREAD => {
-            let start = a3;
-            let param = stack_arg(frame, 5);
-            let flags = stack_arg(frame, 6) as u32;
-            let tid_ptr = stack_arg(frame, 7);
+            // CreateThread(lpThreadAttributes, dwStackSize, lpStartAddress,
+            // lpParameter, dwCreationFlags, lpThreadId): args 3/4 are r8/r9.
+            let start = a2;
+            let param = a3;
+            let flags = stack_arg(frame, 5) as u32;
+            let tid_ptr = stack_arg(frame, 6);
             match task::spawn_thread(start, param, a2, flags & CREATE_SUSPENDED != 0) {
                 Ok(tid) => {
                     if tid_ptr != 0 {

@@ -241,7 +241,7 @@ pub const GDI32_STUBS: &[StubDef] = &[
     StubDef { dll: "gdi32.dll", name: "DeleteDC", id: gid::DELETE_DC },
 ];
 
-const MAX_CLASSES: usize = 8;
+const MAX_CLASSES: usize = 16;
 const MAX_GUI_WINDOWS: usize = 48;
 const MAX_DCS: usize = 16;
 const MAX_BRUSHES: usize = 16;
@@ -416,6 +416,9 @@ enum WKind {
     ListBox,
     Dialog,
     MsgBox,
+    /// Application-defined child window class (e.g. Scintilla): backed by a
+    /// kernel window so it owns a pixel surface and its own WndProc.
+    CustomChild,
 }
 
 impl WKind {
@@ -834,6 +837,20 @@ fn next_message_step(g: &mut Gui, pid: u32, hwnd_filter: u64) -> (Step, Option<u
             );
         }
     }
+    if let Some((thwnd, tid)) = crate::win32::extras::take_due_timer(pid, now_ms()) {
+        return (
+            Step::Msg(MsgData {
+                hwnd: thwnd,
+                msg: 0x0113,
+                wparam: tid as u64,
+                lparam: 0,
+                time: now_ms(),
+                x: 0,
+                y: 0,
+            }),
+            None,
+        );
+    }
     let count = g.windows.len();
     for wi in 0..count {
         if g.windows[wi].owner != pid || g.windows[wi].destroyed || g.windows[wi].wid == 0 {
@@ -1011,17 +1028,22 @@ fn destroy_window_internal(pid: u32, hwnd: u64) -> bool {
         g.windows[i].visible = false;
         g.windows[i].paint_pending = false;
         let wid = g.windows[i].wid;
-        let is_top = g.windows[i].kind.is_top();
-        if is_top {
+        let kind = g.windows[i].kind;
+        let is_top = kind.is_top();
+        let mut extra_wids: Vec<u32> = Vec::new();
+        if is_top || kind == WKind::CustomChild {
             // Destroy child controls along with their parent.
             for w in g.windows.iter_mut() {
                 if w.parent == hwnd && !w.destroyed {
                     w.destroyed = true;
                     w.visible = false;
+                    if w.wid != 0 {
+                        extra_wids.push(w.wid);
+                    }
                 }
             }
         }
-        if is_top {
+        if is_top || kind == WKind::CustomChild {
             g.push_posted(
                 pid,
                 PostedMsg {
@@ -1037,13 +1059,15 @@ fn destroy_window_internal(pid: u32, hwnd: u64) -> bool {
         }
         let parent = g.windows[i].parent;
         g.repaints.push(if parent != 0 { parent } else { hwnd });
-        let _ = wid;
-        Some(wid)
+        Some((wid, extra_wids))
     });
     match found {
-        Some(wid) => {
+        Some((wid, extra_wids)) => {
             if wid != 0 {
                 let _ = window::close_owned(wid as u64, pid);
+            }
+            for ew in extra_wids {
+                let _ = window::close_owned(ew as u64, pid);
             }
             true
         }
@@ -3386,6 +3410,7 @@ fn dispatch_user_inner(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action 
     Win32Action::Value(ret)
 }
 
+
 fn message_box(pid: u32, frame: &mut InterruptFrame, text_ptr: u64, caption_ptr: u64, utype: u32, wide: bool) -> Win32Action {
     let text = wide_or_ansi(text_ptr, wide).unwrap_or_default();
     let caption = wide_or_ansi(caption_ptr, wide).unwrap_or_default();
@@ -3581,8 +3606,86 @@ fn create_window_ex(
             }));
     if is_child {
         let Some(kind) = standard_class_kind(&class_name) else {
-            set_err(ERROR_CLASS_DOES_NOT_EXIST);
-            return 0;
+            // Application-defined child class (e.g. the editor's "Scintilla"):
+            // create a kernel window so it has a surface, receives WM_PAINT and
+            // input events, and `GetDC(child)` works.
+            let custom = GUI.with(|g| class_lookup(g, pid, class_arg, wide));
+            let Some((_cn, wndproc, _bg)) = custom else {
+                set_err(ERROR_CLASS_DOES_NOT_EXIST);
+                return 0;
+            };
+            let parent_ok = GUI.with(|g| {
+                window_index(g, parent, pid)
+                    .map(|i| g.windows[i].kind.is_top())
+                    .unwrap_or(false)
+            });
+            if !parent_ok {
+                set_err(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            let title = match widestr(title_ptr, wide) {
+                Some(t) => truncate_title(&t),
+                None => String::new(),
+            };
+            let x = stack_arg(frame, 5) as i32;
+            let y = stack_arg(frame, 6) as i32;
+            let mut w = stack_arg(frame, 7) as i32;
+            let mut h = stack_arg(frame, 8) as i32;
+            if w <= 0 {
+                w = 320;
+            }
+            if h <= 0 {
+                h = 200;
+            }
+            let cw = w.clamp(8, window::MAX_WIN_W as i32) as u32;
+            let ch = h.clamp(8, window::MAX_WIN_H as i32) as u32;
+            let wid = window::create_current(&title, cw, ch);
+            if wid == u64::MAX {
+                set_err(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            let vis = style & WS_VISIBLE != 0;
+            let _ = window::set_visible(wid, pid, vis);
+            let hwnd = GUI.with(|g| {
+                if g.windows.len() >= MAX_GUI_WINDOWS {
+                    set_err(ERROR_NOT_ENOUGH_MEMORY);
+                    return 0;
+                }
+                let hwnd = HWND_BASE + g.next_hwnd;
+                g.next_hwnd += 1;
+                g.windows.push(W32Window {
+                    hwnd,
+                    owner: pid,
+                    wid: wid as u32,
+                    wndproc,
+                    kind: WKind::CustomChild,
+                    parent,
+                    id: id_or_menu as u32,
+                    style,
+                    text: title,
+                    list: Vec::new(),
+                    sel: -1,
+                    checked: false,
+                    pressed: false,
+                    enabled: style & WS_DISABLED == 0,
+                    rect: (x, y, w, h),
+                    visible: vis,
+                    destroyed: false,
+                    paint_pending: true,
+                    erase_pending: true,
+                    focus_child: 0,
+                    menu: 0,
+                    menu_open: -1,
+                    menu_hover: -1,
+                    track_popup: None,
+                });
+                hwnd
+            });
+            if hwnd == 0 {
+                let _ = window::close_owned(wid, pid);
+                return 0;
+            }
+            return hwnd;
         };
         let parent_ok = GUI.with(|g| {
             window_index(g, parent, pid)
@@ -4381,4 +4484,234 @@ pub fn dispatch_gdi(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
         }
     };
     Win32Action::Value(ret)
+}
+
+// --- helpers for the extra Win32 DLL surface (`src/win32/extras.rs`) ---------
+
+pub(super) struct ExtraWin {
+    pub hwnd: u64,
+    pub parent: u64,
+    pub wid: u32,
+    pub style: u32,
+    pub visible: bool,
+    pub enabled: bool,
+    pub is_control: bool,
+    pub text: String,
+    pub wndproc: u64,
+    pub id: u32,
+    pub rect: (i32, i32, i32, i32),
+}
+
+fn extra_win_of(w: &W32Window) -> ExtraWin {
+    ExtraWin {
+        hwnd: w.hwnd,
+        parent: w.parent,
+        wid: w.wid,
+        style: w.style,
+        visible: w.visible && !w.destroyed,
+        enabled: w.enabled,
+        is_control: w.kind.is_control(),
+        text: w.text.clone(),
+        wndproc: w.wndproc,
+        id: w.id,
+        rect: w.rect,
+    }
+}
+
+pub(super) fn extra_win(pid: u32, hwnd: u64) -> Option<ExtraWin> {
+    GUI.with(|g| {
+        let i = window_index(g, hwnd, pid)?;
+        if g.windows[i].destroyed {
+            return None;
+        }
+        Some(extra_win_of(&g.windows[i]))
+    })
+}
+
+pub(super) fn extra_wins(pid: u32) -> Vec<ExtraWin> {
+    GUI.with(|g| {
+        g.windows
+            .iter()
+            .filter(|w| w.owner == pid && !w.destroyed)
+            .map(extra_win_of)
+            .collect()
+    })
+}
+
+pub(super) fn extra_set_style(pid: u32, hwnd: u64, style: u32) -> bool {
+    GUI.with(|g| {
+        if let Some(i) = window_index(g, hwnd, pid) {
+            g.windows[i].style = style;
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(super) fn extra_set_rect(pid: u32, hwnd: u64, rect: (i32, i32, i32, i32)) -> bool {
+    GUI.with(|g| {
+        if let Some(i) = window_index(g, hwnd, pid) {
+            g.windows[i].rect = rect;
+            let parent = g.windows[i].parent;
+            if parent != 0 {
+                g.repaints.push(parent);
+            }
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(super) fn extra_focus(pid: u32) -> u64 {
+    GUI.with(|g| {
+        g.windows
+            .iter()
+            .find(|w| w.owner == pid && !w.destroyed && w.focus_child != 0)
+            .map(|w| w.focus_child)
+            .unwrap_or(0)
+    })
+}
+
+pub(super) fn extra_set_focus(pid: u32, hwnd: u64) -> u64 {
+    let r = GUI.with(|g| {
+        let i = window_index(g, hwnd, pid)?;
+        if g.windows[i].kind.is_control() {
+            let parent = g.windows[i].parent;
+            if let Some(pi) = window_index(g, parent, pid) {
+                let old = g.windows[pi].focus_child;
+                g.windows[pi].focus_child = hwnd;
+                g.repaints.push(parent);
+                return Some(old);
+            }
+        }
+        Some(0)
+    });
+    r.unwrap_or(0)
+}
+
+pub(super) fn extra_class_name(pid: u32, hwnd: u64) -> String {
+    GUI.with(|g| {
+        let Some(i) = window_index(g, hwnd, pid) else {
+            return String::new();
+        };
+        let w = &g.windows[i];
+        match w.kind {
+            WKind::Static => String::from("Static"),
+            WKind::Button => String::from("Button"),
+            WKind::Edit => String::from("Edit"),
+            WKind::ListBox => String::from("ListBox"),
+            WKind::Dialog => String::from("#32770"),
+            WKind::MsgBox => String::from("#32770"),
+            WKind::Top | WKind::CustomChild => g
+                .classes
+                .iter()
+                .find(|c| c.owner == pid && c.wndproc == w.wndproc)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| String::from("Window")),
+        }
+    })
+}
+
+pub(super) fn extra_text_out(hdc: u64, x: i32, y: i32, text: &str) -> bool {
+    let pid = task::current_id();
+    GUI.with(|g| {
+        let Some(idx) = dc_index(g, hdc, pid) else {
+            return false;
+        };
+        let (color, bk, mode) = (g.dcs[idx].text_color, g.dcs[idx].bk_color, g.dcs[idx].bk_mode);
+        let clip = match with_target(g, idx, pid, |t| t.size()) {
+            Some((w, h)) => (0, 0, w, h),
+            None => return false,
+        };
+        with_target(g, idx, pid, |t| {
+            tgt_text(t, x, y, text, color, bk, mode, clip)
+        })
+        .is_some()
+    })
+}
+
+pub(super) fn extra_draw_text(hdc: u64, text: &str, rect: (i32, i32, i32, i32), format: u32) -> i32 {
+    let pid = task::current_id();
+    let (l, t, r, b) = rect;
+    let (tw, th) = text_dimensions(text);
+    let mut x = l;
+    let mut y = t;
+    if format & DT_CENTER != 0 {
+        x = l + ((r - l) - tw) / 2;
+    } else if format & DT_RIGHT != 0 {
+        x = r - tw;
+    }
+    if format & DT_VCENTER != 0 {
+        y = t + ((b - t) - th) / 2;
+    }
+    GUI.with(|g| {
+        let Some(idx) = dc_index(g, hdc, pid) else {
+            return 0;
+        };
+        let (color, bk, mode) = (g.dcs[idx].text_color, g.dcs[idx].bk_color, g.dcs[idx].bk_mode);
+        match with_target(g, idx, pid, |tgt| {
+            tgt_text(tgt, x, y, text, color, bk, mode, (l, t, r, b))
+        }) {
+            Some(_) => th,
+            None => 0,
+        }
+    })
+}
+
+pub(super) fn extra_measure_text(text: &str) -> (i32, i32) {
+    text_dimensions(text)
+}
+
+pub(super) fn extra_repaint_window(pid: u32, hwnd: u64) {
+    GUI.with(|g| {
+        if let Some(i) = window_index(g, hwnd, pid) {
+            g.windows[i].paint_pending = true;
+            let parent = g.windows[i].parent;
+            if parent != 0 {
+                g.repaints.push(parent);
+            } else {
+                g.repaints.push(hwnd);
+            }
+        }
+    });
+    flush_repaints();
+}
+
+pub(super) fn extra_win_class_has_proc(pid: u32, class_name: &str) -> bool {
+    GUI.with(|g| {
+        g.classes
+            .iter()
+            .any(|c| c.owner == pid && c.name.eq_ignore_ascii_case(class_name))
+    })
+}
+
+/// Creates an in-memory DC sized to the screen, used for `GetDC(NULL)`.
+pub(super) fn extra_screen_dc() -> u64 {
+    let pid = task::current_id();
+    let (sw, sh) = window::screen_size();
+    let (w, h) = (sw.clamp(8, 1280), sh.clamp(8, 1024));
+    GUI.with(|g| {
+        if g.dcs.len() >= MAX_DCS {
+            return 0;
+        }
+        let hdc = HDC_BASE + g.next_hdc;
+        g.next_hdc += 1;
+        g.dcs.push(DcState {
+            hdc,
+            owner: pid,
+            hwnd: 0,
+            wid: 0,
+            memory: true,
+            w,
+            h,
+            buf: vec![0u32; (w as usize) * (h as usize)],
+            brush: 0,
+            text_color: 0x00FF_FFFF,
+            bk_color: 0,
+            bk_mode: OPAQUE,
+        });
+        hdc
+    })
 }

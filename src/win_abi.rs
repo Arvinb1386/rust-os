@@ -12,6 +12,8 @@
 //!   - `PEB + 0x10`: ImageBaseAddress
 //!   - `PEB + 0x30`: ProcessHeap (placeholder for Phase 3 HeapAlloc)
 
+use alloc::format;
+use alloc::string::String;
 use core::arch::asm;
 use core::ptr;
 
@@ -58,6 +60,9 @@ pub const PEB_OFF_CMDLINE_W_BUF: usize = 0x200;
 const PEB_CMDLINE_W_CAP: usize = 512;
 pub const PEB_OFF_MODULE_PATH_A_BUF: usize = 0x400;
 const PEB_MODULE_PATH_A_CAP: usize = 256;
+pub const PEB_OFF_MODULE_PATH_W: usize = 0xF8;
+pub const PEB_OFF_MODULE_PATH_W_BUF: usize = 0x500;
+const PEB_MODULE_PATH_W_CAP: usize = 512;
 
 /// Writes the x86_64 `IA32_GS_BASE` MSR used by Windows x64 user code (`gs:[...]`).
 #[inline]
@@ -207,11 +212,33 @@ fn peb_write(space: &AddressSpace, offset: usize, bytes: &[u8]) -> bool {
 
 /// Stores the ANSI/wide command line and module path inside the PEB page so the
 /// Win32 stubs (`GetCommandLineA/W`, `GetModuleFileNameA`) can hand them back.
+fn to_windows_path(raw: &str) -> String {
+    let mut out = String::new();
+    if raw.starts_with('/') {
+        out.push_str("C:");
+    }
+    for ch in raw.chars() {
+        out.push(if ch == '/' { '\\' } else { ch });
+    }
+    out
+}
+
 pub fn write_peb_strings(
     space: &AddressSpace,
     cmdline: &str,
     module_path: &str,
 ) -> Result<(), &'static str> {
+    // Win32 apps expect drive-letter paths: map the boot-volume path (/apps/...)
+    // to C:pps\... for GetModuleFileName and GetCommandLine.
+    // Only the leading executable token is a boot-volume path; arguments keep
+    // their spelling (e.g. a WinHTTP path argument such as /net.txt).
+    let cmd_win = match cmdline.find(' ') {
+        Some(i) => format!("{} {}", to_windows_path(&cmdline[..i]), &cmdline[i + 1..]),
+        None => to_windows_path(cmdline),
+    };
+    let module_win = to_windows_path(module_path);
+    let cmdline: &str = &cmd_win;
+    let module_path: &str = &module_win;
     let cmd: &[u8] = cmdline.as_bytes();
     let cmd = &cmd[..cmd.len().min(PEB_CMDLINE_A_CAP - 1)];
     let mut buf = [0u8; PEB_CMDLINE_A_CAP];
@@ -245,6 +272,19 @@ pub fn write_peb_strings(
         return Err("peb-write-failed");
     }
     if !peb_write(space, PEB_OFF_MODULE_PATH_A, &((PEB_ADDR + PEB_OFF_MODULE_PATH_A_BUF as u64).to_le_bytes())) {
+        return Err("peb-write-failed");
+    }
+    let mut wbuf = [0u8; PEB_MODULE_PATH_W_CAP];
+    let wcap = (PEB_MODULE_PATH_W_CAP / 2) - 1;
+    let wn = path.len().min(wcap);
+    for (i, &b) in path[..wn].iter().enumerate() {
+        wbuf[i * 2] = b;
+        wbuf[i * 2 + 1] = 0;
+    }
+    if !peb_write(space, PEB_OFF_MODULE_PATH_W_BUF, &wbuf[..(wn + 1) * 2]) {
+        return Err("peb-write-failed");
+    }
+    if !peb_write(space, PEB_OFF_MODULE_PATH_W, &((PEB_ADDR + PEB_OFF_MODULE_PATH_W_BUF as u64).to_le_bytes())) {
         return Err("peb-write-failed");
     }
     Ok(())
@@ -384,14 +424,15 @@ pub fn setup_pe_tls(space: &AddressSpace, image_base: u64, tls_rva: u32, tls_siz
         return false;
     }
     let dir = image_base.saturating_add(tls_rva as u64);
-    let (Some(start), Some(end), Some(index_va), Some(zero_fill)) = (
+    let (Some(start), Some(end), Some(index_va)) = (
         read_space_u64(space, dir),
         read_space_u64(space, dir + 8),
         read_space_u64(space, dir + 16),
-        read_space_u64(space, dir + 32),
     ) else {
         return false;
     };
+    // SizeOfZeroFill is a 4-byte field at offset 32 (Characteristics at 36).
+    let zero_fill = read_space_u32(space, dir + 32).unwrap_or(0) as u64;
     let raw_size = end.saturating_sub(start);
     let total = raw_size.saturating_add(zero_fill);
     if index_va == 0 || total == 0 || total > vmm::PAGE {

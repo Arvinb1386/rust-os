@@ -557,15 +557,17 @@ def build_code(a: Asm) -> None:
     call("CloseHandle")
 
     # 5. Create 4 worker threads.
+    # CreateThread(lpThreadAttributes, dwStackSize, lpStartAddress, lpParameter,
+    #              dwCreationFlags, lpThreadId): start in r8, param in r9.
     for idx in range(4):
         a.xor32("ecx")
         a.xor32("edx")
-        a.xor32("r8d")
-        a.lea("r9", "worker")
-        a.store_rsp_imm64(0x20, idx + 1)
+        a.lea("r8", "worker")
+        a.r32_imm("r9d", idx + 1)
+        a.store_rsp_imm64(0x20, 0)
         a.store_rsp_imm64(0x28, 0)
         a.lea("rax", f"var_tid{idx}")
-        a.store_reg_rsp("rax", 0x30)
+        a.store_reg_rsp("rax", 0x28)
         call("CreateThread")
         a.test_rax()
         a.jz("ct_fail")
@@ -579,12 +581,12 @@ def build_code(a: Asm) -> None:
     # 6. Suspended thread: STILL_ACTIVE -> ResumeThread -> join -> exit 0x45.
     a.xor32("ecx")
     a.xor32("edx")
-    a.xor32("r8d")
-    a.lea("r9", "worker")
-    a.store_rsp_imm64(0x20, 5)
-    a.store_rsp_imm64(0x28, CREATE_SUSPENDED)
+    a.lea("r8", "worker")
+    a.r32_imm("r9d", 5)
+    a.store_rsp_imm64(0x20, CREATE_SUSPENDED)
+    a.store_rsp_imm64(0x28, 0)
     a.lea("rax", "var_tid5")
-    a.store_reg_rsp("rax", 0x30)
+    a.store_reg_rsp("rax", 0x28)
     call("CreateThread")
     a.test_rax()
     a.jz("sus_fail")

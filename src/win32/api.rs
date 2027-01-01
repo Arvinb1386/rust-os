@@ -48,6 +48,17 @@ pub(crate) const BCRYPT_BASE: u64 = 0x0000_7FFE_000A_0000;
 pub(crate) const BCRYPT_PRIMITIVES_BASE: u64 = 0x0000_7FFE_000B_0000;
 pub(crate) const CRYPT32_BASE: u64 = 0x0000_7FFE_000C_0000;
 pub(crate) const WINHTTP_BASE: u64 = 0x0000_7FFE_000D_0000;
+pub(crate) const COMDLG32_BASE: u64 = 0x0000_7FFE_000E_0000;
+pub(crate) const SHLWAPI_BASE: u64 = 0x0000_7FFE_000F_0000;
+pub(crate) const UXTHEME_BASE: u64 = 0x0000_7FFE_0010_0000;
+pub(crate) const VERSION_BASE: u64 = 0x0000_7FFE_0011_0000;
+pub(crate) const DWMAPI_BASE: u64 = 0x0000_7FFE_0012_0000;
+pub(crate) const IMM32_BASE: u64 = 0x0000_7FFE_0013_0000;
+pub(crate) const DBGHELP_BASE: u64 = 0x0000_7FFE_0014_0000;
+pub(crate) const MSIMG32_BASE: u64 = 0x0000_7FFE_0015_0000;
+pub(crate) const SENSAPI_BASE: u64 = 0x0000_7FFE_0016_0000;
+pub(crate) const WININET_BASE: u64 = 0x0000_7FFE_0017_0000;
+pub(crate) const WINTRUST_BASE: u64 = 0x0000_7FFE_0018_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -437,6 +448,9 @@ fn module_handle_for(name: &str) -> u64 {
     if name.is_empty() {
         return image_base();
     }
+    if let Some(base) = crate::win32::dll::builtin_base(name) {
+        return base;
+    }
     if is_kernel32(name) {
         return KERNEL32_BASE;
     }
@@ -666,6 +680,20 @@ fn dispatch_get_env_var(name_ptr: u64, buf: u64, buf_size: u64) -> u64 {
     bytes.len() as u64
 }
 
+pub(super) fn dispatch_sleep_pub(ms: u64) {
+    dispatch_sleep(ms);
+}
+
+pub(super) fn env_value(name: &str) -> Option<&'static str> {
+    ENV.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| *v)
+}
+
+pub(super) fn env_list() -> &'static [(&'static str, &'static str)] {
+    ENV
+}
+
 fn dispatch_sleep(ms: u64) {
     if ms == 0 {
         return;
@@ -682,6 +710,10 @@ fn dispatch_sleep(ms: u64) {
 /// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
 /// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
 pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    crate::win32::stubs::trace_call(stub_id);
+    if stub_id >= crate::win32::extras::EXTRA_ID_BASE {
+        return crate::win32::extras::dispatch(stub_id, frame);
+    }
     if stub_id >= crate::win32::winhttp::WINHTTP_ID_BASE {
         return crate::win32::winhttp::dispatch(stub_id, frame);
     }

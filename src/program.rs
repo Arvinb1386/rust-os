@@ -323,6 +323,10 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
             return Err(e);
         }
     };
+    // PE entry points follow the Windows x64 ABI: a function is entered with
+    // rsp % 16 == 8 (as if a return address had been pushed). MSVC relies on
+    // this for its aligned SSE stack slots (`movaps`).
+    let user_rsp = if pe_base.is_some() { user_rsp.wrapping_sub(8) } else { user_rsp };
     Ok(UserImage {
         space,
         entry,
