@@ -48,7 +48,7 @@ def kernel_elf(profile: str) -> Path:
 def userland_elf_dir(profile: str) -> Path:
     return USERLAND_DIR / "target" / "x86_64-unknown-none" / profile
 USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "vault", "sysfuzz", "guihello"]
-PE_BINS = ["pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe", "pehttp.exe", "pecom.exe", "pecrypto.exe"]
+PE_BINS = ["pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe", "pehttp.exe", "pecom.exe", "pecrypto.exe", "peuictl.exe"]
 DLL_BINS = ["hello.dll"]
 MODULE_BINS = USERLAND_BINS + PE_BINS + DLL_BINS
 USERLAND_RUSTFLAGS = (
@@ -252,6 +252,8 @@ def main() -> int:
          str(ISO_ROOT / "boot" / "bin" / "pecom.exe")])
     run([sys.executable, str(ROOT / "scripts" / "make_crypto_exe.py"),
          str(ISO_ROOT / "boot" / "bin" / "pecrypto.exe")])
+    run([sys.executable, str(ROOT / "scripts" / "make_ui_exe.py"),
+         str(ISO_ROOT / "boot" / "bin" / "peuictl.exe")])
     for b in PE_BINS + DLL_BINS:
         sign_binary.ensure_signed(ISO_ROOT / "boot" / "bin" / b)
 

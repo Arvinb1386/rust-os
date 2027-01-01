@@ -623,6 +623,223 @@ fn win32_gui_checks() -> Result<String, String> {
     ))
 }
 
+fn uictl_find_window(pid: u32, title: &str) -> Option<window::WinInfo> {
+    window::windows_for_owner(pid)
+        .into_iter()
+        .find(|w| w.title == title)
+}
+
+fn uictl_wait_window(pid: u32, title: &str, timeout_ticks: u64) -> Option<window::WinInfo> {
+    let deadline = crate::interrupts::ticks() + timeout_ticks;
+    while crate::interrupts::ticks() < deadline {
+        if let Some(w) = uictl_find_window(pid, title) {
+            return Some(w);
+        }
+        wait_tick();
+    }
+    uictl_find_window(pid, title)
+}
+
+/// Spawns the real PE32+ UI payload (`/bin/peuictl.exe`): a top-level window
+/// with a menu bar and STATIC/EDIT/BUTTON/checkbox/LISTBOX child controls, a
+/// modal `MessageBoxW`, and a `DialogBoxParamA` dialog built from an in-memory
+/// template. The checks drive it with synthetic mouse and keyboard events and
+/// verify the posted WM_COMMAND markers, layout pixels, exit code and cleanup.
+pub(super) fn run_win32_uictl(t: &mut Tally) {
+    match win32_uictl_checks() {
+        Ok(detail) => t.pass("win32_uictl", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_uictl", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            window::reset();
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_uictl", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_uictl_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    window::reset();
+    task::clear_output();
+    let used_before = memory::stats().used_frames;
+    let pid = program::spawn_path_named("peuictl", "/bin/peuictl.exe", &["peuictl.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    if !gui_wait_output("UI:START", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=no-start out={} alive={}",
+            one_line(&gui_output_text()),
+            task::alive()
+        ));
+    }
+    if !gui_wait_output("UI:WSTR OK", TIMER_HZ * 5) {
+        return Err(format!(
+            "reason=wstr-helpers out={}",
+            one_line(&gui_output_text())
+        ));
+    }
+    let want = |needle: &str| -> Result<(), String> {
+        if gui_wait_output(needle, TIMER_HZ * 3) {
+            Ok(())
+        } else {
+            Err(format!(
+                "reason=missing-marker needle={} out={}",
+                needle,
+                one_line(&gui_output_text())
+            ))
+        }
+    };
+    let pump = |n: u32| {
+        for _ in 0..n {
+            wait_tick();
+        }
+    };
+
+    // 1. Main window: created 420x260, first paint fills the background and the
+    // kernel-side chrome paints the menu bar and the child controls on top.
+    let deadline = crate::interrupts::ticks() + TIMER_HZ * 10;
+    let mut info = None;
+    while crate::interrupts::ticks() < deadline {
+        if let Some(w) = uictl_find_window(pid, "Win32 UI")
+            && window::pixel_of(w.wid, 5, 5) == Some(0xE8E6E0)
+            && window::pixel_of(w.wid, 100, 50) == Some(0xFFFFFF)
+        {
+            info = Some(w);
+            break;
+        }
+        wait_tick();
+    }
+    let info = info.ok_or_else(|| {
+        format!(
+            "reason=no-window-or-paint windows={} alive={} out={}",
+            window::count(),
+            task::alive(),
+            one_line(&gui_output_text())
+        )
+    })?;
+    if info.w != 420 || info.h != 260 {
+        return Err(format!("reason=size {}x{}", info.w, info.h));
+    }
+    let (ox, oy) = info.content_origin();
+    let click = |x: i32, y: i32| {
+        let (sx, sy) = (ox + x, oy + y);
+        window::dispatch_mouse_move(sx, sy);
+        window::dispatch_mouse_down(sx, sy);
+        window::dispatch_mouse_up(sx, sy);
+    };
+    let type_text = |s: &str| {
+        for c in s.chars() {
+            window::dispatch_key(c as u32, true);
+            window::dispatch_key(c as u32, false);
+            wait_tick();
+        }
+    };
+
+    // 2. Click the EDIT, type "Hello", tick the checkbox, press Add -> the
+    // listbox receives the uppercased text (BN_CLICKED / EN_CHANGE / LBN_*).
+    click(127, 49);
+    pump(4);
+    type_text("Hello");
+    want("UI:EDITCHANGE")?;
+    click(170, 82);
+    want("UI:CHECK")?;
+    click(87, 82);
+    want("UI:ADDED1")?;
+
+    // 3. Second item "Beta" -> "BETA". Adding selects the new item, so the list
+    // selection is now index 1; click item 0 then item 1 to get LBN_SELCHANGE.
+    click(127, 49);
+    pump(4);
+    type_text("Beta");
+    pump(2);
+    click(87, 82);
+    want("UI:ADDED2")?;
+    click(50, 122);
+    want("UI:SEL0")?;
+    click(50, 142);
+    want("UI:SEL1")?;
+
+    // 4. Menu bar: File -> New Item posts WM_COMMAND 201 to the owner.
+    click(20, 10);
+    pump(4);
+    click(30, 32);
+    want("UI:MENU")?;
+
+    // 5. File -> About opens MessageBoxW; press the drawn OK button.
+    click(20, 10);
+    pump(4);
+    click(30, 60);
+    let msg = uictl_wait_window(pid, "UI MsgBox", TIMER_HZ * 5).ok_or_else(|| {
+        format!(
+            "reason=no-msgbox windows={} out={}",
+            window::count(),
+            one_line(&gui_output_text())
+        )
+    })?;
+    let (mx, my) = msg.content_origin();
+    window::dispatch_mouse_move(mx + 61, my + 98);
+    window::dispatch_mouse_down(mx + 61, my + 98);
+    window::dispatch_mouse_up(mx + 61, my + 98);
+    want("UI:MSGBOX OK")?;
+    want("UI:DESTROY")?;
+
+    // 6. After the message loop the exe calls DialogBoxParamA with an in-memory
+    // RT_DIALOG template: a STATIC and a default BUTTON; click it and the
+    // dialog procedure ends the dialog with code 100.
+    let dlg = uictl_wait_window(pid, "UI Dialog", TIMER_HZ * 5).ok_or_else(|| {
+        format!(
+            "reason=no-dialog windows={} out={}",
+            window::count(),
+            one_line(&gui_output_text())
+        )
+    })?;
+    want("UI:DLGINIT")?;
+    let (dx, dy) = dlg.content_origin();
+    window::dispatch_mouse_move(dx + 275, dy + 105);
+    window::dispatch_mouse_down(dx + 275, dy + 105);
+    window::dispatch_mouse_up(dx + 275, dy + 105);
+    want("UI:DLGCMD")?;
+    want("UI:DLGRET OK")?;
+    want("UI:EXIT")?;
+
+    let summary = gui_wait_reap(pid, TIMER_HZ * 5)
+        .ok_or_else(|| format!("reason=task-not-reaped alive={}", task::alive()))?;
+    if let Some(v) = summary.fault {
+        return Err(format!(
+            "reason=fault vector={} out={}",
+            v,
+            one_line(&gui_output_text())
+        ));
+    }
+    if summary.exit_code != 0 {
+        return Err(format!(
+            "reason=exit code={} out={}",
+            summary.exit_code,
+            one_line(&gui_output_text())
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=not-reaped alive={}", task::alive()));
+    }
+    if !window::windows_for_owner(pid).is_empty() || window::count() != 0 {
+        return Err(format!("reason=window-leak count={}", window::count()));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(String::from(
+        "exe=/bin/peuictl.exe controls=static+edit+button+check+listbox menu=wm_command msgbox=idok dialog=param wstr=ok exit=0 leak=0",
+    ))
+}
+
 /// Spawns the real PE32+ threading payload (`/bin/pethreads.exe`): it creates
 /// worker threads sharing its address space, exercises TlsAlloc/FlsAlloc slots
 /// and the PE static TLS directory, a blocking CRITICAL_SECTION, events,

@@ -61,6 +61,10 @@ pub mod id {
     pub const LSTR_LEN_A: u32 = 35;
     pub const LSTR_CPY_A: u32 = 36;
     pub const LSTR_CAT_A: u32 = 37;
+    pub const LSTR_LEN_W: u32 = 121;
+    pub const LSTR_CPY_W: u32 = 122;
+    pub const LSTR_CMP_W: u32 = 123;
+    pub const LSTR_CAT_W: u32 = 124;
     pub const GET_ACP: u32 = 38;
     pub const GET_VERSION: u32 = 39;
     pub const IS_PROCESSOR_FEATURE_PRESENT: u32 = 40;
@@ -206,6 +210,10 @@ pub const STUBS: &[StubDef] = &[
     StubDef { dll: "kernel32.dll", name: "lstrlenA", id: id::LSTR_LEN_A },
     StubDef { dll: "kernel32.dll", name: "lstrcpyA", id: id::LSTR_CPY_A },
     StubDef { dll: "kernel32.dll", name: "lstrcatA", id: id::LSTR_CAT_A },
+    StubDef { dll: "kernel32.dll", name: "lstrlenW", id: id::LSTR_LEN_W },
+    StubDef { dll: "kernel32.dll", name: "lstrcpyW", id: id::LSTR_CPY_W },
+    StubDef { dll: "kernel32.dll", name: "lstrcmpW", id: id::LSTR_CMP_W },
+    StubDef { dll: "kernel32.dll", name: "lstrcatW", id: id::LSTR_CAT_W },
     StubDef { dll: "kernel32.dll", name: "GetACP", id: id::GET_ACP },
     StubDef { dll: "kernel32.dll", name: "GetVersion", id: id::GET_VERSION },
     StubDef { dll: "kernel32.dll", name: "IsProcessorFeaturePresent", id: id::IS_PROCESSOR_FEATURE_PRESENT },

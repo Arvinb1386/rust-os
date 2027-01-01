@@ -202,13 +202,16 @@ pub(super) fn rd_cstr(addr: u64, max: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Reads a NUL-terminated UTF-16LE string and converts it to UTF-8, decoding
+/// surrogate pairs (`0xD800..0xDC00` + `0xDC00..0xE000`).
 pub(super) fn rd_wide(addr: u64, max_chars: usize) -> Option<String> {
     if addr == 0 {
         return None;
     }
     let mut out = String::new();
     let mut tmp = [0u8; 2];
-    for i in 0..max_chars {
+    let mut i = 0usize;
+    while i < max_chars {
         if !rd_bytes(addr + (i as u64) * 2, &mut tmp) {
             return None;
         }
@@ -216,9 +219,75 @@ pub(super) fn rd_wide(addr: u64, max_chars: usize) -> Option<String> {
         if ch == 0 {
             return Some(out);
         }
-        out.push(char::from_u32(ch as u32).unwrap_or('?'));
+        i += 1;
+        if (0xD800..0xDC00).contains(&ch) && i < max_chars {
+            let mut lo_b = [0u8; 2];
+            if rd_bytes(addr + (i as u64) * 2, &mut lo_b) {
+                let lo = u16::from_le_bytes(lo_b);
+                if (0xDC00..0xE000).contains(&lo) {
+                    i += 1;
+                    let cp = 0x1_0000 + (((ch as u32) - 0xD800) << 10) + ((lo as u32) - 0xDC00);
+                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                    continue;
+                }
+            }
+        }
+        out.push(char::from_u32(ch as u32).unwrap_or('\u{FFFD}'));
     }
     Some(out)
+}
+
+/// UTF-16 code-unit length of a UTF-8 string.
+pub(super) fn wide_units(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Writes `s` as a NUL-terminated UTF-16LE string, storing at most `max_chars`
+/// code units including the terminator. Returns false on a bad address.
+pub(super) fn wr_wide(addr: u64, max_chars: usize, s: &str) -> bool {
+    if addr == 0 || max_chars == 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    for u in s.encode_utf16() {
+        if i + 1 >= max_chars {
+            break;
+        }
+        if !wr_bytes(addr + (i as u64) * 2, &u.to_le_bytes()) {
+            return false;
+        }
+        i += 1;
+    }
+    wr_bytes(addr + (i as u64) * 2, &[0, 0])
+}
+
+/// Writes `s` as a NUL-terminated ANSI string, at most `max_chars` bytes
+/// including the terminator.
+pub(super) fn wr_cstr(addr: u64, max_chars: usize, s: &str) -> bool {
+    if addr == 0 || max_chars == 0 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(max_chars.saturating_sub(1));
+    if n > 0 && !wr_bytes(addr, &bytes[..n]) {
+        return false;
+    }
+    wr_bytes(addr + n as u64, &[0])
+}
+
+/// Code-unit lexicographic comparison of two UTF-16 strings (`lstrcmpW`).
+pub(super) fn cmp_wide(a: &str, b: &str) -> i32 {
+    let mut ia = a.encode_utf16();
+    let mut ib = b.encode_utf16();
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return 0,
+            (None, Some(_)) => return -1,
+            (Some(_), None) => return 1,
+            (Some(x), Some(y)) if x != y => return if x < y { -1 } else { 1 },
+            _ => {}
+        }
+    }
 }
 
 fn current_teb_addr() -> u64 {
@@ -786,6 +855,26 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
             dst.extend_from_slice(&src);
             dst.push(0);
             if wr_bytes(a0 + base_len as u64, &dst[base_len..]) { a0 } else { 0 }
+        }
+        id::LSTR_LEN_W => rd_wide(a0, 65536).map(|s| wide_units(&s) as u64).unwrap_or(0),
+        id::LSTR_CPY_W => {
+            let Some(s) = rd_wide(a1, 32768) else {
+                return Win32Action::Value(0);
+            };
+            if wr_wide(a0, 32768, &s) { a0 } else { 0 }
+        }
+        id::LSTR_CAT_W => {
+            let (Some(mut dst), Some(src)) = (rd_wide(a0, 16384), rd_wide(a1, 16384)) else {
+                return Win32Action::Value(0);
+            };
+            dst.push_str(&src);
+            if wr_wide(a0, 32768, &dst) { a0 } else { 0 }
+        }
+        id::LSTR_CMP_W => {
+            let (Some(x), Some(y)) = (rd_wide(a0, 32768), rd_wide(a1, 32768)) else {
+                return Win32Action::Value(0);
+            };
+            cmp_wide(&x, &y) as i64 as u64
         }
         id::GET_ACP => 1252,
         id::GET_VERSION => 0x4A65_000A,
