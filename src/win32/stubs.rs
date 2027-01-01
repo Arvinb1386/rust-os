@@ -147,6 +147,7 @@ pub mod id {
     pub const ADD_VECTORED_EXCEPTION_HANDLER: u32 = 117;
     pub const REMOVE_VECTORED_EXCEPTION_HANDLER: u32 = 118;
     pub const GET_EXIT_CODE_PROCESS: u32 = 119;
+    pub const LOCAL_FREE: u32 = 120;
     /// Sentinel id for the `ret`-style gadget used to call window procedures
     /// from `DispatchMessageA`/`SendMessageA` (see `src/win32/gui.rs`).
     pub const DISPATCH_RET_GADGET: u32 = 0xFFFF_FFFE;
@@ -291,6 +292,7 @@ pub const STUBS: &[StubDef] = &[
     StubDef { dll: "kernel32.dll", name: "AddVectoredExceptionHandler", id: id::ADD_VECTORED_EXCEPTION_HANDLER },
     StubDef { dll: "kernel32.dll", name: "RemoveVectoredExceptionHandler", id: id::REMOVE_VECTORED_EXCEPTION_HANDLER },
     StubDef { dll: "kernel32.dll", name: "GetExitCodeProcess", id: id::GET_EXIT_CODE_PROCESS },
+    StubDef { dll: "kernel32.dll", name: "LocalFree", id: id::LOCAL_FREE },
     // Internal: thread return trampoline (consumes a slot, never looked up by name).
     StubDef { dll: "internal", name: "__thread_return", id: id::THREAD_RETURN_TRAMPOLINE },
 ];
@@ -341,6 +343,10 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
 const _: () = assert!(STUBS.len() <= 2 * STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::crt::CRT_STUBS.len() <= 2 * STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::winsock::WINSOCK_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::com::OLE32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::com::OLEAUT32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::com::COMCTL32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::com::SHELL32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 
 /// User address of the thread-return trampoline (see `THREAD_RETURN_TRAMPOLINE`).
 pub fn thread_return_trampoline() -> u64 {
@@ -366,6 +372,14 @@ pub const GDI32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x4000;
 pub const CRT_STUB_BASE: u64 = WIN32_STUB_BASE + 0x5000;
 /// Base of the `ws2_32.dll` WinSock stub page (after the two CRT pages).
 pub const WINSOCK_STUB_BASE: u64 = WIN32_STUB_BASE + 0x7000;
+/// Base of the `ole32.dll` COM stub page.
+pub const OLE32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x8000;
+/// Base of the `oleaut32.dll` BSTR/VARIANT stub page.
+pub const OLEAUT32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x9000;
+/// Base of the `comctl32.dll` common-controls stub page.
+pub const COMCTL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xA000;
+/// Base of the `shell32.dll` shell stub page.
+pub const SHELL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xB000;
 
 /// User address of the CRT callback-return trampoline (see `CALLBACK_RET_TRAMPOLINE`).
 pub fn callback_ret_trampoline() -> u64 {
@@ -408,11 +422,26 @@ pub fn lookup(dll: &str, name: &str) -> Option<u64> {
         .or_else(|| lookup_in(crate::win32::gui::GDI32_STUBS, GDI32_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::crt::CRT_STUBS, CRT_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::winsock::WINSOCK_STUBS, WINSOCK_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::com::OLE32_STUBS, OLE32_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::com::OLEAUT32_STUBS, OLEAUT32_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::com::COMCTL32_STUBS, COMCTL32_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::com::SHELL32_STUBS, SHELL32_STUB_BASE, dll, name))
 }
 
 /// Looks up a function by name across every stub table (`GetProcAddress` fallback).
 pub fn lookup_name(name: &str) -> Option<u64> {
-    ["kernel32.dll", "advapi32.dll", "user32.dll", "gdi32.dll", "msvcrt.dll", "ws2_32.dll"]
-        .into_iter()
-        .find_map(|dll| lookup(dll, name))
+    [
+        "kernel32.dll",
+        "advapi32.dll",
+        "user32.dll",
+        "gdi32.dll",
+        "msvcrt.dll",
+        "ws2_32.dll",
+        "ole32.dll",
+        "oleaut32.dll",
+        "comctl32.dll",
+        "shell32.dll",
+    ]
+    .into_iter()
+    .find_map(|dll| lookup(dll, name))
 }

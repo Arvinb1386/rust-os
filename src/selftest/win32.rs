@@ -810,6 +810,102 @@ fn win32_crt_checks() -> Result<String, String> {
     Ok(String::from("exit=0 output=ok file=ok qsort=ok leak=0"))
 }
 
+/// Spawns the real PE32+ COM/shell payload (`/bin/pecom.exe`), which imports
+/// `ole32.dll`, `oleaut32.dll`, `comctl32.dll` and `shell32.dll` (plus
+/// `kernel32.dll` for `LocalFree`), and checks its markers, exit code and frame
+/// cleanup.
+pub(super) fn run_win32_com(t: &mut Tally) {
+    match win32_com_checks() {
+        Ok(detail) => t.pass("win32_com", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_com", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_com", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_com_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let used_before = memory::stats().used_frames;
+    task::clear_output();
+    program::spawn_path_named("pecom", "/bin/pecom.exe", &["pecom.exe", "one", "two"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 40)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_com-output-not-utf8"))?
+        .into();
+    let code = summaries
+        .iter()
+        .find(|s| s.name == "pecom")
+        .map(|s| s.exit_code)
+        .unwrap_or(-1);
+    for needle in [
+        "COM:START",
+        "COM:CO ok",
+        "COM:GUID ok",
+        "COM:BSTR ok",
+        "COM:VARIANT ok",
+        "COM:MALLOC ok",
+        "COM:IMALLOC ok",
+        "COM:COCREATE ok",
+        "COM:FILETIME ok",
+        "COM:ARGV ok",
+        "COM:SHELL ok",
+        "COM:COMMCTL ok",
+        "COM:OK",
+    ] {
+        if !text.contains(needle) {
+            return Err(format!(
+                "reason=win32_com-output-missing needle={} code={} output={}",
+                needle,
+                code,
+                one_line(&text)
+            ));
+        }
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "pecom") else {
+        return Err(format!(
+            "reason=win32_com-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!(
+            "reason=win32_com-fault vector={} output={}",
+            v,
+            one_line(&text)
+        ));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_com-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_com-not-reaped alive={}", task::alive()));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_com-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!(
+        "exe=/bin/pecom.exe exit=0 output=ok markers=13 leak=0"
+    ))
+}
+
 /// Parses `http://host:port/path` into `(host, port)`.
 fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
     let rest = url.strip_prefix("http://")?;

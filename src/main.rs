@@ -434,6 +434,7 @@ pub extern "C" fn _start() -> ! {
                 "user:pethreads.exe" => setup_payload.user_pethreads_exe = bytes,
                 "user:pecrt.exe" => setup_payload.user_pecrt_exe = bytes,
                 "user:pehttp.exe" => setup_payload.user_pehttp_exe = bytes,
+                "user:pecom.exe" => setup_payload.user_pecom_exe = bytes,
                 "user:hello.dll" => setup_payload.user_hello_dll = bytes,
                 _ => {}
             }

@@ -15,7 +15,7 @@ OTA_MANIFEST  := https://raw.githubusercontent.com/Arvinb1386/rust-os/main/relea
 USERLAND_DIR      := userland
 USERLAND_ELF_DIR  := $(USERLAND_DIR)/target/x86_64-unknown-none/release
 USERLAND_BINS     := sh hello echo cat ls crash rm cp touch init svc idle wget beep reg sandbox vault sysfuzz guihello
-PE_BINS           := pehello.exe regtest.exe pefile.exe pegui.exe dlltest.exe pethreads.exe pecrt.exe pehttp.exe
+PE_BINS           := pehello.exe regtest.exe pefile.exe pegui.exe dlltest.exe pethreads.exe pecrt.exe pehttp.exe pecom.exe
 DLL_BINS          := hello.dll
 USERLAND_RUSTFLAGS := -C relocation-model=static -C link-arg=-Tlinker.ld -C link-arg=-nostdlib -C link-arg=-z -C link-arg=max-page-size=0x1000
 
@@ -47,7 +47,8 @@ iso: kernel userland
 	$(PYTHON) scripts/make_thread_exe.py $(ISO_ROOT)/boot/bin/pethreads.exe
 	$(PYTHON) scripts/make_crt_exe.py $(ISO_ROOT)/boot/bin/pecrt.exe
 	$(PYTHON) scripts/make_winsock_exe.py $(ISO_ROOT)/boot/bin/pehttp.exe
-	$(PYTHON) scripts/sign_binary.py sign $(ISO_ROOT)/boot/bin/pehello.exe $(ISO_ROOT)/boot/bin/regtest.exe $(ISO_ROOT)/boot/bin/pefile.exe $(ISO_ROOT)/boot/bin/pegui.exe $(ISO_ROOT)/boot/bin/dlltest.exe $(ISO_ROOT)/boot/bin/pethreads.exe $(ISO_ROOT)/boot/bin/pecrt.exe $(ISO_ROOT)/boot/bin/pehttp.exe $(ISO_ROOT)/boot/bin/hello.dll
+	$(PYTHON) scripts/make_com_exe.py $(ISO_ROOT)/boot/bin/pecom.exe
+	$(PYTHON) scripts/sign_binary.py sign $(ISO_ROOT)/boot/bin/pehello.exe $(ISO_ROOT)/boot/bin/regtest.exe $(ISO_ROOT)/boot/bin/pefile.exe $(ISO_ROOT)/boot/bin/pegui.exe $(ISO_ROOT)/boot/bin/dlltest.exe $(ISO_ROOT)/boot/bin/pethreads.exe $(ISO_ROOT)/boot/bin/pecrt.exe $(ISO_ROOT)/boot/bin/pehttp.exe $(ISO_ROOT)/boot/bin/pecom.exe $(ISO_ROOT)/boot/bin/hello.dll
 	python3 -c 'import struct,subprocess,os; img="/tmp/limine_mbr_tpl.img"; open(img,"wb").truncate(32*1024*1024); f=open(img,"r+b"); f.seek(0x1BE); f.write(struct.pack("<B3sB3sII",0x80,b"\xfe\xff\xff",0x0C,b"\xfe\xff\xff",2048,63488)); f.seek(0x1FE); f.write(b"\x55\xAA"); f.close(); subprocess.run(["mformat","-i",img+"@@1048576","-F","::"],check=True); subprocess.run(["./$(LIMINE_DIR)/limine","bios-install",img],check=True); open("$(ISO_ROOT)/boot/limine/limine-hdd-boot.bin","wb").write(open(img,"rb").read(64*512)); os.remove(img)'
 	printf 'timeout: 0\n\n/Rust OS v$(VERSION) Setup\n    protocol: limine\n    path: boot():/boot/kernel\n    cmdline: setup=1\n    module_path: boot():/EFI/BOOT/BOOTX64.EFI\n    module_string: bootx64.efi\n    module_path: boot():/boot/limine/limine-bios.sys\n    module_string: limine-bios.sys\n    module_path: boot():/boot/limine/limine-hdd-boot.bin\n    module_string: limine-hdd-boot.bin\n' > $(ISO_ROOT)/boot/limine/limine.conf
 	for b in $(USERLAND_BINS) $(PE_BINS) $(DLL_BINS); do printf '    module_path: boot():/boot/bin/%s\n    module_string: user:%s\n' "$$b" "$$b" >> $(ISO_ROOT)/boot/limine/limine.conf; done

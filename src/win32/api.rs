@@ -40,6 +40,10 @@ pub(crate) const USER32_BASE: u64 = 0x0000_7FFE_0002_0000;
 pub(crate) const GDI32_BASE: u64 = 0x0000_7FFE_0003_0000;
 pub(crate) const MSVCRT_BASE: u64 = 0x0000_7FFE_0004_0000;
 pub(crate) const WS2_32_BASE: u64 = 0x0000_7FFE_0005_0000;
+pub(crate) const OLE32_BASE: u64 = 0x0000_7FFE_0006_0000;
+pub(crate) const OLEAUT32_BASE: u64 = 0x0000_7FFE_0007_0000;
+pub(crate) const COMCTL32_BASE: u64 = 0x0000_7FFE_0008_0000;
+pub(crate) const SHELL32_BASE: u64 = 0x0000_7FFE_0009_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -143,6 +147,15 @@ pub(super) fn rd_u32(addr: u64) -> Option<u32> {
     let mut b = [0u8; 4];
     if rd_bytes(addr, &mut b) {
         Some(u32::from_le_bytes(b))
+    } else {
+        None
+    }
+}
+
+pub(super) fn rd_u64(addr: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    if rd_bytes(addr, &mut b) {
+        Some(u64::from_le_bytes(b))
     } else {
         None
     }
@@ -317,6 +330,26 @@ fn is_ws2_32(name: &str) -> bool {
     n.eq_ignore_ascii_case("ws2_32.dll") || n.eq_ignore_ascii_case("ws2_32")
 }
 
+fn is_ole32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("ole32.dll") || n.eq_ignore_ascii_case("ole32")
+}
+
+fn is_oleaut32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("oleaut32.dll") || n.eq_ignore_ascii_case("oleaut32")
+}
+
+fn is_comctl32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("comctl32.dll") || n.eq_ignore_ascii_case("comctl32")
+}
+
+fn is_shell32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("shell32.dll") || n.eq_ignore_ascii_case("shell32")
+}
+
 fn load_library_name(name: &str) -> u64 {
     match crate::win32::dll::load_library(task::current_id(), name) {
         Ok(base) => base,
@@ -348,6 +381,18 @@ fn module_handle_for(name: &str) -> u64 {
     }
     if is_ws2_32(name) {
         return WS2_32_BASE;
+    }
+    if is_ole32(name) {
+        return OLE32_BASE;
+    }
+    if is_oleaut32(name) {
+        return OLEAUT32_BASE;
+    }
+    if is_comctl32(name) {
+        return COMCTL32_BASE;
+    }
+    if is_shell32(name) {
+        return SHELL32_BASE;
     }
     if let Some(path) = rd_cstr(peb_u64(crate::win_abi::PEB_OFF_MODULE_PATH_A), 512) {
         if let Ok(path) = core::str::from_utf8(&path) {
@@ -550,6 +595,9 @@ fn dispatch_sleep(ms: u64) {
 /// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
 /// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
 pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    if stub_id >= crate::win32::com::COM_ID_BASE {
+        return crate::win32::com::dispatch(stub_id, frame);
+    }
     if stub_id >= crate::win32::winsock::WINSOCK_ID_BASE {
         return crate::win32::winsock::dispatch(stub_id, frame);
     }
@@ -766,6 +814,10 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
                 0
             }
         },
+        id::LOCAL_FREE => {
+            heap_free(a0);
+            0
+        }
         id::GET_PROC_ADDRESS => {
             let pid = task::current_id();
             let (name, ordinal) = if a1 != 0 && (a1 >> 16) == 0 {

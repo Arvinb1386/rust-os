@@ -36,7 +36,10 @@ pub const MAX_DLLS_PER_TASK: usize = 16;
 pub const MAX_LOADED_DLLS: usize = 64;
 const MAX_FORWARD_DEPTH: u8 = 8;
 
-use super::api::{ADVAPI32_BASE, GDI32_BASE, KERNEL32_BASE, MSVCRT_BASE, USER32_BASE, WS2_32_BASE};
+use super::api::{
+    ADVAPI32_BASE, COMCTL32_BASE, GDI32_BASE, KERNEL32_BASE, MSVCRT_BASE, OLE32_BASE, OLEAUT32_BASE,
+    SHELL32_BASE, USER32_BASE, WS2_32_BASE,
+};
 
 #[derive(Clone, Debug)]
 pub struct LoadedDll {
@@ -85,6 +88,10 @@ pub fn builtin_base(name: &str) -> Option<u64> {
         "gdi32.dll" => Some(GDI32_BASE),
         "msvcrt.dll" => Some(MSVCRT_BASE),
         "ws2_32.dll" => Some(WS2_32_BASE),
+        "ole32.dll" => Some(OLE32_BASE),
+        "oleaut32.dll" => Some(OLEAUT32_BASE),
+        "comctl32.dll" => Some(COMCTL32_BASE),
+        "shell32.dll" => Some(SHELL32_BASE),
         _ => None,
     }
 }
@@ -98,6 +105,10 @@ pub fn builtin_name(base: u64) -> Option<&'static str> {
         GDI32_BASE => Some("gdi32.dll"),
         MSVCRT_BASE => Some("msvcrt.dll"),
         WS2_32_BASE => Some("ws2_32.dll"),
+        OLE32_BASE => Some("ole32.dll"),
+        OLEAUT32_BASE => Some("oleaut32.dll"),
+        COMCTL32_BASE => Some("comctl32.dll"),
+        SHELL32_BASE => Some("shell32.dll"),
         _ => None,
     }
 }
