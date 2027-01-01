@@ -1,7 +1,7 @@
 //! VirtIO PCI bus scanner & device classifier (vendor `0x1AF4`, legacy & modern IDs).
 
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::sync::Mutex;
 
 use crate::driver::{self, DriverKind};
 use crate::pci;

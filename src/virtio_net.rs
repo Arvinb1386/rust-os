@@ -2,9 +2,8 @@
 
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::io::{inb, outb};
 use crate::memory;
@@ -354,36 +353,9 @@ impl VirtioState {
     }
 }
 
-struct VirtioLock {
-    locked: AtomicBool,
-    data: UnsafeCell<VirtioState>,
-}
+type VirtioLock = crate::sync::IrqSpin<VirtioState>;
 
-unsafe impl Sync for VirtioLock {}
-
-impl VirtioLock {
-    const fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(VirtioState::empty()),
-        }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut VirtioState) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let r = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        r
-    }
-}
-
-static VIRTIO: VirtioLock = VirtioLock::new();
+static VIRTIO: VirtioLock = crate::sync::IrqSpin::new(VirtioState::empty());
 
 pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::nic::NicInfo> {
     let ok = VIRTIO.with(|n| n.init_with(dev, hhdm_offset));

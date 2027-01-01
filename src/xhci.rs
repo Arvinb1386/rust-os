@@ -7,7 +7,7 @@
 
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use spin::Mutex;
+use crate::sync::Mutex;
 
 use crate::driver::{self, DriverKind};
 use crate::{keyboard, memory, pci};

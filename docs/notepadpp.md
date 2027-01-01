@@ -168,3 +168,25 @@ and the editor area plus the docking dialogs the app creates.
    separate compositor windows rather than docking panels inside the frame.
 4. Scintilla styling (lexers, fonts, selection colours) and mouse/keyboard focus
    routing are minimal: text, caret and typing work, rich rendering does not.
+
+## Desktop boot freeze with Notepad++ as a service (RUST-43)
+
+Symptom reported from a real VirtualBox desktop: with `/etc/services` containing
+`notepadpp /apps/notepadpp/notepad++.exe` the machine froze on the boot splash
+("Launching desktop..."), while `idle /bin/idle` alone booted to the desktop.
+
+Root cause: the kernel main context (which runs the compositor loop) and ring-3
+syscalls both touch the same kernel spinlocks, and most of them (`disk::DISKS`,
+`net::NET`, the NIC locks, `console::CONSOLE`, the `sync::Mutex` users and the TLS
+config cell) did **not** disable interrupts while held. A timer tick can preempt
+the kernel main loop in the middle of such a critical section and switch to a
+ring-3 task; that task's syscall enters through an interrupt gate, so it runs with
+`IF = 0`, spins on the same lock and can never be preempted, while the preempted
+holder (parked in the scheduler) can only resume from a timer tick. When
+Notepad++ loads its 8.6 MB image via syscalls while the desktop is still doing
+FAT32 I/O, the two paths collide and the machine locks up.
+
+Fix: all kernel spinlocks now save/restore RFLAGS with `cli` (`sync::IrqSpin` /
+`sync::Mutex` / `task::IrqLock`); `disk::DiskLock`, `net::NetLock`, the e1000/pcnet/
+rtl8139/virtio-net locks, `console::SpinLock` and the TLS config cell were replaced
+by `IrqSpin` and the `spin::Mutex` users by the IRQ-safe `sync::Mutex`.

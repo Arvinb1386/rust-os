@@ -1,6 +1,7 @@
 //! DHCP lease job.
 
 use super::*;
+use super::net_ensure;
 
 // --- DHCP job ----------------------------------------------------------------
 
@@ -14,7 +15,7 @@ impl DhcpJob {
         if !nic::info().present {
             return Err("No supported NIC found");
         }
-        if NET.ensure(|s| s.poll_net()).is_none() {
+        if net_ensure(|s| s.poll_net()).is_none() {
             return Err("No supported NIC found");
         }
         Ok(Self {
@@ -24,7 +25,7 @@ impl DhcpJob {
     }
 
     pub fn step(&mut self) -> JobPoll<NetConfig> {
-        let _ = NET.ensure(|s| s.poll_net());
+        let _ = net_ensure(|s| s.poll_net());
         let cfg = config();
         if cfg.dhcp_ok {
             return JobPoll::Done(Ok(cfg));

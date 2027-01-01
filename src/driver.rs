@@ -1,7 +1,7 @@
 //! Unified Kernel Driver Registry (Platform, Bus, Storage, Network, Display, Input).
 
 use alloc::vec::Vec;
-use spin::Mutex;
+use crate::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]

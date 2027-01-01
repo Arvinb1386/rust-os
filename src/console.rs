@@ -1,8 +1,6 @@
 //! Minimal framebuffer host & monochrome panic renderer for direct-to-GUI Rust OS.
 
-use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::framebuffer::{Canvas, Color};
@@ -16,49 +14,6 @@ pub const MUTED: Color = Color::rgb(146, 151, 166);
 pub const AMBER: Color = Color::rgb(212, 198, 170);
 pub const ROSE: Color = Color::rgb(196, 124, 128);
 
-struct SpinLock<T> {
-    locked: AtomicBool,
-    data: UnsafeCell<T>,
-}
-
-unsafe impl<T: Send> Sync for SpinLock<T> {}
-
-impl<T> SpinLock<T> {
-    const fn new(data: T) -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(data),
-        }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let result = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        result
-    }
-
-    /// Non-blocking variant for exception/panic paths: returns None if the lock is
-    /// already held (e.g. the fault happened while this CPU was printing).
-    fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-        if self
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            return None;
-        }
-        let result = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        Some(result)
-    }
-}
 
 pub struct Console {
     canvas: Canvas,
@@ -124,7 +79,7 @@ impl Write for Console {
     }
 }
 
-static CONSOLE: SpinLock<Option<Console>> = SpinLock::new(None);
+static CONSOLE: crate::sync::IrqSpin<Option<Console>> = crate::sync::IrqSpin::new(None);
 
 pub fn init(fb: &Framebuffer) -> Option<(usize, usize)> {
     let canvas = Canvas::from_limine(fb)?;

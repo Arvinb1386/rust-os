@@ -500,6 +500,7 @@ pub fn run(
         crate::terminal::DEFAULT_COLS,
         crate::terminal::DEFAULT_ROWS,
     );
+    let mut terminal_attach_tried = false;
     let mut fm = crate::file_manager::FileManager::new();
     fm.refresh(mounted_vol.as_ref(), ramfs);
     let mut filter_input = TextField::new(32, false);
@@ -1593,6 +1594,11 @@ pub fn run(
             }
         }
 
+        if windows[WIN_TERMINAL].open && !terminal_attach_tried {
+            terminal_attach_tried = true;
+            terminal.try_attach_shell();
+            dirty = true;
+        }
         if terminal.poll_output() {
             dirty = true;
         }

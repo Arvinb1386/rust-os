@@ -26,6 +26,7 @@ pub struct Terminal {
     parser: VtParser,
     line_buf: String,
     shell_attached: bool,
+    shell_pid: Option<u32>,
     pub tab_title: &'static str,
 }
 
@@ -36,6 +37,7 @@ impl Terminal {
             parser: VtParser::new(),
             line_buf: String::new(),
             shell_attached: false,
+            shell_pid: None,
             tab_title: "sh",
         };
         term.print_banner();
@@ -63,8 +65,9 @@ impl Terminal {
         if self.shell_attached || !program::has_boot_volume() {
             return;
         }
-        if program::spawn_path_named("sh", "/bin/sh", &["sh"], None).is_ok() {
+        if let Ok(pid) = program::spawn_path_named("sh", "/bin/sh", &["sh"], None) {
             self.shell_attached = true;
+            self.shell_pid = Some(pid);
             self.tab_title = "/bin/sh";
             self.advance_bytes(b"\x1b[90m[attached to /bin/sh]\x1b[0m\n");
         }
@@ -106,6 +109,31 @@ impl Terminal {
         changed
     }
 
+    /// True once `/bin/sh` is attached and owns the input/output path.
+    pub fn shell_attached(&self) -> bool {
+        self.shell_attached
+    }
+
+    /// Task id of the attached shell, when one was spawned.
+    pub fn shell_pid(&self) -> Option<u32> {
+        self.shell_pid
+    }
+
+    /// Plain text of the visible grid (used by the terminal self-test).
+    #[allow(dead_code)]
+    pub fn visible_text(&self) -> String {
+        let mut out = String::new();
+        for r in 0..self.grid.rows {
+            let mut line = String::new();
+            for c in 0..self.grid.cols {
+                line.push(self.grid.cell(c, r).ch as char);
+            }
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        out
+    }
+
     /// Pastes plain ASCII text into the active shell or built-in command buffer.
     pub fn paste_str(&mut self, s: &str) {
         if self.shell_attached {
@@ -114,8 +142,8 @@ impl Terminal {
                     continue;
                 }
                 if b == b'\n' || (0x20..=0x7E).contains(&b) || b == b'\t' {
+                    // The shell echoes what it reads, so only forward the bytes.
                     serial::push_input(&[b]);
-                    self.advance_bytes(&[b]);
                 }
             }
             return;
@@ -134,18 +162,17 @@ impl Terminal {
     /// Encodes a keyboard event into shell input (or executes the built-in fallback prompt).
     pub fn handle_key(&mut self, ev: KeyEvent) {
         if self.shell_attached {
+            // The ring-3 shell echoes the bytes it reads (including backspace and
+            // newline), so the terminal only forwards input and renders its output.
             match ev {
-                KeyEvent::Char(ch) if ch.is_ascii() => {
+                KeyEvent::Char(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
                     serial::push_input(&[ch as u8]);
-                    self.advance_bytes(&[ch as u8]);
                 }
                 KeyEvent::Enter => {
                     serial::push_input(b"\n");
-                    self.advance_bytes(b"\n");
                 }
                 KeyEvent::Backspace => {
                     serial::push_input(&[0x08]);
-                    self.advance_bytes(&[0x08]);
                 }
                 KeyEvent::CtrlC => {
                     serial::push_input(&[0x03]);

@@ -16,7 +16,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -335,49 +334,22 @@ fn prefix_to_mask(prefix: u8) -> [u8; 4] {
     mask
 }
 
-struct NetLock {
-    locked: AtomicBool,
-    data: core::cell::UnsafeCell<Option<NetState>>,
-}
+type NetLock = crate::sync::IrqSpin<Option<NetState>>;
 
-unsafe impl Sync for NetLock {}
+static NET: NetLock = crate::sync::IrqSpin::new(None);
 
-impl NetLock {
-    const fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: core::cell::UnsafeCell::new(None),
-        }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut Option<NetState>) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let r = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        r
-    }
-
-    /// Runs `f` with an initialized stack; returns None when no NIC is present.
-    fn ensure<R>(&self, f: impl FnOnce(&mut NetState) -> R) -> Option<R> {
-        self.with(|slot| {
-            if slot.is_none() {
-                if !nic::info().present {
-                    return None;
-                }
-                *slot = Some(NetState::new());
+/// Runs `f` with an initialized stack; returns None when no NIC is present.
+fn net_ensure<R>(f: impl FnOnce(&mut NetState) -> R) -> Option<R> {
+    NET.with(|slot| {
+        if slot.is_none() {
+            if !nic::info().present {
+                return None;
             }
-            slot.as_mut().map(f)
-        })
-    }
+            *slot = Some(NetState::new());
+        }
+        slot.as_mut().map(f)
+    })
 }
-
-static NET: NetLock = NetLock::new();
 
 pub fn config() -> NetConfig {
     NET.with(|slot| slot.as_ref().map(|s| s.cfg).unwrap_or(NetConfig::empty()))
@@ -408,7 +380,7 @@ pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 
 /// Pumps the smoltcp interface (ingress + egress + timers) and handles DHCP events.
 pub fn poll() {
-    let _ = NET.ensure(|s| s.poll_net());
+    let _ = net_ensure(|s| s.poll_net());
 }
 
 fn ipv4_from_bytes(b: [u8; 4]) -> Ipv4Address {
@@ -434,7 +406,7 @@ fn internet_checksum(data: &[u8]) -> u16 {
 
 
 fn dns_start(host: &str) -> Result<dns::QueryHandle, String> {
-    NET.ensure(|s| {
+    net_ensure(|s| {
         let NetState {
             iface,
             sockets,
@@ -482,7 +454,7 @@ fn dns_poll(query: dns::QueryHandle) -> DnsLookup {
 
 /// Creates a new application socket owned by `owner`; returns its table index.
 pub fn sock_create(owner: u32, ty: u64) -> Option<u32> {
-    NET.ensure(|s| {
+    net_ensure(|s| {
         let entry = match ty {
             SOCK_STREAM => {
                 let socket = tcp::Socket::new(
@@ -539,7 +511,7 @@ pub fn sock_create(owner: u32, ty: u64) -> Option<u32> {
 }
 
 pub fn sock_bind(idx: u32, ip: Option<Ipv4Address>, port: u16) -> i32 {
-    let r = NET.ensure(|s| {
+    let r = net_ensure(|s| {
         let port = if port == 0 { s.alloc_port() } else { port };
         let NetState {
             sockets,
@@ -583,7 +555,7 @@ pub const SOCK_ACCEPT_PENDING: i32 = -2;
 /// Starts a TCP connect (or records the UDP peer). Returns `SOCK_PENDING` while
 /// the TCP handshake is in progress.
 pub fn sock_connect(idx: u32, ip: Ipv4Address, port: u16) -> i32 {
-    NET.ensure(|s| {
+    net_ensure(|s| {
         let ephemeral = if s.next_port == 0 { 49152 } else { s.alloc_port() };
         let NetState {
             iface,
@@ -635,7 +607,7 @@ pub fn sock_connect(idx: u32, ip: Ipv4Address, port: u16) -> i32 {
 }
 
 pub fn sock_connect_poll(idx: u32) -> i32 {
-    let _ = NET.ensure(|s| s.poll_net());
+    let _ = net_ensure(|s| s.poll_net());
     NET.with(|slot| {
         let Some(s) = slot.as_mut() else {
             return SOCK_ERR;
@@ -663,7 +635,7 @@ pub fn sock_connect_poll(idx: u32) -> i32 {
 }
 
 pub fn sock_listen(idx: u32) -> i32 {
-    NET.ensure(|s| {
+    net_ensure(|s| {
         let ephemeral = if s.next_port == 0 { 49152 } else { s.alloc_port() };
         let NetState {
             sockets,
@@ -702,8 +674,8 @@ pub fn sock_listen(idx: u32) -> i32 {
 /// handed over as an accepted socket (returned index) and a fresh listener is
 /// installed in its place.
 pub fn sock_accept_poll(idx: u32) -> i32 {
-    let _ = NET.ensure(|s| s.poll_net());
-    NET.ensure(|s| {
+    let _ = net_ensure(|s| s.poll_net());
+    net_ensure(|s| {
         let Some(ready) = ({
             let e = s.app_sockets.get(idx as usize).and_then(|e| e.as_ref());
             match e {
@@ -1033,7 +1005,7 @@ pub fn resolve_host(host: &str, timeout_ticks: u64) -> Option<[u8; 4]> {
     let query = dns_start(host).ok()?;
     let start = ticks();
     loop {
-        let _ = NET.ensure(|s| s.poll_net());
+        let _ = net_ensure(|s| s.poll_net());
         match dns_poll(query) {
             DnsLookup::Ready(ip) => return Some(ip.octets()),
             DnsLookup::Failed => return None,

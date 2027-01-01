@@ -6,7 +6,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+
 use core::time::Duration;
 
 use rustls::client::UnbufferedClientConnection;
@@ -33,17 +33,8 @@ impl TimeProvider for RtcTimeProvider {
     }
 }
 
-struct ConfigCell {
-    locked: AtomicBool,
-    cfg: core::cell::UnsafeCell<Option<Arc<ClientConfig>>>,
-}
-
-unsafe impl Sync for ConfigCell {}
-
-static CLIENT_CONFIG: ConfigCell = ConfigCell {
-    locked: AtomicBool::new(false),
-    cfg: core::cell::UnsafeCell::new(None),
-};
+static CLIENT_CONFIG: crate::sync::IrqSpin<Option<Arc<ClientConfig>>> =
+    crate::sync::IrqSpin::new(None);
 
 fn build_client_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
@@ -68,22 +59,12 @@ fn build_client_config() -> Arc<ClientConfig> {
 }
 
 fn client_config() -> Arc<ClientConfig> {
-    while CLIENT_CONFIG
-        .locked
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    let cfg = unsafe {
-        let slot = &mut *CLIENT_CONFIG.cfg.get();
+    CLIENT_CONFIG.with(|slot| {
         if slot.is_none() {
             *slot = Some(build_client_config());
         }
         slot.as_ref().unwrap().clone()
-    };
-    CLIENT_CONFIG.locked.store(false, Ordering::Release);
-    cfg
+    })
 }
 
 pub enum TlsStep {

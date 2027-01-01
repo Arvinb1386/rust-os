@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::ptr::read_volatile;
 
-use spin::Mutex;
+use crate::sync::Mutex;
 
 use crate::driver::{self, DriverKind};
 use crate::{memory, pci};

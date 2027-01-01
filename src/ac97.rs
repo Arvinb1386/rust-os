@@ -15,7 +15,7 @@
 //!    it, set PO_LVI (0x15), run the PCM Out box through PO_CR (0x1B) and poll
 //!    PO_SR (0x16: LVBCI / DCH) and PO_CIV/PO_LVI (0x14/0x15) until it completes.
 
-use spin::Mutex;
+use crate::sync::Mutex;
 
 use crate::interrupts::{self, TIMER_HZ};
 use crate::io::{inb, inl, inw, outb, outl, outw};

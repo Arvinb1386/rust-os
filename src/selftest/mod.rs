@@ -77,7 +77,7 @@ pub struct SmokeConfig {
 /// `SMOKE: <name> PASS/FAIL/SKIP` marker (scripts/smoke_test.py mirrors this).
 pub const CHECK_NAMES: &[&str] = &[
     "vmm", "mem_stress", "sync_smp", "ipc_sec", "audio", "storage", "xhci", "power", "pe",
-    "win_abi", "win32", "registry", "vault", "task", "signing", "shell", "sandbox", "fuzz",
+    "win_abi", "win32", "registry", "vault", "task", "signing", "shell", "terminal", "sandbox", "fuzz",
     "aslr", "wx", "cpu", "exe", "win32_fs", "win32_dll", "win32_threads", "win32_seh",
     "win32_crt", "win32_com", "init", "js", "text_render", "ui_widgets", "gui_app",
     "win32_gui", "win32_uictl", "notepadpp", "dhcp", "ping", "socket", "win32_winsock",
@@ -1191,6 +1191,46 @@ fn shell_checks() -> Result<String, String> {
     ))
 }
 
+/// GUI Terminal shell attach: `Terminal::try_attach_shell` spawns `/bin/sh` as a
+/// ring-3 task, and its prompt arrives through the serial output ring.
+fn run_terminal(t: &mut Tally) {
+    if !program::has_boot_volume() {
+        t.skip("terminal", "reason=no-boot-volume");
+        return;
+    }
+    let mut term = crate::terminal::Terminal::new(
+        crate::terminal::DEFAULT_COLS,
+        crate::terminal::DEFAULT_ROWS,
+    );
+    term.try_attach_shell();
+    if !term.shell_attached() {
+        t.fail("terminal", "reason=attach-failed");
+        return;
+    }
+    let pid = term.shell_pid();
+    let deadline = ticks() + TIMER_HZ * 5;
+    let mut prompt = false;
+    while ticks() < deadline {
+        term.poll_output();
+        if term.visible_text().contains("Rust OS shell") {
+            prompt = true;
+            break;
+        }
+        wait_tick();
+    }
+    let mut killed = false;
+    if let Some(pid) = pid {
+        killed = task::kill_task(pid);
+        let _ = task::reap_finished();
+    }
+    term.poll_output();
+    if prompt {
+        t.pass("terminal", &format!("attached=true pid={} prompt=ok killed={}", pid.unwrap_or(0), killed));
+    } else {
+        t.fail("terminal", &format!("reason=no-prompt attached=true killed={}", killed));
+    }
+}
+
 fn run_shell(t: &mut Tally) {
     match shell_checks() {
         Ok(detail) => t.pass("shell", &detail),
@@ -1702,6 +1742,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     check!(t, "task", run_task(&mut t));
     check!(t, "signing", signing::run_signing(&mut t));
     check!(t, "shell", run_shell(&mut t));
+    check!(t, "terminal", run_terminal(&mut t));
     check!(t, "sandbox", run_sandbox(&mut t));
     if cfg.quick {
         t.skip("fuzz", "reason=smoke_quick");

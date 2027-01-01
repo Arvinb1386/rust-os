@@ -1,12 +1,87 @@
 //! Synchronization primitives: IRQ-safe Mutex (with guard), counting Semaphore,
 //! and re-exported `spin::Once` / `spin::Mutex`.
 
+use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[allow(unused_imports)]
 pub use spin::{Mutex as SpinMutex, Once};
+
+/// Saves RFLAGS and disables interrupts. Every kernel spinlock must hold the CPU
+/// with interrupts off: a timer tick can preempt the kernel main context in the
+/// middle of a critical section, and the ring-3 syscall that then spins on the
+/// same lock runs with interrupts disabled (interrupt gate), so it could never
+/// be preempted again and the preempted holder could never resume.
+#[inline]
+pub(crate) fn irq_save_disable() -> u64 {
+    let rflags: u64;
+    unsafe {
+        asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+        asm!("cli", options(nomem, nostack));
+    }
+    rflags
+}
+
+/// Restores the interrupt flag saved by [`irq_save_disable`].
+#[inline]
+pub(crate) fn irq_restore(rflags: u64) {
+    if (rflags & (1 << 9)) != 0 {
+        unsafe {
+            asm!("sti", options(nomem, nostack));
+        }
+    }
+}
+
+/// Simple IRQ-safe spinlock exposing a closure-based `with`.
+pub struct IrqSpin<T> {
+    locked: AtomicBool,
+    data: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for IrqSpin<T> {}
+
+impl<T> IrqSpin<T> {
+    pub const fn new(data: T) -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+            data: UnsafeCell::new(data),
+        }
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let rflags = irq_save_disable();
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let r = f(unsafe { &mut *self.data.get() });
+        self.locked.store(false, Ordering::Release);
+        irq_restore(rflags);
+        r
+    }
+
+    /// Non-blocking variant for exception/panic paths.
+    pub fn try_with<R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        let rflags = irq_save_disable();
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            irq_restore(rflags);
+            return None;
+        }
+        let r = f(unsafe { &mut *self.data.get() });
+        self.locked.store(false, Ordering::Release);
+        irq_restore(rflags);
+        Some(r)
+    }
+}
 
 /// Cooperative IRQ-safe mutex suitable for kernel subsystems and future SMP.
 pub struct Mutex<T> {
@@ -20,6 +95,7 @@ unsafe impl<T: Send> Send for Mutex<T> {}
 
 pub struct MutexGuard<'a, T> {
     mutex: &'a Mutex<T>,
+    rflags: u64,
 }
 
 impl<T> Mutex<T> {
@@ -43,30 +119,40 @@ impl<T> Mutex<T> {
     }
 
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        let rflags = irq_save_disable();
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_ok()
         {
-            Some(MutexGuard { mutex: self })
+            Some(MutexGuard { mutex: self, rflags })
         } else {
+            irq_restore(rflags);
             None
         }
     }
 
-    #[allow(dead_code)]
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        if let Some(g) = self.try_lock() {
-            return g;
-        }
-        self.waiters.fetch_add(1, Ordering::Relaxed);
-        loop {
-            if let Some(g) = self.try_lock() {
-                self.waiters.fetch_sub(1, Ordering::Relaxed);
-                return g;
+        let rflags = irq_save_disable();
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.waiters.fetch_add(1, Ordering::Relaxed);
+            loop {
+                if self
+                    .locked
+                    .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break;
+                }
+                core::hint::spin_loop();
             }
-            core::hint::spin_loop();
+            self.waiters.fetch_sub(1, Ordering::Relaxed);
         }
+        MutexGuard { mutex: self, rflags }
     }
 }
 
@@ -89,6 +175,7 @@ impl<T> Drop for MutexGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.mutex.locked.store(false, Ordering::Release);
+        irq_restore(self.rflags);
     }
 }
 

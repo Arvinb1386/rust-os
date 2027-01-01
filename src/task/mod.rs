@@ -1248,6 +1248,29 @@ pub fn kill_child(pid: u32) -> bool {
     })
 }
 
+/// Terminates any task by id (kernel-side cleanup for self-tests).
+pub fn kill_task(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    SCHED.with(|s| {
+        for slot in s.tasks.iter_mut() {
+            if let Some(t) = slot
+                && t.id == pid
+                && t.state != TaskState::Exited
+            {
+                t.state = TaskState::Exited;
+                t.exit_code = -9;
+                t.fault = None;
+                crate::window::close_all_for_task(pid);
+                crate::win32::gui::cleanup_task(pid);
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// Reaps finished root tasks and orphans (frees their user frames, page tables and
 /// kernel stacks) and returns their summaries. Zombies that still have a live parent
 /// stay until the parent collects them with `wait`. Must be called from the kernel

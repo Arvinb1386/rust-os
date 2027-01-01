@@ -5,9 +5,8 @@
 //! and VirtualBox's default `Intel PRO/1000 MT Desktop (82540EM)` adapter.
 
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::memory;
 use crate::pci::{self, PciDevice};
@@ -392,36 +391,9 @@ impl E1000State {
     }
 }
 
-struct NicLock {
-    locked: AtomicBool,
-    data: UnsafeCell<E1000State>,
-}
+type NicLock = crate::sync::IrqSpin<E1000State>;
 
-unsafe impl Sync for NicLock {}
-
-impl NicLock {
-    const fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(E1000State::empty()),
-        }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut E1000State) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let r = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        r
-    }
-}
-
-static NIC: NicLock = NicLock::new();
+static NIC: NicLock = crate::sync::IrqSpin::new(E1000State::empty());
 
 pub use crate::nic::NicInfo;
 

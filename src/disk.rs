@@ -4,9 +4,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+
 
 use crate::io::{inb, outb};
 use crate::{memory, pci, serial};
@@ -59,36 +58,9 @@ impl DiskManager {
     }
 }
 
-struct DiskLock {
-    locked: AtomicBool,
-    data: UnsafeCell<DiskManager>,
-}
+type DiskLock = crate::sync::IrqSpin<DiskManager>;
 
-unsafe impl Sync for DiskLock {}
-
-impl DiskLock {
-    const fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(DiskManager::new()),
-        }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut DiskManager) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let r = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        r
-    }
-}
-
-static DISKS: DiskLock = DiskLock::new();
+static DISKS: DiskLock = crate::sync::IrqSpin::new(DiskManager::new());
 
 #[inline]
 unsafe fn inw(port: u16) -> u16 {
@@ -441,7 +413,7 @@ fn ahci_issue_cmd(
             tbl.prdt[0].dbc = ((byte_len - 1) as u32) | (1 << 31);
         }
 
-        core::sync::atomic::fence(Ordering::SeqCst);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         mmio_w32(port + PORT_CI, 1);
 
         for _ in 0..5_000_000 {

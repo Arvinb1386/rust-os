@@ -5,9 +5,8 @@
 
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::io::inb;
 use crate::memory;
@@ -427,36 +426,9 @@ impl PcnetState {
     }
 }
 
-struct PcnetLock {
-    locked: AtomicBool,
-    data: UnsafeCell<PcnetState>,
-}
+type PcnetLock = crate::sync::IrqSpin<PcnetState>;
 
-unsafe impl Sync for PcnetLock {}
-
-impl PcnetLock {
-    const fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(PcnetState::empty()),
-        }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut PcnetState) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let r = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        r
-    }
-}
-
-static PCNET: PcnetLock = PcnetLock::new();
+static PCNET: PcnetLock = crate::sync::IrqSpin::new(PcnetState::empty());
 
 pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::nic::NicInfo> {
     let ok = PCNET.with(|n| n.init_with(dev, hhdm_offset));

@@ -1,6 +1,7 @@
 //! HTTP/HTTPS job over a smoltcp TCP socket.
 
 use super::*;
+use super::net_ensure;
 
 // --- HTTP job over a smoltcp TCP socket -------------------------------------
 
@@ -308,7 +309,7 @@ fn cookies_for_host(host: &str) -> String {
 // --- Socket-level helpers used by HttpJob ------------------------------------
 
 fn tcp_new() -> Option<SocketHandle> {
-    NET.ensure(|s| {
+    net_ensure(|s| {
         let socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0u8; 16 * 1024]),
             tcp::SocketBuffer::new(vec![0u8; 8 * 1024]),
@@ -326,7 +327,7 @@ fn tcp_drop(handle: SocketHandle) {
 }
 
 fn tcp_connect(handle: SocketHandle, ip: Ipv4Address, port: u16, local_port: u16) -> Result<(), String> {
-    NET.ensure(|s| {
+    net_ensure(|s| {
         let local_port = if local_port == 0 {
             s.alloc_port()
         } else {
@@ -557,7 +558,7 @@ impl HttpJob {
     }
 
     pub fn step(&mut self) -> JobPoll<HttpResponse> {
-        let _ = NET.ensure(|s| s.poll_net());
+        let _ = net_ensure(|s| s.poll_net());
         let now_tick = ticks();
         let Some(handle) = self.handle else {
             return JobPoll::Done(Err(String::from("No socket")));

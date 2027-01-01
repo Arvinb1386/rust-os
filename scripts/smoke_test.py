@@ -42,7 +42,7 @@ FAST_PROFILE = "release-fast"
 # (mirrors CHECK_NAMES in src/selftest/mod.rs and the `smoke_only=` groups).
 ALL_CHECKS = (
     "vmm", "mem_stress", "sync_smp", "ipc_sec", "audio", "storage", "xhci", "power", "pe",
-    "win_abi", "win32", "registry", "vault", "task", "signing", "shell", "sandbox", "fuzz",
+    "win_abi", "win32", "registry", "vault", "task", "signing", "shell", "terminal", "sandbox", "fuzz",
     "aslr", "wx", "cpu", "exe", "win32_fs", "win32_dll", "win32_threads", "win32_seh",
     "win32_crt", "win32_com", "init", "js", "text_render", "ui_widgets", "gui_app",
     "win32_gui", "win32_uictl", "notepadpp", "dhcp", "ping", "socket", "win32_winsock",
@@ -549,7 +549,7 @@ def analyze(
     skipped_by_quick = {"fuzz", "js"} if quick else set()
     if only is None:
         required = (
-            "vmm", "task", "signing", "shell", "sandbox", "vault", "aslr", "wx", "cpu", "exe",
+            "vmm", "task", "signing", "shell", "terminal", "sandbox", "vault", "aslr", "wx", "cpu", "exe",
             "win32_fs", "init", "text_render", "ui_widgets", "gui_app", "win32_gui", "win32_crt",
             "win32_com", "win32_uictl", "audio", "dhcp", "ping", "update_check",
         )

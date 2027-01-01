@@ -3,9 +3,8 @@
 
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::io::{inb, outb};
 use crate::memory;
@@ -299,36 +298,9 @@ impl RtlState {
     }
 }
 
-struct RtlLock {
-    locked: AtomicBool,
-    data: UnsafeCell<RtlState>,
-}
+type RtlLock = crate::sync::IrqSpin<RtlState>;
 
-unsafe impl Sync for RtlLock {}
-
-impl RtlLock {
-    const fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(RtlState::empty()),
-        }
-    }
-
-    fn with<R>(&self, f: impl FnOnce(&mut RtlState) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        let r = f(unsafe { &mut *self.data.get() });
-        self.locked.store(false, Ordering::Release);
-        r
-    }
-}
-
-static RTL: RtlLock = RtlLock::new();
+static RTL: RtlLock = crate::sync::IrqSpin::new(RtlState::empty());
 
 pub fn init_device(dev: PciDevice, hhdm_offset: u64) -> Option<crate::nic::NicInfo> {
     let ok = RTL.with(|n| n.init_with(dev, hhdm_offset));

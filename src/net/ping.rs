@@ -1,6 +1,7 @@
 //! ICMP echo (ping) job.
 
 use super::*;
+use super::net_ensure;
 
 // --- ICMP ping job -----------------------------------------------------------
 
@@ -19,8 +20,7 @@ impl PingJob {
         if !config().dhcp_ok {
             return Err("No IP (run DHCP first)");
         }
-        let (ident, seq) = NET
-            .ensure(|s| {
+        let (ident, seq) = net_ensure(|s| {
                 let seq = s.next_ping_seq;
                 s.next_ping_seq = seq.wrapping_add(1);
                 (s.ping_ident, seq)
@@ -46,8 +46,7 @@ impl PingJob {
         let csum = internet_checksum(&icmp);
         icmp[2..4].copy_from_slice(&csum.to_be_bytes());
         let target = self.target;
-        let sent = NET
-            .ensure(|s| {
+        let sent = net_ensure(|s| {
                 s.poll_net();
                 let sock = s.sockets.get_mut::<icmp::Socket>(s.icmp_handle);
                 sock.send_slice(&icmp, IpAddress::Ipv4(target)).is_ok()
@@ -72,7 +71,7 @@ impl PingJob {
             }
             return JobPoll::Pending(format!("Pinging {}...", format_ip(self.target.octets())));
         }
-        let reply = NET.ensure(|s| {
+        let reply = net_ensure(|s| {
             s.poll_net();
             let sock = s.sockets.get_mut::<icmp::Socket>(s.icmp_handle);
             let mut found = false;
