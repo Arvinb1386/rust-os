@@ -1,9 +1,9 @@
-# راهنمای کامل Rust OS (نسخه v0.42.0)
+# راهنمای کامل Rust OS (نسخه v0.43.0)
 
 **Rust OS** یک سیستم‌عامل مدرن ۶۴ بیتی (`x86_64`) است که کاملاً از صفر با زبان **Rust** (`no_std` + `alloc`) ساخته شده، با بوت‌لودر **Limine 11** (پشتیبانی همزمان **UEFI و BIOS**) بالا می‌آید و مستقیم وارد دسکتاپ گرافیکی با تم **Dark Claymorphism + Glassmorphism** می‌شود.
 
-> **نسخه فعلی:** `v0.42.0`  
-> **فایل Setup ISO:** `build/rust-os-v0.42.0.iso`  
+> **نسخه فعلی:** `v0.43.0`  
+> **فایل Setup ISO:** `build/rust-os-v0.43.0.iso`  
 > **مخزن گیت‌هاب:** https://github.com/Arvinb1386/rust-os  
 > **مستندات انگلیسی:** [README.md](README.md)
 
