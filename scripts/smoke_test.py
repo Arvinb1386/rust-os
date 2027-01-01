@@ -39,7 +39,7 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe"]
 SMOKE_DLLS = ["hello.dll"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB

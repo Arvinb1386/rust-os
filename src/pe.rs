@@ -24,6 +24,7 @@ const IMAGE_FILE_DLL: u16 = 0x2000;
 const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
 const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
 const FALLBACK_LOAD_BASE: u64 = 0x0000_0000_0040_0000;
 const DLL_SEARCH_BASE: u64 = 0x0000_0000_1000_0000;
@@ -102,6 +103,9 @@ pub struct PeInfo {
     pub imports: Vec<String>,
     pub export_rva: u32,
     pub export_size: u32,
+    /// `IMAGE_DIRECTORY_ENTRY_TLS` (0 when the image has no TLS directory).
+    pub tls_rva: u32,
+    pub tls_size: u32,
     pub is_dll: bool,
     /// Page-rounded `SizeOfImage` span mapped at `image_base`.
     pub image_size: u64,
@@ -399,6 +403,7 @@ fn load_image(image: &[u8], space: &AddressSpace, want_dll: bool) -> Result<PeIn
     let (export_rva, export_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_EXPORT);
     let (import_rva, import_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_IMPORT);
     let (reloc_rva, reloc_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_BASERELOC);
+    let (tls_rva, tls_size) = dir_entry(IMAGE_DIRECTORY_ENTRY_TLS);
 
     // Choose a page-aligned user-half load base.
     let image_span = size_of_image
@@ -546,6 +551,8 @@ fn load_image(image: &[u8], space: &AddressSpace, want_dll: bool) -> Result<PeIn
         imports,
         export_rva,
         export_size,
+        tls_rva,
+        tls_size,
         is_dll,
         image_size: image_span,
     })

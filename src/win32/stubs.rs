@@ -92,9 +92,68 @@ pub mod id {
     pub const LOAD_LIBRARY_W: u32 = 66;
     pub const LOAD_LIBRARY_EX_A: u32 = 67;
     pub const FREE_LIBRARY: u32 = 68;
+    // --- threads ---
+    pub const RESUME_THREAD: u32 = 69;
+    pub const SUSPEND_THREAD: u32 = 70;
+    pub const EXIT_THREAD: u32 = 71;
+    pub const GET_EXIT_CODE_THREAD: u32 = 72;
+    pub const TERMINATE_THREAD: u32 = 73;
+    pub const WAIT_FOR_SINGLE_OBJECT: u32 = 74;
+    pub const WAIT_FOR_MULTIPLE_OBJECTS: u32 = 75;
+    pub const SWITCH_TO_THREAD: u32 = 76;
+    pub const GET_THREAD_CONTEXT: u32 = 77;
+    // --- TLS / FLS ---
+    pub const TLS_ALLOC: u32 = 78;
+    pub const TLS_FREE: u32 = 79;
+    pub const TLS_GET_VALUE: u32 = 80;
+    pub const TLS_SET_VALUE: u32 = 81;
+    pub const FLS_ALLOC: u32 = 82;
+    pub const FLS_FREE: u32 = 83;
+    pub const FLS_GET_VALUE: u32 = 84;
+    pub const FLS_SET_VALUE: u32 = 85;
+    // --- synchronization ---
+    pub const INITIALIZE_CRITICAL_SECTION: u32 = 86;
+    pub const INITIALIZE_CRITICAL_SECTION_AND_SPIN_COUNT: u32 = 87;
+    pub const INITIALIZE_CRITICAL_SECTION_EX: u32 = 88;
+    pub const ENTER_CRITICAL_SECTION: u32 = 89;
+    pub const TRY_ENTER_CRITICAL_SECTION: u32 = 90;
+    pub const LEAVE_CRITICAL_SECTION: u32 = 91;
+    pub const DELETE_CRITICAL_SECTION: u32 = 92;
+    pub const CREATE_EVENT_A: u32 = 93;
+    pub const CREATE_EVENT_W: u32 = 94;
+    pub const SET_EVENT: u32 = 95;
+    pub const RESET_EVENT: u32 = 96;
+    pub const INITIALIZE_CONDITION_VARIABLE: u32 = 97;
+    pub const SLEEP_CONDITION_VARIABLE_CS: u32 = 98;
+    pub const WAKE_CONDITION_VARIABLE: u32 = 99;
+    pub const WAKE_ALL_CONDITION_VARIABLE: u32 = 100;
+    pub const INTERLOCKED_INCREMENT: u32 = 101;
+    pub const INTERLOCKED_DECREMENT: u32 = 102;
+    pub const INTERLOCKED_EXCHANGE: u32 = 103;
+    pub const INTERLOCKED_COMPARE_EXCHANGE: u32 = 104;
+    pub const INTERLOCKED_EXCHANGE_ADD: u32 = 105;
+    pub const INTERLOCKED_INCREMENT64: u32 = 106;
+    pub const INTERLOCKED_DECREMENT64: u32 = 107;
+    pub const INTERLOCKED_EXCHANGE64: u32 = 108;
+    pub const INTERLOCKED_COMPARE_EXCHANGE64: u32 = 109;
+    // --- SEH / unwind ---
+    pub const RTL_CAPTURE_CONTEXT: u32 = 110;
+    pub const RTL_LOOKUP_FUNCTION_ENTRY: u32 = 111;
+    pub const RTL_VIRTUAL_UNWIND: u32 = 112;
+    pub const RTL_ADD_FUNCTION_TABLE: u32 = 113;
+    pub const RTL_DELETE_FUNCTION_TABLE: u32 = 114;
+    pub const RTL_UNWIND_EX: u32 = 115;
+    pub const RTL_PC_TO_FILE_HEADER: u32 = 116;
+    pub const ADD_VECTORED_EXCEPTION_HANDLER: u32 = 117;
+    pub const REMOVE_VECTORED_EXCEPTION_HANDLER: u32 = 118;
+    pub const GET_EXIT_CODE_PROCESS: u32 = 119;
     /// Sentinel id for the `ret`-style gadget used to call window procedures
     /// from `DispatchMessageA`/`SendMessageA` (see `src/win32/gui.rs`).
     pub const DISPATCH_RET_GADGET: u32 = 0xFFFF_FFFE;
+    /// Sentinel id for the thread return trampoline (`mov r10, rax; mov eax,
+    /// EXIT_THREAD; syscall; ret`): a thread routine returning into it exits the
+    /// thread with its `eax` result. Must be the last kernel32 stub entry.
+    pub const THREAD_RETURN_TRAMPOLINE: u32 = 0xFFFF_FFFD;
 }
 
 pub struct StubDef {
@@ -173,6 +232,63 @@ pub const STUBS: &[StubDef] = &[
     StubDef { dll: "kernel32.dll", name: "FindClose", id: id::FIND_CLOSE },
     StubDef { dll: "kernel32.dll", name: "GetCurrentDirectoryA", id: id::GET_CURRENT_DIRECTORY_A },
     StubDef { dll: "kernel32.dll", name: "SetCurrentDirectoryA", id: id::SET_CURRENT_DIRECTORY_A },
+    // --- threads ---
+    StubDef { dll: "kernel32.dll", name: "ResumeThread", id: id::RESUME_THREAD },
+    StubDef { dll: "kernel32.dll", name: "SuspendThread", id: id::SUSPEND_THREAD },
+    StubDef { dll: "kernel32.dll", name: "ExitThread", id: id::EXIT_THREAD },
+    StubDef { dll: "kernel32.dll", name: "GetExitCodeThread", id: id::GET_EXIT_CODE_THREAD },
+    StubDef { dll: "kernel32.dll", name: "TerminateThread", id: id::TERMINATE_THREAD },
+    StubDef { dll: "kernel32.dll", name: "WaitForSingleObject", id: id::WAIT_FOR_SINGLE_OBJECT },
+    StubDef { dll: "kernel32.dll", name: "WaitForMultipleObjects", id: id::WAIT_FOR_MULTIPLE_OBJECTS },
+    StubDef { dll: "kernel32.dll", name: "SwitchToThread", id: id::SWITCH_TO_THREAD },
+    StubDef { dll: "kernel32.dll", name: "GetThreadContext", id: id::GET_THREAD_CONTEXT },
+    // --- TLS / FLS ---
+    StubDef { dll: "kernel32.dll", name: "TlsAlloc", id: id::TLS_ALLOC },
+    StubDef { dll: "kernel32.dll", name: "TlsFree", id: id::TLS_FREE },
+    StubDef { dll: "kernel32.dll", name: "TlsGetValue", id: id::TLS_GET_VALUE },
+    StubDef { dll: "kernel32.dll", name: "TlsSetValue", id: id::TLS_SET_VALUE },
+    StubDef { dll: "kernel32.dll", name: "FlsAlloc", id: id::FLS_ALLOC },
+    StubDef { dll: "kernel32.dll", name: "FlsFree", id: id::FLS_FREE },
+    StubDef { dll: "kernel32.dll", name: "FlsGetValue", id: id::FLS_GET_VALUE },
+    StubDef { dll: "kernel32.dll", name: "FlsSetValue", id: id::FLS_SET_VALUE },
+    // --- synchronization ---
+    StubDef { dll: "kernel32.dll", name: "InitializeCriticalSection", id: id::INITIALIZE_CRITICAL_SECTION },
+    StubDef { dll: "kernel32.dll", name: "InitializeCriticalSectionAndSpinCount", id: id::INITIALIZE_CRITICAL_SECTION_AND_SPIN_COUNT },
+    StubDef { dll: "kernel32.dll", name: "InitializeCriticalSectionEx", id: id::INITIALIZE_CRITICAL_SECTION_EX },
+    StubDef { dll: "kernel32.dll", name: "EnterCriticalSection", id: id::ENTER_CRITICAL_SECTION },
+    StubDef { dll: "kernel32.dll", name: "TryEnterCriticalSection", id: id::TRY_ENTER_CRITICAL_SECTION },
+    StubDef { dll: "kernel32.dll", name: "LeaveCriticalSection", id: id::LEAVE_CRITICAL_SECTION },
+    StubDef { dll: "kernel32.dll", name: "DeleteCriticalSection", id: id::DELETE_CRITICAL_SECTION },
+    StubDef { dll: "kernel32.dll", name: "CreateEventA", id: id::CREATE_EVENT_A },
+    StubDef { dll: "kernel32.dll", name: "CreateEventW", id: id::CREATE_EVENT_W },
+    StubDef { dll: "kernel32.dll", name: "SetEvent", id: id::SET_EVENT },
+    StubDef { dll: "kernel32.dll", name: "ResetEvent", id: id::RESET_EVENT },
+    StubDef { dll: "kernel32.dll", name: "InitializeConditionVariable", id: id::INITIALIZE_CONDITION_VARIABLE },
+    StubDef { dll: "kernel32.dll", name: "SleepConditionVariableCS", id: id::SLEEP_CONDITION_VARIABLE_CS },
+    StubDef { dll: "kernel32.dll", name: "WakeConditionVariable", id: id::WAKE_CONDITION_VARIABLE },
+    StubDef { dll: "kernel32.dll", name: "WakeAllConditionVariable", id: id::WAKE_ALL_CONDITION_VARIABLE },
+    StubDef { dll: "kernel32.dll", name: "InterlockedIncrement", id: id::INTERLOCKED_INCREMENT },
+    StubDef { dll: "kernel32.dll", name: "InterlockedDecrement", id: id::INTERLOCKED_DECREMENT },
+    StubDef { dll: "kernel32.dll", name: "InterlockedExchange", id: id::INTERLOCKED_EXCHANGE },
+    StubDef { dll: "kernel32.dll", name: "InterlockedCompareExchange", id: id::INTERLOCKED_COMPARE_EXCHANGE },
+    StubDef { dll: "kernel32.dll", name: "InterlockedExchangeAdd", id: id::INTERLOCKED_EXCHANGE_ADD },
+    StubDef { dll: "kernel32.dll", name: "InterlockedIncrement64", id: id::INTERLOCKED_INCREMENT64 },
+    StubDef { dll: "kernel32.dll", name: "InterlockedDecrement64", id: id::INTERLOCKED_DECREMENT64 },
+    StubDef { dll: "kernel32.dll", name: "InterlockedExchange64", id: id::INTERLOCKED_EXCHANGE64 },
+    StubDef { dll: "kernel32.dll", name: "InterlockedCompareExchange64", id: id::INTERLOCKED_COMPARE_EXCHANGE64 },
+    // --- SEH / unwind ---
+    StubDef { dll: "kernel32.dll", name: "RtlCaptureContext", id: id::RTL_CAPTURE_CONTEXT },
+    StubDef { dll: "kernel32.dll", name: "RtlLookupFunctionEntry", id: id::RTL_LOOKUP_FUNCTION_ENTRY },
+    StubDef { dll: "kernel32.dll", name: "RtlVirtualUnwind", id: id::RTL_VIRTUAL_UNWIND },
+    StubDef { dll: "kernel32.dll", name: "RtlAddFunctionTable", id: id::RTL_ADD_FUNCTION_TABLE },
+    StubDef { dll: "kernel32.dll", name: "RtlDeleteFunctionTable", id: id::RTL_DELETE_FUNCTION_TABLE },
+    StubDef { dll: "kernel32.dll", name: "RtlUnwindEx", id: id::RTL_UNWIND_EX },
+    StubDef { dll: "kernel32.dll", name: "RtlPcToFileHeader", id: id::RTL_PC_TO_FILE_HEADER },
+    StubDef { dll: "kernel32.dll", name: "AddVectoredExceptionHandler", id: id::ADD_VECTORED_EXCEPTION_HANDLER },
+    StubDef { dll: "kernel32.dll", name: "RemoveVectoredExceptionHandler", id: id::REMOVE_VECTORED_EXCEPTION_HANDLER },
+    StubDef { dll: "kernel32.dll", name: "GetExitCodeProcess", id: id::GET_EXIT_CODE_PROCESS },
+    // Internal: thread return trampoline (consumes a slot, never looked up by name).
+    StubDef { dll: "internal", name: "__thread_return", id: id::THREAD_RETURN_TRAMPOLINE },
 ];
 
 /// Writes the trampoline for stub `id` into `out` and returns its length.
@@ -186,13 +302,21 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
         out[..n].copy_from_slice(&code[..n]);
         return n;
     }
-    // mov r10, rcx
-    code[0] = 0x4C;
-    code[1] = 0x8B;
-    code[2] = 0xD1;
+    if id == id::THREAD_RETURN_TRAMPOLINE {
+        // mov r10, rax (the thread routine's return value becomes the exit code)
+        code[0] = 0x49;
+        code[1] = 0x89;
+        code[2] = 0xC2;
+    } else {
+        // mov r10, rcx
+        code[0] = 0x4C;
+        code[1] = 0x8B;
+        code[2] = 0xD1;
+    }
+    let syscall_id = if id == id::THREAD_RETURN_TRAMPOLINE { id::EXIT_THREAD } else { id };
     // mov eax, SYS_WIN32_BASE + id
     code[3] = 0xB8;
-    code[4..8].copy_from_slice(&(crate::syscall::SYS_WIN32_BASE + id as u64).to_le_bytes()[..4]);
+    code[4..8].copy_from_slice(&(crate::syscall::SYS_WIN32_BASE + syscall_id as u64).to_le_bytes()[..4]);
     // syscall; ret
     code[8] = 0x0F;
     code[9] = 0x05;
@@ -200,6 +324,24 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
     let n = TRAMPOLINE_LEN.min(out.len());
     out[..n].copy_from_slice(&code[..n]);
     n
+}
+
+/// Compile-time guard: kernel32 stubs (two pages) must not overlap advapi32's
+/// stub page at `ADVAPI_STUB_BASE`.
+const _: () = assert!(STUBS.len() <= 2 * STUB_SLOTS_PER_PAGE);
+
+/// User address of the thread-return trampoline (see `THREAD_RETURN_TRAMPOLINE`).
+pub fn thread_return_trampoline() -> u64 {
+    STUBS
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == id::THREAD_RETURN_TRAMPOLINE)
+        .map(|(i, _)| {
+            WIN32_STUB_BASE
+                + (i / STUB_SLOTS_PER_PAGE) as u64 * 0x1000
+                + (i % STUB_SLOTS_PER_PAGE) as u64 * STUB_SLOT as u64
+        })
+        .unwrap_or(0)
 }
 
 /// Base of the `advapi32.dll` registry stub pages (after the two kernel32 pages).

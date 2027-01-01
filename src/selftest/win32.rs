@@ -622,3 +622,95 @@ fn win32_gui_checks() -> Result<String, String> {
         info.w, info.h, text_px
     ))
 }
+
+/// Spawns the real PE32+ threading payload (`/bin/pethreads.exe`): it creates
+/// worker threads sharing its address space, exercises TlsAlloc/FlsAlloc slots
+/// and the PE static TLS directory, a blocking CRITICAL_SECTION, events,
+/// WaitForSingleObject/WaitForMultipleObjects, thread exit codes, ExitThread and
+/// the SEH imports. Checks output, exit code, thread-record cleanup and frames.
+pub(super) fn run_win32_threads(t: &mut Tally) {
+    match win32_threads_checks() {
+        Ok(detail) => t.pass("win32_threads", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_threads", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_threads", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_threads_checks() -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let used_before = memory::stats().used_frames;
+    let records_before = task::thread_record_count();
+    task::clear_output();
+    program::spawn_path_named("pethreads", "/bin/pethreads.exe", &["pethreads.exe"], None)
+        .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 40)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_threads-output-not-utf8"))?
+        .into();
+    let code = summaries
+        .iter()
+        .find(|s| s.name == "pethreads")
+        .map(|s| s.exit_code)
+        .unwrap_or(-1);
+    if !text.contains("THREADS:OK") {
+        return Err(format!(
+            "reason=win32_threads-selfcheck-failed code={} output={}",
+            code,
+            one_line(&text)
+        ));
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "pethreads") else {
+        return Err(format!(
+            "reason=win32_threads-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!(
+            "reason=win32_threads-fault vector={} output={}",
+            v,
+            one_line(&text)
+        ));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_threads-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_threads-not-reaped alive={}", task::alive()));
+    }
+    let records_after = task::thread_record_count();
+    if records_after != records_before {
+        return Err(format!(
+            "reason=win32_threads-record-leak records={} expected={}",
+            records_after, records_before
+        ));
+    }
+    if crate::win32::seh::function_table_count() != 0 {
+        return Err(format!(
+            "reason=win32_threads-fn-table-leak tables={}",
+            crate::win32::seh::function_table_count()
+        ));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_threads-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(String::from("exit=0 threads=5 tls=ok fls=ok cs=ok event=ok wait=ok seh=ok leak=0"))
+}

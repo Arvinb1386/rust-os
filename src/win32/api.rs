@@ -21,6 +21,10 @@ use crate::win32::stubs::{self, id};
 pub enum Win32Action {
     Value(u64),
     Exit(i64),
+    /// Terminates only the calling Win32 thread (`ExitThread` / thread return).
+    ExitThread(i64),
+    /// Switch to another task's saved frame (blocking waits, `SwitchToThread`).
+    Switch(*mut InterruptFrame),
     /// The handler rewrote the syscall's user return frame (a redirected
     /// `WndProc` call from `DispatchMessageA`/`SendMessageA`); return it as-is.
     Redirect,
@@ -193,9 +197,14 @@ pub(super) fn rd_wide(addr: u64, max_chars: usize) -> Option<String> {
     Some(out)
 }
 
+fn current_teb_addr() -> u64 {
+    let teb = task::current_teb();
+    if teb != 0 { teb } else { crate::win_abi::TEB_ADDR }
+}
+
 pub(super) fn last_error() -> u32 {
     let mut b = [0u8; 4];
-    if rd_bytes(crate::win_abi::TEB_ADDR + crate::win_abi::TEB_OFF_LAST_ERROR as u64, &mut b) {
+    if rd_bytes(current_teb_addr() + crate::win_abi::TEB_OFF_LAST_ERROR as u64, &mut b) {
         u32::from_le_bytes(b)
     } else {
         0
@@ -204,7 +213,7 @@ pub(super) fn last_error() -> u32 {
 
 pub(super) fn set_last_error(e: u32) {
     let _ = wr_bytes(
-        crate::win_abi::TEB_ADDR + crate::win_abi::TEB_OFF_LAST_ERROR as u64,
+        current_teb_addr() + crate::win_abi::TEB_OFF_LAST_ERROR as u64,
         &e.to_le_bytes(),
     );
 }
@@ -530,6 +539,12 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
     if let Some(action) = crate::win32::fs::dispatch(stub_id, frame) {
         return action;
     }
+    if let Some(action) = crate::win32::seh::dispatch(stub_id, frame) {
+        return action;
+    }
+    if let Some(action) = crate::win32::thread::dispatch(stub_id, frame) {
+        return action;
+    }
     let a0 = frame.r10;
     let a1 = frame.rdx;
     let a2 = frame.r8;
@@ -543,7 +558,8 @@ pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
             set_last_error(a0 as u32);
             0
         }
-        id::GET_CURRENT_PROCESS_ID | id::GET_CURRENT_THREAD_ID => task::current_id() as u64,
+        id::GET_CURRENT_PROCESS_ID => task::current_tgid() as u64,
+        id::GET_CURRENT_THREAD_ID => task::current_id() as u64,
         id::GET_CURRENT_PROCESS => PSEUDO_PROCESS_HANDLE,
         id::GET_CURRENT_THREAD => PSEUDO_THREAD_HANDLE,
         id::GET_MODULE_HANDLE_A => {

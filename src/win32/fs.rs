@@ -73,6 +73,10 @@ pub struct FindState {
 pub enum WinHandle {
     File(WinFile),
     Find(FindState),
+    /// Thread handle created by `CreateThread`; payload is the kernel thread id.
+    Thread(u32),
+    /// Event object created by `CreateEventA/W`; payload is the kernel event id.
+    Event(u32),
 }
 
 fn handle_slot(h: u64) -> Option<usize> {
@@ -87,13 +91,19 @@ fn handle_slot(h: u64) -> Option<usize> {
     }
 }
 
-fn insert_handle(entry: WinHandle) -> Option<u64> {
+pub(crate) fn insert_handle(entry: WinHandle) -> Option<u64> {
     task::with_current_win_handles(move |t| {
         let slot = t.iter().position(|x| x.is_none())?;
         t[slot] = Some(entry);
         Some(HANDLE_BASE + (slot as u64) * HANDLE_STRIDE)
     })
     .flatten()
+}
+
+/// Runs `f` over the handle table entry `h` (if present).
+pub(crate) fn with_handle<R>(h: u64, f: impl FnOnce(&WinHandle) -> R) -> Option<R> {
+    let slot = handle_slot(h)?;
+    task::with_current_win_handles(|t| t[slot].as_ref().map(f)).flatten()
 }
 
 fn take_handle(h: u64) -> Option<WinHandle> {
@@ -580,6 +590,11 @@ fn close_handle(h: u64) -> u64 {
                 return 1;
             }
             WinHandle::Find(_) => return 1,
+            WinHandle::Thread(_) => return 1,
+            WinHandle::Event(id) => {
+                task::event_destroy(id);
+                return 1;
+            }
         }
     }
     match h {

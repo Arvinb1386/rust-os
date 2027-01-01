@@ -2120,6 +2120,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     win32::run_exe(&mut t);
     win32::run_win32_fs(&mut t);
     win32::run_win32_dll(&mut t);
+    win32::run_win32_threads(&mut t);
     run_init(&mut t);
     run_js_engine(&mut t);
     text_render::run_text_render(&mut t);

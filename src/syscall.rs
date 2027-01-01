@@ -470,6 +470,12 @@ pub fn handle(frame: &mut crate::interrupts::InterruptFrame) -> *mut crate::inte
                 crate::win32::api::Win32Action::Exit(code) => {
                     return task::exit_current(code, frame);
                 }
+                crate::win32::api::Win32Action::ExitThread(code) => {
+                    return task::exit_thread_current(code, frame);
+                }
+                crate::win32::api::Win32Action::Switch(next) => {
+                    return next;
+                }
                 crate::win32::api::Win32Action::Redirect => {
                     return me;
                 }

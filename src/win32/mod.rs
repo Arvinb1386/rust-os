@@ -10,7 +10,9 @@ pub mod dll;
 pub mod fs;
 pub mod gui;
 pub mod registry;
+pub mod seh;
 pub mod stubs;
+pub mod thread;
 
 use alloc::string::String;
 use alloc::vec::Vec;

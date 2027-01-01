@@ -250,7 +250,7 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
     let Some(space) = crate::vmm::AddressSpace::new() else {
         return Err("out-of-memory");
     };
-    let (entry, pe_base) = if pe::is_pe(image) {
+    let (entry, pe_base, pe_tls) = if pe::is_pe(image) {
         match pe::load(image, &space) {
             Ok(info) => {
                 if let Err(e) = crate::win32::bind_imports(
@@ -262,7 +262,7 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
                     task::cleanup_space(space);
                     return Err(e);
                 }
-                (info.entry, Some(info.image_base))
+                (info.entry, Some(info.image_base), Some((info.tls_rva, info.tls_size)))
             }
             Err(e) => {
                 task::cleanup_space(space);
@@ -271,7 +271,7 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
         }
     } else {
         match elf::load(image, &space) {
-            Ok(info) => (info.entry, None),
+            Ok(info) => (info.entry, None, None),
             Err(e) => {
                 task::cleanup_space(space);
                 return Err(e.as_str());
@@ -302,7 +302,12 @@ fn prepare(image: &[u8], argv: &[&str], path: &str) -> Result<UserImage, &'stati
             &build_cmdline(path, argv),
             path,
         ) {
-            Ok(()) => addr,
+            Ok(()) => {
+                if let Some((tls_rva, tls_size)) = pe_tls {
+                    crate::win_abi::setup_pe_tls(&space, image_base, tls_rva, tls_size);
+                }
+                addr
+            }
             Err(e) => {
                 task::cleanup_space(space);
                 return Err(e);

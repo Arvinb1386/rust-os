@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::alloc::{alloc_zeroed, dealloc};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::gdt::{self, USER_CODE_SELECTOR, USER_DATA_SELECTOR};
@@ -33,15 +34,26 @@ use crate::serial;
 use crate::syscall;
 mod fd;
 mod mmap;
+mod win_sync;
 
 pub use fd::*;
 pub use mmap::*;
+pub use win_sync::*;
 
 use crate::vmm::{self, AddressSpace, VmmError};
 
 pub const KSTACK_SIZE: usize = 16 * 1024;
-pub const MAX_TASKS: usize = 8;
+pub const MAX_TASKS: usize = 16;
 pub const USER_STACK_PAGES: usize = 16;
+/// Top of the per-process thread stack arena (grows downward); sits between the
+/// mmap window and the TEB/PEB pages.
+pub const THREAD_ARENA_TOP: u64 = 0x0000_0000_6E00_0000;
+/// Lower bound of the thread stack arena (16 MiB of thread stacks).
+pub const THREAD_ARENA_FLOOR: u64 = 0x0000_0000_6D00_0000;
+/// First per-thread TEB address (thread 0 uses `TEB_ADDR`, the PEB is at +0x1000).
+pub const THREAD_TEB_BASE: u64 = crate::win_abi::TEB_ADDR + 0x4000;
+/// Maximum number of Win32 threads (live + joinable records) per system.
+pub const MAX_THREAD_RECORDS: usize = 32;
 /// Nominal user stack top (the randomized stack top lies strictly below this).
 pub const USER_STACK_TOP: u64 = 0x0000_0000_7000_0000;
 /// ASLR window for the user stack top: 1..=65536 pages (up to 256 MiB) below the top.
@@ -138,7 +150,9 @@ struct Task {
     name: &'static str,
     state: TaskState,
     parent: Option<u32>,
-    space: AddressSpace,
+    /// Address space shared by every thread of the process; the page tables and
+    /// user frames are freed when the last reference is dropped by `destroy_task`.
+    space: Arc<AddressSpace>,
     /// Heap block backing the kernel stack (freed on reap).
     kstack: *mut u8,
     kstack_top: u64,
@@ -160,13 +174,21 @@ struct Task {
     priority: u8,
     /// Capability mask enforced by the syscall dispatcher (see `crate::sandbox`).
     caps: u32,
-    #[allow(dead_code)]
+    /// Process id (thread group id); equals `id` for the process leader.
     tgid: u32,
-    #[allow(dead_code)]
     is_thread: bool,
+    /// Next free address at the top of the process thread-stack arena (leader only).
+    thread_arena: u64,
+    /// Next free per-thread TEB address (leader only).
+    thread_teb_cursor: u64,
+    /// Suspended by `SuspendThread` / `CREATE_SUSPENDED`; never scheduled.
+    suspended: bool,
+    /// Pending WaitForSingleObject/WaitForMultipleObjects (Win32 only).
+    win_wait: Option<win_sync::WinWait>,
     files: [Option<OpenFile>; MAX_FILES],
     sockets: [Option<u32>; MAX_SOCKET_FDS],
-    /// Per-task Win32 handle table (see `crate::win32::fs`).
+    /// Per-process Win32 handle table (leader slot is authoritative; see
+    /// `with_current_win_handles`).
     pub(crate) win_handles: [Option<crate::win32::fs::WinHandle>; crate::win32::fs::MAX_WIN_HANDLES],
     /// Win32 process current directory (`C:\\` by default).
     pub(crate) win_cwd: String,
@@ -244,6 +266,7 @@ impl Sched {
             let i = (start + k) % MAX_TASKS;
             if let Some(t) = &self.tasks[i]
                 && t.state == TaskState::Ready
+                && !t.suspended
             {
                 if best.is_none_or(|(_, bp)| t.priority > bp) {
                     best = Some((i, t.priority));
@@ -512,7 +535,7 @@ pub fn spawn_image_caps(
         let id = s.next_id;
         s.next_id += 1;
         let saved_rsp = init_user_frame(kstack_top, entry, user_rsp, argc, argv);
-        let sp = space.take().expect("checked above");
+        let sp = Arc::new(space.take().expect("checked above"));
         if teb_addr != 0 {
             crate::win_abi::set_teb_pid(&sp, id as u64);
         }
@@ -545,6 +568,11 @@ pub fn spawn_image_caps(
             caps,
             tgid: id,
             is_thread: false,
+            // The top page of the arena holds the leader's static TLS block.
+            thread_arena: THREAD_ARENA_TOP - vmm::PAGE,
+            thread_teb_cursor: THREAD_TEB_BASE,
+            suspended: false,
+            win_wait: None,
             files: [const { None }; MAX_FILES],
             sockets: [None; MAX_SOCKET_FDS],
             win_handles: [const { None }; crate::win32::fs::MAX_WIN_HANDLES],
@@ -651,7 +679,7 @@ pub fn exec_current_caps(
             if let Some(mask) = requested {
                 t.caps &= mask;
             }
-            core::mem::replace(&mut t.space, space)
+            core::mem::replace(&mut t.space, Arc::new(space))
         };
         // Switch to the new address space first: its kernel half is shared, and the
         // old space can then be torn down safely through the HHDM.
@@ -659,7 +687,9 @@ pub fn exec_current_caps(
             vmm::write_cr3(new_cr3);
         }
         crate::win_abi::write_gs_base(teb_addr);
-        cleanup_space(old);
+        if let Ok(old) = Arc::try_unwrap(old) {
+            cleanup_space(old);
+        }
         unsafe {
             ptr::write(fp, new_frame);
         }
@@ -707,6 +737,21 @@ pub fn on_timer_tick(frame: &mut InterruptFrame) -> *mut InterruptFrame {
                 // Running task: save its frame.
                 if let Some(t) = s.tasks[i].as_mut() {
                     t.saved_rsp = fp as u64;
+                }
+                win_sync::check_timeouts(s);
+                // Suspended tasks yield the CPU to the next runnable task.
+                let suspended = s.tasks[i].as_ref().map(|t| t.suspended).unwrap_or(false);
+                if suspended {
+                    if let Some(t) = s.tasks[i].as_mut() {
+                        t.state = TaskState::Ready;
+                    }
+                    match s.pick_next(Some(i)) {
+                        Some(next) if next != i => {
+                            s.switches += 1;
+                            return s.activate(next);
+                        }
+                        _ => return fp,
+                    }
                 }
                 // Periodically give the kernel a slice so it can notice timeouts.
                 if due_for_kernel
@@ -788,7 +833,31 @@ fn wake_blocked_parent(s: &mut Sched, parent_pid: u32, child_id: u32, status: u6
     woke
 }
 
-/// Exception in ring 3: kill the faulting task and schedule the next one.
+/// Marks every other thread of the process led by `leader_id` as exited (and
+/// collectable) when the process terminates.
+fn kill_process_threads(s: &mut Sched, leader_id: u32, keep_slot: usize, code: i64) {
+    for j in 0..MAX_TASKS {
+        if j == keep_slot {
+            continue;
+        }
+        let same_process = matches!(&s.tasks[j], Some(t) if t.tgid == leader_id && t.is_thread);
+        if !same_process {
+            continue;
+        }
+        if let Some(t) = s.tasks[j].as_mut() {
+            if t.state != TaskState::Exited {
+                t.state = TaskState::Exited;
+            }
+            t.exit_code = code;
+            t.fault = None;
+            t.parent = None;
+            t.collected = true;
+        }
+    }
+}
+
+/// Exception in ring 3: kill the faulting task (and its whole process when it is a
+/// Win32 thread) and schedule the next one.
 pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     let cr2: u64 = if vector == 14 {
@@ -805,6 +874,64 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
         let Some(i) = s.current else {
             return fp;
         };
+        let (is_thread, tgid) = match s.tasks[i].as_ref() {
+            Some(t) => (t.is_thread, t.tgid),
+            None => return fp,
+        };
+        if is_thread {
+            // A fault in any thread terminates the whole process, reported under
+            // the leader's pid.
+            let leader_slot = s
+                .tasks
+                .iter()
+                .position(|t| matches!(t, Some(t) if t.id == tgid && !t.is_thread))
+                .unwrap_or(i);
+            serial::_print(core::format_args!(
+                "[USER] thread {} of process {} faulted: {} vector={} rip={:#x} cr2={:#x}\n",
+                s.tasks[i].as_ref().map(|t| t.id).unwrap_or(0),
+                tgid,
+                exception_name(vector),
+                vector,
+                frame.rip,
+                cr2
+            ));
+            if let Some(t) = s.tasks[i].as_mut() {
+                t.exit_code = -1;
+                t.fault = Some(vector);
+                t.state = TaskState::Exited;
+                t.parent = None;
+                t.collected = true;
+            }
+            win_sync::mark_thread_faulted(
+                s.tasks[i].as_ref().map(|t| t.id).unwrap_or(0),
+            );
+            let mut leader_id = 0u32;
+            let mut parent = None;
+            if let Some(l) = s.tasks[leader_slot].as_mut() {
+                l.exit_code = -1;
+                l.fault = Some(vector);
+                if l.state != TaskState::Exited {
+                    l.state = TaskState::Exited;
+                }
+                if leader_slot == i {
+                    l.collected = true;
+                }
+                leader_id = l.id;
+                parent = l.parent;
+            }
+            kill_process_threads(s, tgid, leader_slot, -1);
+            win_sync::wake_waiters(s);
+            if let Some(pid) = parent
+                && leader_id != 0
+                && wake_blocked_parent(s, pid, leader_id, WAIT_FAULT_BIT | vector)
+                && leader_slot != i
+                && let Some(l) = s.tasks[leader_slot].as_mut()
+            {
+                // Parent collected the leader's status: free it on the next reap.
+                l.collected = true;
+            }
+            return s.leave_finished(i);
+        }
         let mut child_id = 0u32;
         let mut parent = None;
         if let Some(t) = s.tasks[i].as_mut() {
@@ -821,6 +948,8 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
         if child_id != 0 {
             crate::window::close_all_for_task(child_id);
             crate::win32::gui::cleanup_task(child_id);
+            kill_process_threads(s, tgid, i, -1);
+            win_sync::wake_waiters(s);
         }
         if let Some(pid) = parent
             && wake_blocked_parent(s, pid, child_id, WAIT_FAULT_BIT | vector)
@@ -836,6 +965,8 @@ pub fn on_user_exception(frame: &mut InterruptFrame, vector: u64) -> *mut Interr
 }
 
 /// `exit` syscall: terminates the calling task and returns the frame to resume.
+/// A Win32 worker thread exits on its own; the process leader tears down every
+/// thread of its process.
 pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFrame {
     let fp = frame as *mut InterruptFrame;
     SCHED.with(|s| {
@@ -843,20 +974,28 @@ pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFram
         let Some(i) = s.current else {
             return fp;
         };
+        let is_thread = matches!(s.tasks[i].as_ref(), Some(t) if t.is_thread);
+        if is_thread {
+            return win_sync::exit_thread_locked(s, i, code);
+        }
         let mut child_id = 0u32;
         let mut parent = None;
+        let mut tgid = 0u32;
         if let Some(t) = s.tasks[i].as_mut() {
             t.exit_code = code;
             t.fault = None;
             t.state = TaskState::Exited;
             child_id = t.id;
             parent = t.parent;
+            tgid = t.tgid;
         }
         if child_id != 0 {
             // Whatever the task still had open disappears with it (its address
             // space teardown frees the surface frames).
             crate::window::close_all_for_task(child_id);
             crate::win32::gui::cleanup_task(child_id);
+            kill_process_threads(s, tgid, i, code);
+            win_sync::wake_waiters(s);
         }
         if let Some(pid) = parent
             && wake_blocked_parent(s, pid, child_id, code as u64)
@@ -865,6 +1004,28 @@ pub fn exit_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFram
             t.collected = true;
         }
         s.leave_finished(i)
+    })
+}
+
+/// `ExitThread` for Win32 threads: ends only the calling worker thread. Called
+/// on the process leader it ends the whole process.
+pub fn exit_thread_current(code: i64, frame: &mut InterruptFrame) -> *mut InterruptFrame {
+    let fp = frame as *mut InterruptFrame;
+    let is_thread = SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.is_thread)
+            .unwrap_or(false)
+    });
+    if !is_thread {
+        return exit_current(code, frame);
+    }
+    SCHED.with(|s| {
+        s.reap_collected();
+        match s.current {
+            Some(i) => win_sync::exit_thread_locked(s, i, code),
+            None => fp,
+        }
     })
 }
 
@@ -892,19 +1053,23 @@ pub fn yield_current(frame: &mut InterruptFrame) -> *mut InterruptFrame {
     })
 }
 
-/// Frees a finished task's user frames, page tables, kernel stack and open files.
+/// Frees a finished task's kernel stack and, when it is the last thread of its
+/// process, the user frames and page tables of the shared address space.
 fn destroy_task(mut t: Task) -> TaskSummary {
-    crate::window::close_all_for_task(t.id);
-    crate::win32::gui::cleanup_task(t.id);
-    crate::win32::dll::cleanup_task(t.id);
-    crate::net::sock_close_owner(t.id);
-    // Flush dirty Win32 file handles owned by the exiting task.
-    for h in t.win_handles.iter_mut() {
-        if let Some(crate::win32::fs::WinHandle::File(f)) = h.take()
-            && f.writable
-            && f.dirty
-        {
-            let _ = crate::program::write_file(&f.path, &f.data);
+    if !t.is_thread {
+        crate::window::close_all_for_task(t.id);
+        crate::win32::gui::cleanup_task(t.id);
+        crate::win32::dll::cleanup_task(t.id);
+        crate::net::sock_close_owner(t.id);
+        win_sync::purge_process(t.id);
+        // Flush dirty Win32 file handles owned by the exiting task.
+        for h in t.win_handles.iter_mut() {
+            if let Some(crate::win32::fs::WinHandle::File(f)) = h.take()
+                && f.writable
+                && f.dirty
+            {
+                let _ = crate::program::write_file(&f.path, &f.data);
+            }
         }
     }
     let summary = TaskSummary {
@@ -913,7 +1078,9 @@ fn destroy_task(mut t: Task) -> TaskSummary {
         exit_code: t.exit_code,
         fault: t.fault,
     };
-    t.space.unmap_all();
+    if Arc::strong_count(&t.space) == 1 {
+        t.space.unmap_all();
+    }
     let kstack = t.kstack;
     drop(t);
     unsafe {
@@ -1083,7 +1250,11 @@ pub fn reap_finished() -> Vec<TaskSummary> {
                 continue;
             }
             let t = slot.take().expect("checked above");
-            out.push(destroy_task(t));
+            let is_thread = t.is_thread;
+            let summary = destroy_task(t);
+            if !is_thread {
+                out.push(summary);
+            }
         }
         if s.tasks.iter().all(|t| t.is_none()) {
             s.current = None;
@@ -1098,15 +1269,60 @@ pub fn switches() -> u64 {
 }
 
 /// Task id of the currently running task.
-/// Runs `f` over the current task's Win32 handle table.
+/// Runs `f` over the calling process's Win32 handle table. Win32 threads share
+/// the handle table of their process leader.
 pub(crate) fn with_current_win_handles<R>(
     f: impl FnOnce(&mut [Option<crate::win32::fs::WinHandle>]) -> R,
 ) -> Option<R> {
     SCHED.with(|s| {
         let i = s.current?;
-        let t = s.tasks[i].as_mut()?;
+        let tgid = s.tasks[i].as_ref()?.tgid;
+        let slot = s
+            .tasks
+            .iter()
+            .position(|t| matches!(t, Some(t) if t.id == tgid && !t.is_thread))
+            .unwrap_or(i);
+        let t = s.tasks[slot].as_mut()?;
         Some(f(&mut t.win_handles))
     })
+}
+
+/// Process id (thread group id) of the calling task (`0` for the kernel context).
+pub fn current_tgid() -> u32 {
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.tgid)
+            .unwrap_or(0)
+    })
+}
+
+/// TEB address of the calling task (`0` when it is not a Win32 task).
+pub fn current_teb() -> u64 {
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.teb_addr)
+            .unwrap_or(0)
+    })
+}
+
+/// True when the calling task is a Win32 worker thread (not the process leader).
+pub fn current_is_thread() -> bool {
+    SCHED.with(|s| {
+        s.current
+            .and_then(|i| s.tasks[i].as_ref())
+            .map(|t| t.is_thread)
+            .unwrap_or(false)
+    })
+}
+
+/// Looks up the process leader's slot for `tgid` (or `fallback`).
+fn leader_slot_for(s: &Sched, tgid: u32, fallback: usize) -> usize {
+    s.tasks
+        .iter()
+        .position(|t| matches!(t, Some(t) if t.id == tgid && !t.is_thread))
+        .unwrap_or(fallback)
 }
 
 /// Runs `f` over the current task's user address space (used by the Win32 DLL
@@ -1119,21 +1335,28 @@ pub(crate) fn with_current_space<R>(f: impl FnOnce(&AddressSpace) -> R) -> Optio
     })
 }
 
-/// Returns the current task's Win32 current directory (`C:\\` by default).
+/// Returns the current process's Win32 current directory (`C:\\` by default).
 pub fn win_cwd_current() -> String {
     SCHED.with(|s| {
-        s.current
-            .and_then(|i| s.tasks[i].as_ref())
+        let Some(i) = s.current else {
+            return String::from("C:\\");
+        };
+        let tgid = s.tasks[i].as_ref().map(|t| t.tgid).unwrap_or(0);
+        let slot = leader_slot_for(s, tgid, i);
+        s.tasks[slot]
+            .as_ref()
             .map(|t| t.win_cwd.clone())
             .unwrap_or_else(|| String::from("C:\\"))
     })
 }
 
-/// Sets the current task's Win32 current directory.
+/// Sets the current process's Win32 current directory.
 pub fn set_win_cwd_current(cwd: &str) -> bool {
     SCHED.with(|s| {
         let Some(i) = s.current else { return false };
-        let Some(t) = s.tasks[i].as_mut() else { return false };
+        let tgid = s.tasks[i].as_ref().map(|t| t.tgid).unwrap_or(0);
+        let slot = leader_slot_for(s, tgid, i);
+        let Some(t) = s.tasks[slot].as_mut() else { return false };
         t.win_cwd = String::from(cwd);
         true
     })
