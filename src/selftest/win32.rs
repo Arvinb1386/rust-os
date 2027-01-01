@@ -1507,15 +1507,11 @@ fn win32_notepadpp_checks() -> Result<String, String> {
             if first_win.is_none() && !w.title.is_empty() {
                 first_win = Some(w.clone());
             }
-            if w.title.contains("Notepad++") {
+            if w.title.contains("Notepad++") && w.w > 0 {
                 main_win = Some(w.clone());
             }
         }
         if main_win.is_some() {
-            // let the first WM_PAINT land before reporting
-            for _ in 0..20 {
-                wait_tick();
-            }
             break;
         }
         let done = task::reap_finished();
@@ -1525,12 +1521,7 @@ fn win32_notepadpp_checks() -> Result<String, String> {
         }
         wait_tick();
     }
-    if main_win.is_none() {
-        crate::win32::stubs::trace_dump();
-    }
-    let info = main_win.or(first_win);
-    let Some(info) = info else {
-        crate::win32::stubs::trace_end();
+    let Some(info) = main_win else {
         let out = one_line(&gui_output_text());
         let created: alloc::vec::Vec<String> = window::recent_windows()
             .into_iter()
@@ -1538,6 +1529,7 @@ fn win32_notepadpp_checks() -> Result<String, String> {
             .map(|(_, t, w, h)| format!("{}[{}x{}]", t, w, h))
             .collect();
         let exceeded = window::created_total() > before_created;
+        crate::win32::stubs::trace_end();
         task::kill_all();
         let _ = task::reap_finished();
         window::reset();
@@ -1554,22 +1546,90 @@ fn win32_notepadpp_checks() -> Result<String, String> {
         }
         return Err(format!("reason=no-window within=60s {}", progress));
     };
+
+    // Stability: the app has to stay alive with its window (no crash, no exit)
+    // for a few seconds after startup before the check is considered a pass.
+    super::marker(&format!(
+        "notepadpp HOLD title=\"{}\" size={}x{} windows_created=[{}]",
+        info.title,
+        info.w,
+        info.h,
+        window::recent_windows()
+            .into_iter()
+            .filter(|(owner, _, _, _)| *owner == pid)
+            .map(|(_, t, w, h)| format!("{}[{}x{}]", t, w, h))
+            .collect::<alloc::vec::Vec<String>>()
+            .join(" | ")
+    ));
+    let hold = crate::selftest::hold_seconds().max(3);
+    let t_start = crate::interrupts::ticks();
+    let stable_until = t_start + TIMER_HZ * hold as u64;
+    let mut died: Option<i64> = None;
+    let mut vanished = false;
+    let mut alive_ticks = 0u64;
+    while crate::interrupts::ticks() < stable_until {
+        if let Some(s) = task::reap_finished().into_iter().find(|s| s.id == pid) {
+            died = Some(s.exit_code);
+            break;
+        }
+        if window::info(info.wid).is_none() || !window::windows_for_owner(pid).iter().any(|w| w.wid == info.wid) {
+            vanished = true;
+            break;
+        }
+        alive_ticks += 1;
+        wait_tick();
+    }
+    let created: alloc::vec::Vec<String> = window::recent_windows()
+        .into_iter()
+        .filter(|(owner, _, _, _)| *owner == pid)
+        .map(|(_, t, w, h)| format!("{}[{}x{}]", t, w, h))
+        .collect();
+    let children: alloc::vec::Vec<String> = crate::win32::gui::extra_wins(pid)
+        .into_iter()
+        .filter(|w| w.parent != 0 && !w.text.is_empty())
+        .map(|w| format!("{}[{}x{}]", w.text, w.rect.2, w.rect.3))
+        .collect();
+    let calls = crate::win32::stubs::trace_total();
+    crate::win32::stubs::trace_end();
+    if let Some(code) = died {
+        let detail = format!(
+            "reason=exited-after-window exit={} alive_ms={} windows_created=[{}] calls={}",
+            code,
+            alive_ticks * 10,
+            created.join(" | "),
+            calls
+        );
+        task::kill_all();
+        let _ = task::reap_finished();
+        window::reset();
+        return Err(detail);
+    }
+    if vanished {
+        let detail = format!(
+            "reason=window-disappeared alive_ms={} windows_created=[{}] calls={}",
+            alive_ticks * 10,
+            created.join(" | "),
+            calls
+        );
+        task::kill_all();
+        let _ = task::reap_finished();
+        window::reset();
+        return Err(detail);
+    }
     let painted = window::pixel_of(info.wid, 4, 4).map(|p| p != 0).unwrap_or(false);
     let presented = window::presented_pixel_of(info.wid, 4, 4).is_some();
-    let titles: alloc::vec::Vec<String> = window::windows_for_owner(pid)
-        .iter()
-        .map(|w| w.title.clone())
-        .collect();
-    crate::win32::stubs::trace_end();
     let detail = format!(
-        "window=ok title=\"{}\" size={}x{} visible={} painted={} presented={} all=[{}]",
+        "window=ok title=\"{}\" size={}x{} visible={} stable_ms={} painted={} presented={} children=[{}] windows_created=[{}] calls={}",
         info.title,
         info.w,
         info.h,
         info.visible,
+        (crate::interrupts::ticks().saturating_sub(t_start)) * 1000 / TIMER_HZ,
         painted,
         presented,
-        titles.join(" | ")
+        children.join(" | "),
+        created.join(" | "),
+        calls
     );
     task::kill_all();
     let _ = task::reap_finished();

@@ -124,6 +124,10 @@ pub mod uid {
     pub const CHECK_DLG_BUTTON: u32 = 2061;
     /// Internal: modal dialog / message-box message pump (reserved slot).
     pub const DIALOG_PUMP: u32 = 2999;
+    /// Internal: CreateWindowEx message-return step (reserved slot).
+    pub const CREATE_STEP: u32 = 2998;
+    /// Internal: Scintilla direct-call entry point (reserved slot).
+    pub const SCI_DIRECT: u32 = 2997;
 }
 
 pub mod gid {
@@ -212,6 +216,8 @@ pub const USER32_STUBS: &[StubDef] = &[
     StubDef { dll: "user32.dll", name: "CheckDlgButton", id: uid::CHECK_DLG_BUTTON },
     // Internal: modal dialog / message-box pump trampoline (reserved slot).
     StubDef { dll: "user32.dll", name: "!dialog_pump", id: uid::DIALOG_PUMP },
+    // Internal: Scintilla direct-call entry point (`_pScintillaFunc`).
+    StubDef { dll: "user32.dll", name: "!sci_direct", id: uid::SCI_DIRECT },
     // Reserved slot holding the `add rsp, 0x28; ret` gadget (see stubs.rs).
     StubDef {
         dll: "user32.dll",
@@ -268,6 +274,8 @@ const ERROR_CLASS_DOES_NOT_EXIST: u32 = 1411;
 
 #[allow(dead_code)]
 const WM_NULL: u32 = 0x0000;
+const WM_CREATE: u32 = 0x0001;
+const WM_NCCREATE: u32 = 0x0081;
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 #[allow(dead_code)]
@@ -416,14 +424,22 @@ enum WKind {
     ListBox,
     Dialog,
     MsgBox,
-    /// Application-defined child window class (e.g. Scintilla): backed by a
-    /// kernel window so it owns a pixel surface and its own WndProc.
+    /// Application-defined child window class: backed by a kernel window so it
+    /// owns a pixel surface and its own WndProc.
     CustomChild,
+    /// Scintilla editor control (kernel-implemented, see `crate::win32::sci`).
+    SciChild,
+    /// Recognised standard control the kernel does not draw itself (tab
+    /// control, tooltips, status bar, list view, ...).
+    Blank,
 }
 
 impl WKind {
     fn is_control(self) -> bool {
-        matches!(self, WKind::Static | WKind::Button | WKind::Edit | WKind::ListBox)
+        matches!(
+            self,
+            WKind::Static | WKind::Button | WKind::Edit | WKind::ListBox | WKind::Blank
+        )
     }
     fn is_top(self) -> bool {
         matches!(self, WKind::Top | WKind::Dialog | WKind::MsgBox)
@@ -1018,6 +1034,141 @@ fn redirect_to_wndproc(
     true
 }
 
+// --- synchronous WM_NCCREATE / WM_CREATE delivery ----------------------------
+//
+// `CreateWindowEx` sends WM_NCCREATE and WM_CREATE to the new window's procedure
+// before it returns. Applications build their child windows inside WM_CREATE
+// (Notepad++ creates its Scintilla views and toolbars there), so the call has to
+// be delivered synchronously: the kernel redirects the syscall's return frame
+// into the window procedure and regains control through `CREATE_RET_TRAMPOLINE`
+// once the procedure returns.
+
+/// User VA of the CREATESTRUCT scratch blocks (one page per nesting depth).
+const CS_SCRATCH_BASE: u64 = 0x0000_0000_6E81_0000;
+const CS_SCRATCH_STRIDE: u64 = 0x1000;
+
+#[derive(Clone, Copy)]
+struct CreateSend {
+    pid: u32,
+    hwnd: u64,
+    wndproc: u64,
+    rsp0: u64,
+    cs_va: u64,
+    stage: u8,
+}
+
+static CREATE_SEND: IrqLock<Vec<CreateSend>> = IrqLock::new(Vec::new());
+
+fn ensure_cs_scratch(va: u64) -> bool {
+    let mapped = task::with_current_space(|sp| sp.translate(va).is_some()).unwrap_or(false);
+    if mapped {
+        return true;
+    }
+    task::mmap_current(va, CS_SCRATCH_STRIDE, task::PROT_WRITE) == va
+}
+
+/// Redirects the interrupt frame into `wndproc` for a create-time message; the
+/// procedure returns into the create trampoline.
+fn redirect_to_wndproc_tramp(
+    frame: &mut InterruptFrame,
+    rsp0: u64,
+    wndproc: u64,
+    hwnd: u64,
+    msg: u32,
+    wparam: u64,
+    lparam: u64,
+) -> bool {
+    let tramp = stubs::create_ret_trampoline();
+    if wndproc == 0 || tramp == 0 {
+        return false;
+    }
+    let new_rsp = rsp0.wrapping_sub(0x30);
+    if !api::wr_u64(new_rsp, tramp) {
+        return false;
+    }
+    frame.rsp = new_rsp;
+    frame.rip = wndproc;
+    frame.rcx = hwnd;
+    frame.rdx = msg as u64;
+    frame.r8 = wparam;
+    frame.r9 = lparam;
+    frame.rax = 0;
+    true
+}
+
+/// Returns from CreateWindowEx with `value` in `rax`.
+fn finish_create(frame: &mut InterruptFrame, rsp0: u64, value: u64) {
+    let mut b = [0u8; 8];
+    let caller_ret = if api::rd_bytes(rsp0, &mut b) {
+        u64::from_le_bytes(b)
+    } else {
+        0
+    };
+    frame.rip = caller_ret;
+    frame.rsp = rsp0.wrapping_add(8);
+    frame.rax = value;
+}
+
+/// Starts the WM_NCCREATE / WM_CREATE delivery for a freshly created window.
+/// `cs` holds the raw field values: lpCreateParams, hInstance, hMenu,
+/// hwndParent, x, y, cx, cy, style, lpszName, lpszClass, dwExStyle.
+fn begin_create_send(
+    frame: &mut InterruptFrame,
+    pid: u32,
+    hwnd: u64,
+    wndproc: u64,
+    cs: [u64; 12],
+) -> bool {
+    if wndproc == 0 {
+        return false;
+    }
+    let depth = CREATE_SEND.with(|v| {
+        let d = v.iter().filter(|s| s.pid == pid).count();
+        if d >= 8 {
+            return None;
+        }
+        Some(d)
+    });
+    let Some(depth) = depth else {
+        return false;
+    };
+    let cs_va = CS_SCRATCH_BASE + (depth as u64) * CS_SCRATCH_STRIDE;
+    if !ensure_cs_scratch(cs_va) {
+        return false;
+    }
+    // CREATESTRUCTW on x64: lpCreateParams, hInstance, hMenu, hwndParent, cy, cx,
+    // y, x, style, lpszName, lpszClass, dwExStyle.
+    let words: [u64; 10] = [
+        cs[0],
+        cs[1],
+        cs[2],
+        cs[3],
+        (cs[7] & 0xFFFF_FFFF) << 32 | (cs[6] & 0xFFFF_FFFF),
+        (cs[5] & 0xFFFF_FFFF) << 32 | (cs[4] & 0xFFFF_FFFF),
+        cs[8],
+        cs[9],
+        cs[10],
+        cs[11],
+    ];
+    for (i, w) in words.iter().enumerate() {
+        if !api::wr_u64(cs_va + (i * 8) as u64, *w) {
+            return false;
+        }
+    }
+    let rsp0 = frame.rsp;
+    CREATE_SEND.with(|v| {
+        v.push(CreateSend {
+            pid,
+            hwnd,
+            wndproc,
+            rsp0,
+            cs_va,
+            stage: 0,
+        })
+    });
+    redirect_to_wndproc_tramp(frame, rsp0, wndproc, hwnd, WM_NCCREATE, 0, cs_va)
+}
+
 fn destroy_window_internal(pid: u32, hwnd: u64) -> bool {
     let found = GUI.with(|g| {
         let i = window_index(g, hwnd, pid)?;
@@ -1031,7 +1182,7 @@ fn destroy_window_internal(pid: u32, hwnd: u64) -> bool {
         let kind = g.windows[i].kind;
         let is_top = kind.is_top();
         let mut extra_wids: Vec<u32> = Vec::new();
-        if is_top || kind == WKind::CustomChild {
+        if is_top || kind == WKind::CustomChild || kind == WKind::SciChild {
             // Destroy child controls along with their parent.
             for w in g.windows.iter_mut() {
                 if w.parent == hwnd && !w.destroyed {
@@ -1043,7 +1194,7 @@ fn destroy_window_internal(pid: u32, hwnd: u64) -> bool {
                 }
             }
         }
-        if is_top || kind == WKind::CustomChild {
+        if is_top || kind == WKind::CustomChild || kind == WKind::SciChild {
             g.push_posted(
                 pid,
                 PostedMsg {
@@ -1082,6 +1233,8 @@ pub fn cleanup_task(pid: u32) {
     if pid == 0 {
         return;
     }
+    CREATE_SEND.with(|v| v.retain(|s| s.pid != pid));
+    crate::win32::sci::destroy_owner(pid);
     GUI.with(|g| {
         g.classes.retain(|c| c.owner != pid);
         g.windows.retain(|w| w.owner != pid);
@@ -1204,6 +1357,95 @@ fn write_text_to(addr: u64, max: u64, text: &str, wide: bool) -> u64 {
     }
 }
 
+/// User address of the Scintilla direct-call stub (`SCI_GETDIRECTFUNCTION`).
+fn sci_direct_address() -> u64 {
+    || -> Option<u64> {
+        let idx = USER32_STUBS.iter().position(|s| s.id == uid::SCI_DIRECT)?;
+        Some(
+            stubs::USER32_STUB_BASE
+                + (idx / stubs::STUB_SLOTS_PER_PAGE) as u64 * 0x1000
+                + (idx % stubs::STUB_SLOTS_PER_PAGE) as u64 * stubs::STUB_SLOT as u64,
+        )
+    }()
+    .unwrap_or(0)
+}
+
+/// True when `hwnd` is the kernel-implemented Scintilla editor control.
+fn is_sci_window(g: &Gui, hwnd: u64, pid: u32) -> bool {
+    window_index(g, hwnd, pid)
+        .map(|i| g.windows[i].kind == WKind::SciChild)
+        .unwrap_or(false)
+}
+
+/// Window procedure of the Scintilla editor control (kernel side).
+fn sci_window_proc(pid: u32, hwnd: u64, msg: u32, wparam: u64, lparam: u64, wide: bool) -> u64 {
+    match msg {
+        WM_CHAR => {
+            crate::win32::sci::type_char(hwnd, wparam as u32);
+            GUI.with(|g| {
+                if let Some(i) = window_index(g, hwnd, pid) {
+                    let parent = g.windows[i].parent;
+                    g.repaints.push(parent);
+                }
+            });
+            0
+        }
+        WM_SETTEXT => match wide_or_ansi(lparam, wide) {
+            Some(t) => {
+                let bytes = t.into_bytes();
+                let mut z = bytes.clone();
+                z.push(0);
+                // SCI_SETTEXT expects a NUL-terminated buffer in user memory; the
+                // wide/ansi string we just read is already in hand, so feed the
+                // document directly through the message interface.
+                let _ = z;
+                crate::win32::sci::handle(pid, hwnd, crate::win32::sci::SCI_SETTEXT, 0, lparam, 0);
+                1
+            }
+            None => 0,
+        },
+        WM_GETTEXT | WM_GETTEXTLENGTH => {
+            crate::win32::sci::handle(pid, hwnd, crate::win32::sci::SCI_GETTEXT, wparam, lparam, 0)
+                .unwrap_or(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xFFFF) as u16 as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32;
+            let rect = GUI.with(|g| window_index(g, hwnd, pid).map(|i| g.windows[i].rect));
+            if let Some((rx, ry, _rw, _rh)) = rect {
+                let line = ((y - ry - 2) / (GLYPH_H + 2)).max(0) as usize;
+                let col = ((x - rx - 2) / GLYPH_W).max(0) as usize;
+                let ls = crate::win32::sci::handle(
+                    pid,
+                    hwnd,
+                    crate::win32::sci::SCI_POSITIONFROMLINE,
+                    line as u64,
+                    0,
+                    0,
+                )
+                .unwrap_or(0) as usize;
+                let _ = crate::win32::sci::handle(
+                    pid,
+                    hwnd,
+                    crate::win32::sci::SCI_SETSEL,
+                    (ls + col) as u64,
+                    (ls + col) as u64,
+                    0,
+                );
+            }
+            0
+        }
+        _ => {
+            if msg >= 0x0400 {
+                crate::win32::sci::handle(pid, hwnd, msg, wparam, lparam, sci_direct_address())
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        }
+    }
+}
+
 /// Built-in handling of the common window messages for top-level windows,
 /// dialogs and message boxes. Returns `Some(value)` when the message is
 /// consumed without calling a user window procedure.
@@ -1228,6 +1470,8 @@ fn builtin_proc(pid: u32, hwnd: u64, msg: u32, wparam: u64, lparam: u64, wide: b
             })
         }
         WM_ENABLE | WM_SHOWWINDOW => Some(0),
+        // DefWindowProc accepts the non-client creation step.
+        WM_NCCREATE => Some(1),
         _ => None,
     }
 }
@@ -1705,7 +1949,7 @@ fn route_event(g: &mut Gui, pid: u32, wi: usize, ev: window::WinEvent) -> (Step,
             if ev.kind == window::EV_MOUSE_DOWN {
                 if let Some(ci) = window_index(g, c, owner) {
                     let ck = g.windows[ci].kind;
-                    if (ck == WKind::Edit || ck == WKind::ListBox)
+                    if (ck == WKind::Edit || ck == WKind::ListBox || ck == WKind::SciChild)
                         && g.windows[wi].focus_child != c
                     {
                         g.windows[wi].focus_child = c;
@@ -1770,6 +2014,7 @@ struct PaintJob {
     bar_open: i32,
     popup: Option<PopupDraw>,
     controls: Vec<CtrlDraw>,
+    sci: Option<crate::win32::sci::SciView>,
     msgbox: Option<MsgBoxDraw>,
 }
 
@@ -1811,6 +2056,7 @@ fn build_paint(g: &Gui, pid: u32, hwnd: u64) -> Option<PaintJob> {
         bar_open: w.menu_open,
         popup: None,
         controls: Vec::new(),
+        sci: None,
         msgbox: None,
     };
     if w.kind == WKind::Top && w.menu != 0 {
@@ -1872,6 +2118,11 @@ fn build_paint(g: &Gui, pid: u32, hwnd: u64) -> Option<PaintJob> {
             style: c.style,
         });
     }
+    for c in g.windows.iter() {
+        if c.parent == hwnd && !c.destroyed && c.kind == WKind::SciChild && c.visible {
+            job.sci = crate::win32::sci::view(c.hwnd, c.rect);
+        }
+    }
     if w.kind == WKind::MsgBox {
         if let Some(info) = window::info(w.wid) {
             job.msgbox = Some(MsgBoxDraw {
@@ -1881,6 +2132,52 @@ fn build_paint(g: &Gui, pid: u32, hwnd: u64) -> Option<PaintJob> {
         }
     }
     Some(job)
+}
+
+/// Paints the editor area of the Scintilla control (text, caret).
+fn draw_sci(t: &mut Target, sv: &crate::win32::sci::SciView) {
+    let (tw, th) = t.size();
+    let (rx, ry, rw, rh) = sv.rect;
+    let x0 = rx.max(0);
+    let y0 = ry.max(0);
+    let x1 = (rx + rw).min(tw);
+    let y1 = (ry + rh).min(th);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    tgt_fill(t, x0, y0, x1, y1, sv.bg);
+    let lh = GLYPH_H + 2;
+    let mut caret_xy: Option<(i32, i32)> = None;
+    let mut pos = 0usize;
+    for (i, line) in sv.lines.iter().enumerate() {
+        let ly = y0 + 2 + (i as i32) * lh;
+        if ly + GLYPH_H >= y1 {
+            break;
+        }
+        let text = String::from_utf8_lossy(line);
+        let shown: String = text.chars().take(((x1 - x0 - 2) / GLYPH_W).max(0) as usize).collect();
+        tgt_text(
+            t,
+            x0 + 2,
+            ly,
+            &shown,
+            sv.fg,
+            sv.bg,
+            OPAQUE,
+            (x0, y0, x1, y1),
+        );
+        let line_end = pos + line.len();
+        if sv.caret >= pos && sv.caret <= line_end {
+            let col = sv.caret - pos;
+            caret_xy = Some((x0 + 2 + col as i32 * GLYPH_W, ly));
+        }
+        pos = line_end + 1;
+    }
+    if let Some((cx, cy)) = caret_xy {
+        if cx >= x0 && cx < x1 && cy >= y0 && cy < y1 {
+            tgt_fill(t, cx, cy, cx + 1, (cy + GLYPH_H).min(y1), sv.fg);
+        }
+    }
 }
 
 fn tgt_pixel(t: &Target, x: i32, y: i32) -> Option<u32> {
@@ -2195,6 +2492,9 @@ fn render_paint(pid: u32, job: &PaintJob, present: bool) {
     for c in &job.controls {
         draw_control(&mut t, c);
     }
+    if let Some(sv) = &job.sci {
+        draw_sci(&mut t, sv);
+    }
     if let Some(mb) = &job.msgbox {
         draw_msgbox(&mut t, mb, sw);
     }
@@ -2380,6 +2680,46 @@ fn std_class_kind(sz: &SzOrOrd) -> Option<WKind> {
         }
         _ => None,
     }
+}
+
+/// Creates a modeless dialog for `CreateDialogParam` / `CreateDialogIndirectParam`.
+/// `tpl_ptr` is either a dialog-template pointer (`>= 0x10000`) or a resource id
+/// (resource templates are not decoded yet, so those get an empty dialog).
+pub(crate) fn create_dialog_ex(pid: u32, tpl_ptr: u64, dlgproc: u64) -> u64 {
+    let tpl = if tpl_ptr >= 0x10000 {
+        parse_dialog_template(tpl_ptr).unwrap_or(TplDialog {
+            title: String::from("Dialog"),
+            w: 240,
+            h: 160,
+            items: Vec::new(),
+        })
+    } else {
+        TplDialog {
+            title: String::from("Dialog"),
+            w: 240,
+            h: 160,
+            items: Vec::new(),
+        }
+    };
+    let Some(hwnd) = create_dialog(pid, &tpl, dlgproc) else {
+        set_err(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    };
+    GUI.with(|g| {
+        if g.dialogs.len() >= MAX_DIALOGS {
+            g.dialogs.remove(0);
+        }
+        g.dialogs.push(DialogState {
+            owner: pid,
+            hwnd,
+            dlgproc,
+            kind: DlgKind::Dialog,
+            result: 0,
+            ended: false,
+        });
+    });
+    paint_chrome(pid, hwnd, true);
+    hwnd
 }
 
 fn create_dialog(pid: u32, tpl: &TplDialog, dlgproc: u64) -> Option<u64> {
@@ -2756,7 +3096,71 @@ fn dispatch_user_inner(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action 
         }
         uid::CREATE_WINDOW_EX_A | uid::CREATE_WINDOW_EX_W => {
             let wide = stub_id == uid::CREATE_WINDOW_EX_W;
-            create_window_ex(pid, frame, a0, a1, a2, a3, wide)
+            let (hwnd, wndproc) = create_window_ex(pid, frame, a0, a1, a2, a3, wide);
+            if stubs::trace_enabled() {
+                crate::serial::_print(core::format_args!(
+                    "[W32] CreateWindowEx class_arg={:#x} style={:#x} -> hwnd={:#x}
+",
+                    a1, a3, hwnd
+                ));
+            }
+            if hwnd == 0 {
+                return Win32Action::Value(0);
+            }
+            let cs = [
+                stack_arg(frame, 12),
+                stack_arg(frame, 11),
+                stack_arg(frame, 10),
+                stack_arg(frame, 9),
+                stack_arg(frame, 5),
+                stack_arg(frame, 6),
+                stack_arg(frame, 7),
+                stack_arg(frame, 8),
+                a3,
+                a2,
+                a1,
+                a0,
+            ];
+            if wndproc != 0 && begin_create_send(frame, pid, hwnd, wndproc, cs) {
+                return Win32Action::Redirect;
+            }
+            hwnd
+        }
+        uid::SCI_DIRECT => {
+            let (ptr, msg, wparam, lparam) = (a0, a1 as u32, a2, a3);
+            crate::win32::sci::handle(pid, ptr, msg, wparam, lparam, sci_direct_address())
+                .unwrap_or(0)
+        }
+        uid::CREATE_STEP => {
+            let ret_val = frame.r10;
+            let cur = CREATE_SEND.with(|v| {
+                let p = v.iter().rposition(|s| s.pid == pid)?;
+                Some((v[p].hwnd, v[p].wndproc, v[p].rsp0, v[p].cs_va, v[p].stage))
+            });
+            let Some((hwnd, wndproc, rsp0, cs_va, stage)) = cur else {
+                return Win32Action::Value(0);
+            };
+            if stage == 0 && ret_val != 0 {
+                CREATE_SEND.with(|v| {
+                    if let Some(p) = v.iter().rposition(|s| s.pid == pid) {
+                        v[p].stage = 1;
+                    }
+                });
+                if redirect_to_wndproc_tramp(frame, rsp0, wndproc, hwnd, WM_CREATE, 0, cs_va) {
+                    return Win32Action::Redirect;
+                }
+            }
+            CREATE_SEND.with(|v| {
+                if let Some(p) = v.iter().rposition(|s| s.pid == pid) {
+                    v.remove(p);
+                }
+            });
+            let ok = stage == 1 && ret_val as u32 != 0xFFFF_FFFF;
+            if !ok {
+                destroy_window_internal(pid, hwnd);
+            }
+            finish_create(frame, rsp0, if ok { hwnd } else { 0 });
+            return Win32Action::Redirect;
         }
         uid::SHOW_WINDOW => {
             let cmd = a1;
@@ -2859,6 +3263,11 @@ fn dispatch_user_inner(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action 
             let Some(m) = read_msg(a0) else {
                 return Win32Action::Value(0);
             };
+            if GUI.with(|g| is_sci_window(g, m.hwnd, pid)) {
+                return Win32Action::Value(sci_window_proc(
+                    pid, m.hwnd, m.msg, m.wparam, m.lparam, wide,
+                ));
+            }
             let ctrl = GUI.with(|g| {
                 let i = window_index(g, m.hwnd, pid)?;
                 if !g.windows[i].kind.is_control() {
@@ -2916,6 +3325,9 @@ fn dispatch_user_inner(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action 
         }
         uid::SEND_MESSAGE_A | uid::SEND_MESSAGE_W => {
             let wide = stub_id == uid::SEND_MESSAGE_W;
+            if GUI.with(|g| is_sci_window(g, a0, pid)) {
+                return Win32Action::Value(sci_window_proc(pid, a0, a1 as u32, a2, a3, wide));
+            }
             let ctrl = GUI.with(|g| {
                 let i = window_index(g, a0, pid)?;
                 if !g.windows[i].kind.is_control() {
@@ -3414,6 +3826,15 @@ fn dispatch_user_inner(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action 
 fn message_box(pid: u32, frame: &mut InterruptFrame, text_ptr: u64, caption_ptr: u64, utype: u32, wide: bool) -> Win32Action {
     let text = wide_or_ansi(text_ptr, wide).unwrap_or_default();
     let caption = wide_or_ansi(caption_ptr, wide).unwrap_or_default();
+    if stubs::trace_enabled() {
+        crate::serial::_print(core::format_args!(
+            "[W32] MessageBox caption={:?} text={:?}
+",
+            caption.chars().take(40).collect::<String>(),
+            text.chars().take(90).collect::<String>()
+        ));
+        crate::win32::seh::trace_callers(frame, 6);
+    }
     let caption = if caption.is_empty() {
         String::from("MessageBox")
     } else {
@@ -3564,6 +3985,34 @@ fn class_arg_name(pid: u32, class_arg: u64, wide: bool) -> Option<String> {
 }
 
 fn standard_class_kind(name: &str) -> Option<WKind> {
+    const BLANK: &[&str] = &[
+        "SysTabControl32",
+        "ToolbarWindow32",
+        "ReBarWindow32",
+        "tooltips_class32",
+        "SysListView32",
+        "SysHeader32",
+        "SysTreeView32",
+        "SysAnimate32",
+        "SysLink",
+        "SysMonthCal32",
+        "SysDateTimePick32",
+        "SysIPAddress32",
+        "SysPager",
+        "msctls_statusbar32",
+        "msctls_progress32",
+        "msctls_trackbar32",
+        "msctls_updown32",
+        "msctls_hotkey32",
+        "msctls_balloon",
+        "ComboBox",
+        "ComboBoxEx32",
+        "RichEdit20W",
+        "RICHEDIT50W",
+        "RichEdit",
+        "DirectUIHWND",
+        "ScrollBar",
+    ];
     if name.eq_ignore_ascii_case("static") {
         Some(WKind::Static)
     } else if name.eq_ignore_ascii_case("button") {
@@ -3572,9 +4021,82 @@ fn standard_class_kind(name: &str) -> Option<WKind> {
         Some(WKind::Edit)
     } else if name.eq_ignore_ascii_case("listbox") {
         Some(WKind::ListBox)
+    } else if BLANK.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+        Some(WKind::Blank)
     } else {
         None
     }
+}
+
+/// A window can own child windows unless it is a built-in control.
+fn can_parent(g: &Gui, hwnd: u64, pid: u32) -> bool {
+    window_index(g, hwnd, pid)
+        .map(|i| !g.windows[i].kind.is_control() && !g.windows[i].destroyed)
+        .unwrap_or(false)
+}
+
+/// Creates a Scintilla editor child window (kernel-implemented control, no
+/// kernel window of its own: the compositor paints it inside its parent).
+fn create_sci_child(
+    pid: u32,
+    frame: &InterruptFrame,
+    style: u32,
+    parent: u64,
+    id: u32,
+) -> (u64, u64) {
+    let parent_ok = GUI.with(|g| can_parent(g, parent, pid));
+    if !parent_ok {
+        set_err(ERROR_INVALID_HANDLE);
+        return (0, 0);
+    }
+    let x = stack_arg(frame, 5) as i32;
+    let y = stack_arg(frame, 6) as i32;
+    let w = stack_arg(frame, 7) as i32;
+    let h = stack_arg(frame, 8) as i32;
+    let hwnd = GUI.with(|g| {
+        if g.windows.len() >= MAX_GUI_WINDOWS {
+            set_err(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        let hwnd = HWND_BASE + g.next_hwnd;
+        g.next_hwnd += 1;
+        g.windows.push(W32Window {
+            hwnd,
+            owner: pid,
+            wid: 0,
+            wndproc: 0,
+            kind: WKind::SciChild,
+            parent,
+            id,
+            style,
+            text: String::new(),
+            list: Vec::new(),
+            sel: -1,
+            checked: false,
+            pressed: false,
+            enabled: true,
+            rect: (x, y, w, h),
+            visible: style & WS_VISIBLE != 0,
+            destroyed: false,
+            paint_pending: false,
+            erase_pending: false,
+            focus_child: 0,
+            menu: 0,
+            menu_open: -1,
+            menu_hover: -1,
+            track_popup: None,
+        });
+        if let Some(pi) = window_index(g, parent, pid) {
+            g.windows[pi].paint_pending = true;
+            g.repaints.push(parent);
+        }
+        hwnd
+    });
+    if hwnd == 0 {
+        return (0, 0);
+    }
+    crate::win32::sci::create(hwnd, pid);
+    (hwnd, 0)
 }
 
 fn create_window_ex(
@@ -3585,15 +4107,15 @@ fn create_window_ex(
     title_ptr: u64,
     style: u64,
     wide: bool,
-) -> u64 {
+) -> (u64, u64) {
     if task::current_caps() & crate::sandbox::CAP_GUI == 0 {
         set_err(ERROR_ACCESS_DENIED);
-        return 0;
+        return (0, 0);
     }
     let style = style as u32;
     let Some(class_name) = class_arg_name(pid, class_arg, wide) else {
         set_err(ERROR_CLASS_DOES_NOT_EXIST);
-        return 0;
+        return (0, 0);
     };
     let parent = stack_arg(frame, 9);
     let id_or_menu = stack_arg(frame, 10);
@@ -3610,18 +4132,24 @@ fn create_window_ex(
             // create a kernel window so it has a surface, receives WM_PAINT and
             // input events, and `GetDC(child)` works.
             let custom = GUI.with(|g| class_lookup(g, pid, class_arg, wide));
-            let Some((_cn, wndproc, _bg)) = custom else {
+            let Some((cn, wndproc, _bg)) = custom else {
+                if stubs::trace_enabled() {
+                    crate::serial::_print(core::format_args!(
+                        "[W32] child class not found: arg={:#x} name={}
+",
+                        class_arg, class_name
+                    ));
+                }
                 set_err(ERROR_CLASS_DOES_NOT_EXIST);
-                return 0;
+                return (0, 0);
             };
-            let parent_ok = GUI.with(|g| {
-                window_index(g, parent, pid)
-                    .map(|i| g.windows[i].kind.is_top())
-                    .unwrap_or(false)
-            });
+            if cn.eq_ignore_ascii_case("Scintilla") {
+                return create_sci_child(pid, frame, style, parent, id_or_menu as u32);
+            }
+            let parent_ok = GUI.with(|g| can_parent(g, parent, pid));
             if !parent_ok {
                 set_err(ERROR_INVALID_HANDLE);
-                return 0;
+                return (0, 0);
             }
             let title = match widestr(title_ptr, wide) {
                 Some(t) => truncate_title(&t),
@@ -3637,15 +4165,7 @@ fn create_window_ex(
             if h <= 0 {
                 h = 200;
             }
-            let cw = w.clamp(8, window::MAX_WIN_W as i32) as u32;
-            let ch = h.clamp(8, window::MAX_WIN_H as i32) as u32;
-            let wid = window::create_current(&title, cw, ch);
-            if wid == u64::MAX {
-                set_err(ERROR_NOT_ENOUGH_MEMORY);
-                return 0;
-            }
             let vis = style & WS_VISIBLE != 0;
-            let _ = window::set_visible(wid, pid, vis);
             let hwnd = GUI.with(|g| {
                 if g.windows.len() >= MAX_GUI_WINDOWS {
                     set_err(ERROR_NOT_ENOUGH_MEMORY);
@@ -3656,7 +4176,7 @@ fn create_window_ex(
                 g.windows.push(W32Window {
                     hwnd,
                     owner: pid,
-                    wid: wid as u32,
+                    wid: 0,
                     wndproc,
                     kind: WKind::CustomChild,
                     parent,
@@ -3682,19 +4202,14 @@ fn create_window_ex(
                 hwnd
             });
             if hwnd == 0 {
-                let _ = window::close_owned(wid, pid);
-                return 0;
+                return (0, 0);
             }
-            return hwnd;
+            return (hwnd, wndproc);
         };
-        let parent_ok = GUI.with(|g| {
-            window_index(g, parent, pid)
-                .map(|i| g.windows[i].kind.is_top())
-                .unwrap_or(false)
-        });
+        let parent_ok = GUI.with(|g| can_parent(g, parent, pid));
         if !parent_ok {
             set_err(ERROR_INVALID_HANDLE);
-            return 0;
+            return (0, 0);
         }
         let title = match widestr(title_ptr, wide) {
             Some(t) => truncate_ctrl(&t, MAX_CTRL_TEXT),
@@ -3713,7 +4228,7 @@ fn create_window_ex(
         return GUI.with(|g| {
             if g.windows.len() >= MAX_GUI_WINDOWS {
                 set_err(ERROR_NOT_ENOUGH_MEMORY);
-                return 0;
+                return (0, 0);
             }
             let hwnd = HWND_BASE + g.next_hwnd;
             g.next_hwnd += 1;
@@ -3747,12 +4262,12 @@ fn create_window_ex(
                 g.windows[pi].paint_pending = true;
             }
             g.repaints.push(parent);
-            hwnd
+            (hwnd, 0)
         });
     }
     let Some((_class_name, wndproc, _bg)) = GUI.with(|g| class_lookup(g, pid, class_arg, wide)) else {
         set_err(ERROR_CLASS_DOES_NOT_EXIST);
-        return 0;
+        return (0, 0);
     };
     let title = match widestr(title_ptr, wide) {
         Some(t) => truncate_title(&t),
@@ -3771,10 +4286,10 @@ fn create_window_ex(
     let wid = window::create_current(&title, w, h);
     if wid == u64::MAX {
         set_err(ERROR_NOT_ENOUGH_MEMORY);
-        return 0;
+        return (0, 0);
     }
     let menu = id_or_menu;
-    GUI.with(|g| {
+    let hwnd = GUI.with(|g| {
         if g.windows.len() >= MAX_GUI_WINDOWS {
             set_err(ERROR_NOT_ENOUGH_MEMORY);
             return 0;
@@ -3810,7 +4325,8 @@ fn create_window_ex(
             track_popup: None,
         });
         hwnd
-    })
+    });
+    (hwnd, wndproc)
 }
 
 fn begin_paint(pid: u32, hwnd: u64, lp_paint: u64) -> u64 {
@@ -4488,7 +5004,7 @@ pub fn dispatch_gdi(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
 
 // --- helpers for the extra Win32 DLL surface (`src/win32/extras.rs`) ---------
 
-pub(super) struct ExtraWin {
+pub(crate) struct ExtraWin {
     pub hwnd: u64,
     pub parent: u64,
     pub wid: u32,
@@ -4528,7 +5044,7 @@ pub(super) fn extra_win(pid: u32, hwnd: u64) -> Option<ExtraWin> {
     })
 }
 
-pub(super) fn extra_wins(pid: u32) -> Vec<ExtraWin> {
+pub(crate) fn extra_wins(pid: u32) -> Vec<ExtraWin> {
     GUI.with(|g| {
         g.windows
             .iter()
@@ -4604,6 +5120,8 @@ pub(super) fn extra_class_name(pid: u32, hwnd: u64) -> String {
             WKind::ListBox => String::from("ListBox"),
             WKind::Dialog => String::from("#32770"),
             WKind::MsgBox => String::from("#32770"),
+            WKind::SciChild => String::from("Scintilla"),
+            WKind::Blank => String::from("SysTabControl32"),
             WKind::Top | WKind::CustomChild => g
                 .classes
                 .iter()

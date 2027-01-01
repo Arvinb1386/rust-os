@@ -8,7 +8,7 @@ fn hresult(code: u32) -> u64 {
     code as i32 as i64 as u64
 }
 
-pub(super) fn misc_dispatch(id: u32, _frame: &InterruptFrame, a: &[u64; 4]) -> Option<u64> {
+pub(super) fn misc_dispatch(id: u32, frame: &InterruptFrame, a: &[u64; 4]) -> Option<u64> {
     use eid::*;
     let (a0, a1, a2, a3) = (a[0], a[1], a[2], a[3]);
     let pid = task::current_id();
@@ -78,7 +78,15 @@ pub(super) fn misc_dispatch(id: u32, _frame: &InterruptFrame, a: &[u64; 4]) -> O
         C_IMAGELIST_BEGINDRAG | C_IMAGELIST_DRAGENTER | C_IMAGELIST_DRAGMOVE
         | C_IMAGELIST_DRAGSHOWNOLOCK | C_IMAGELIST_ENDDRAG => 1,
         C__TRACKMOUSEEVENT => 1,
-        C_345 | C_381 => 0,
+        C_345 => 0,
+        // comctl32 #381 LoadIconWithScaleDown(hinst, name, cx, cy, &hicon)
+        C_381 => {
+            let phico = arg(frame, 4);
+            if phico != 0 {
+                api::wr_u64(phico, 0x6000);
+            }
+            0
+        }
         C_410 | C_412 => 1,
         C_411 | C_413 => 0,
         xid::C_SETWINDOWSUBCLASS => 1,

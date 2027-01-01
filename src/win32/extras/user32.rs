@@ -565,7 +565,10 @@ pub(super) fn user32_dispatch(id: u32, frame: &InterruptFrame, a: &[u64; 4]) -> 
             }
             user32_call(crate::win32::gui::uid::SEND_MESSAGE_W, item, a2, a3, arg(frame, 4))
         }
-        U_CREATEDIALOGPARAMW | U_CREATEDIALOGINDIRECTPARAMW | U_DIALOGBOXINDIRECTPARAMW => 0,
+        U_CREATEDIALOGPARAMW | U_CREATEDIALOGINDIRECTPARAMW => {
+            crate::win32::gui::create_dialog_ex(pid, a1, a3)
+        }
+        U_DIALOGBOXINDIRECTPARAMW => 0,
         U_ISDIALOGMESSAGEW => 0,
         U_CREATEACCELERATORTABLEW => 0x7100,
         U_DESTROYACCELERATORTABLE => 1,
@@ -582,7 +585,16 @@ pub(super) fn user32_dispatch(id: u32, frame: &InterruptFrame, a: &[u64; 4]) -> 
             }
             0
         }
-        U_LOADICONW | U_LOADCURSORW | U_LOADBITMAPW | U_LOADMENUW | U_LOADIMAGEW => 0x6000,
+        U_LOADICONW | U_LOADCURSORW | U_LOADBITMAPW | U_LOADMENUW | U_LOADIMAGEW => {
+            if crate::win32::stubs::trace_enabled() {
+                crate::serial::_print(core::format_args!(
+                    "[W32] loadres a0={:#x} a1={:#x} a2={:#x} a3={:#x} -> 0x6000
+",
+                    a0, a1, a2, a3
+                ));
+            }
+            0x6000
+        }
         U_DESTROYICON => 1,
         U_CREATEICONINDIRECT => 0x6000,
         U_GETICONINFO => 1,

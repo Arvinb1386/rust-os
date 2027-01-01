@@ -389,6 +389,13 @@ fn advance(st: &mut SehState, frame: &mut InterruptFrame) -> Next {
         }
         Stage::Handler => {
             let disposition = frame.r10 as u32;
+            if crate::win32::stubs::trace_enabled() {
+                crate::serial::_print(core::format_args!(
+                    "[W32]   handler {:#x} (frame {:#x}) -> disposition {}
+",
+                    st.handler, st.establisher, disposition
+                ));
+            }
             if disposition == 0 {
                 // ExceptionContinueExecution: resume the delivered context.
                 st.walk_ctx = Ctx::read(st.ctx_va()).unwrap_or(st.walk_ctx);
@@ -497,6 +504,45 @@ fn active_vector(tid: u32) -> u32 {
             .map(|s| s.vector)
             .unwrap_or(0xFFFF_FFFF)
     })
+}
+
+/// Prints the caller chain of the current Win32 call (diagnostics).
+pub(crate) fn trace_callers(frame: &InterruptFrame, n: usize) {
+    let mut b = [0u8; 8];
+    if !api::rd_bytes(frame.rsp, &mut b) {
+        return;
+    }
+    let ret = u64::from_le_bytes(b);
+    let mut wc = ctx_from_frame(frame);
+    wc.set_rip(ret);
+    wc.set_rsp(frame.rsp.wrapping_add(8));
+    crate::serial::_print(core::format_args!("[W32]   callers from {:#x}:
+", ret));
+    trace_frames(ret, &mut wc, n);
+}
+
+/// Prints up to `n` caller frames (diagnostics while tracing a task).
+fn trace_frames(mut pc: u64, ctx: &mut Ctx, n: usize) {
+    let base = api::image_base();
+    for _ in 0..n {
+        let next = match unwind::lookup_function_entry(pc, base) {
+            Some((fe, b)) => {
+                let out = unwind::virtual_unwind(b, pc, fe, 1, ctx);
+                let _ = out;
+                ctx.rip()
+            }
+            None => {
+                unwind::virtual_unwind_leaf(ctx);
+                ctx.rip()
+            }
+        };
+        crate::serial::_print(core::format_args!("[W32]   frame {:#x} -> {:#x}
+", pc, next));
+        if next == 0 || next == pc {
+            break;
+        }
+        pc = next;
+    }
 }
 
 // ---- entry points --------------------------------------------------------------
@@ -642,6 +688,21 @@ fn raise_exception(
     // The caller context: the return address of the `RaiseException` call sits at
     // the top of the syscall frame's stack.
     let ret = unwind::rd_u64(frame.rsp)?;
+    crate::serial::_print(core::format_args!(
+        "[W32] RaiseException code={:#x} flags={:#x} nargs={} ret={:#x} args0={:#x} args1={:#x}\n",
+        code,
+        flags,
+        nargs,
+        ret,
+        if args_ptr != 0 { unwind::rd_u64(args_ptr).unwrap_or(0) } else { 0 },
+        if args_ptr != 0 { unwind::rd_u64(args_ptr + 8).unwrap_or(0) } else { 0 },
+    ));
+    if crate::win32::stubs::trace_enabled() {
+        let mut wc = ctx_from_frame(frame);
+        wc.set_rip(ret);
+        wc.set_rsp(frame.rsp.wrapping_add(8));
+        trace_frames(ret, &mut wc, 8);
+    }
     let mut ctx = ctx_from_frame(frame);
     ctx.set_rip(ret);
     ctx.set_rsp(frame.rsp.wrapping_add(8));
@@ -761,6 +822,13 @@ fn stub_unwind_ex(frame: &mut InterruptFrame) -> Option<Win32Action> {
     let target_ip = frame.rdx;
     let return_value = frame.r9;
     let ctx_va = read_user_u64(frame, 5);
+    if crate::win32::stubs::trace_enabled() {
+        crate::serial::_print(core::format_args!(
+            "[W32]   RtlUnwindEx target_frame={:#x} target_ip={:#x} r9={:#x} ctx={:#x}
+",
+            target_frame, target_ip, return_value, ctx_va
+        ));
+    }
     let tid = task::current_id();
     let saved_ctx = STATES.with(|t| {
         let pos = t.iter().position(|s| matches!(s, Some(s) if s.task == tid));

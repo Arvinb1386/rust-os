@@ -72,6 +72,14 @@ pub struct SmokeConfig {
     pub only: Option<String>,
 }
 
+/// Extra seconds the Notepad++ check keeps the app alive (smoke_hold=<secs>),
+/// used by `scripts/screenshot_notepadpp.py` to take a desktop screenshot.
+static HOLD_SECONDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub(crate) fn hold_seconds() -> u32 {
+    HOLD_SECONDS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
     cmdline
         .split_whitespace()
@@ -110,6 +118,9 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
         .map(String::from);
     let fuzz_seed = cmdline_value(cmdline, "smoke_seed").and_then(parse_fuzz_seed);
     let quick = cmdline_value(cmdline, "smoke_quick").is_some_and(|v| v == "1" || v == "true");
+    if let Some(v) = cmdline_value(cmdline, "smoke_hold").and_then(|v| v.parse::<u32>().ok()) {
+        HOLD_SECONDS.store(v.min(120), core::sync::atomic::Ordering::Relaxed);
+    }
     let only = cmdline_value(cmdline, "smoke_only")
         .filter(|v| !v.is_empty())
         .map(String::from);

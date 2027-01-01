@@ -172,6 +172,10 @@ pub mod id {
     /// eax, SEH_STEP; syscall; ret`): exception handlers / filters / vectored
     /// handlers invoked by the kernel dispatcher return into it.
     pub const SEH_RET_TRAMPOLINE: u32 = 0xFFFF_FFFB;
+    /// Sentinel id for the `CreateWindowEx` message-return trampoline (`mov r10,
+    /// rax; mov eax, CREATE_STEP; syscall; ret`): the created window's procedure
+    /// returns into it while the kernel feeds WM_NCCREATE then WM_CREATE.
+    pub const CREATE_RET_TRAMPOLINE: u32 = 0xFFFF_FFFA;
 }
 
 use alloc::vec::Vec;
@@ -316,6 +320,7 @@ pub const STUBS: &[StubDef] = &[
     StubDef { dll: "kernel32.dll", name: "__C_specific_handler", id: id::C_SPECIFIC_HANDLER },
     // Internal: thread return trampoline (consumes a slot, never looked up by name).
     StubDef { dll: "internal", name: "__thread_return", id: id::THREAD_RETURN_TRAMPOLINE },
+    StubDef { dll: "internal", name: "__create_return", id: id::CREATE_RET_TRAMPOLINE },
 ];
 
 /// Writes the trampoline for stub `id` into `out` and returns its length.
@@ -329,7 +334,11 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
         out[..n].copy_from_slice(&code[..n]);
         return n;
     }
-    if id == id::THREAD_RETURN_TRAMPOLINE || id == id::CALLBACK_RET_TRAMPOLINE || id == id::SEH_RET_TRAMPOLINE {
+    if id == id::THREAD_RETURN_TRAMPOLINE
+        || id == id::CALLBACK_RET_TRAMPOLINE
+        || id == id::SEH_RET_TRAMPOLINE
+        || id == id::CREATE_RET_TRAMPOLINE
+    {
         // mov r10, rax (the callee's return value becomes the first syscall arg)
         code[0] = 0x49;
         code[1] = 0x89;
@@ -346,6 +355,8 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
         crate::win32::crt::id::CALLBACK_STEP
     } else if id == id::SEH_RET_TRAMPOLINE {
         id::SEH_STEP
+    } else if id == id::CREATE_RET_TRAMPOLINE {
+        crate::win32::gui::uid::CREATE_STEP
     } else {
         id
     };
@@ -401,6 +412,21 @@ pub fn thread_return_trampoline() -> u64 {
         .iter()
         .enumerate()
         .find(|(_, s)| s.id == id::THREAD_RETURN_TRAMPOLINE)
+        .map(|(i, _)| {
+            WIN32_STUB_BASE
+                + (i / STUB_SLOTS_PER_PAGE) as u64 * 0x1000
+                + (i % STUB_SLOTS_PER_PAGE) as u64 * STUB_SLOT as u64
+        })
+        .unwrap_or(0)
+}
+
+/// User address of the CreateWindowEx message-return trampoline (see
+/// `CREATE_RET_TRAMPOLINE`).
+pub fn create_ret_trampoline() -> u64 {
+    STUBS
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.id == id::CREATE_RET_TRAMPOLINE)
         .map(|(i, _)| {
             WIN32_STUB_BASE
                 + (i / STUB_SLOTS_PER_PAGE) as u64 * 0x1000
@@ -613,6 +639,11 @@ pub fn trace_begin(pid: u32) {
     TRACE_RING.with(|r| r.clear());
     TRACE_PID.store(pid, Ordering::Relaxed);
     TRACE_ON.store(true, Ordering::Relaxed);
+}
+
+/// Whether call tracing is armed (used to gate expensive diagnostics).
+pub fn trace_enabled() -> bool {
+    TRACE_ON.load(Ordering::Relaxed)
 }
 
 /// Total Win32 calls recorded for the traced task (diagnostics).

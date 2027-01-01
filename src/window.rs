@@ -51,8 +51,8 @@ use crate::task::{self, IrqLock};
 use crate::ui::theme::TITLEBAR_H;
 use crate::vmm;
 
-pub const MAX_WINDOWS: usize = 8;
-pub const MAX_WINDOWS_PER_TASK: usize = 4;
+pub const MAX_WINDOWS: usize = 24;
+pub const MAX_WINDOWS_PER_TASK: usize = 12;
 pub const MAX_TITLE_LEN: usize = 48;
 pub const MAX_WIN_W: u32 = 1280;
 pub const MAX_WIN_H: u32 = 1024;

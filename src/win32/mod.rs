@@ -14,6 +14,7 @@ pub mod extras;
 pub mod fs;
 pub mod gui;
 pub mod registry;
+pub mod sci;
 pub mod seh;
 pub mod stubs;
 pub mod thread;

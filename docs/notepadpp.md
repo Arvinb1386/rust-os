@@ -102,3 +102,69 @@ exception it raises is not unwound by the current SEH dispatcher).
 `python scripts/smoke_test.py --mode both --skip-build` runs the full suite
 (UEFI + BIOS) with `fail=0`; the Notepad++ check reports the progress line above
 instead of failing the suite.
+
+## Round 2 — the window stays up (RUST-38)
+
+The access violation in `staticCheckMenuAndTB()` was a Win32 semantics gap, not a
+Scintilla one: **`CreateWindowExW` never delivered `WM_NCCREATE` / `WM_CREATE`**.
+Notepad++ builds its whole editor inside `WM_CREATE` (`Notepad_plus::init` sets
+`_pEditView` and creates the Scintilla views, tab bar, toolbars and dock
+containers), so the main window came back with a null view pointer.
+
+Fixes in this round:
+
+- **Synchronous create messages** (`src/win32/gui.rs`): `CreateWindowEx` now
+  redirects into the new window's procedure for `WM_NCCREATE` (with a real
+  `CREATESTRUCTW`, `lpCreateParams` = the app's `this`) and then `WM_CREATE`,
+  regaining control through a new `CREATE_RET_TRAMPOLINE`
+  (`stubs.rs`, `id::CREATE_RET_TRAMPOLINE` → `uid::CREATE_STEP`). Returning
+  `FALSE` from `WM_NCCREATE` or `-1` from `WM_CREATE` destroys the window and
+  makes `CreateWindowEx` return `NULL`, as on Windows.
+- **Scintilla editor control** (`src/win32/sci.rs`, `WKind::SciChild`): the
+  `"Scintilla"` class is served by the kernel — a per-window document (text,
+  caret, anchor, read-only, colours), the `SCI_*` message subset Notepad++ uses
+  (`SCI_SETTEXT/GETTEXT/GETLENGTH/GETCURRENTPOS/SETSEL/GETLINECOUNT/…`), a
+  keyboard path (`WM_CHAR` → typing/backspace) and a direct-call entry point
+  (`SCI_GETDIRECTFUNCTION` returns a stub that re-enters the same handler), so
+  `_pScintillaFunc(...)` calls work. The compositor paints the text and the
+  caret inside the parent window (`draw_sci`).
+- **Common controls** (`WKind::Blank`): `SysTabControl32`, `tooltips_class32`,
+  `ToolbarWindow32`, `ReBarWindow32`, `SysListView32`, `msctls_statusbar32`, …
+  are creatable child windows instead of `ERROR_CLASS_DOES_NOT_EXIST` (N++ threw
+  `TabBarPlus::init : CreateWindowEx() function return null` without them).
+- **`LoadIconWithScaleDown`** (comctl32 ordinal 381) fills the `HICON` out
+  parameter and returns `S_OK`; previously it returned `S_OK` without writing,
+  which made N++ pop the "IconList::addIcon : LoadIcon() function return null"
+  box and block on it.
+- **`CreateDialogParamW` / `CreateDialogIndirectParamW`** create a modeless
+  dialog window (template-decoded when given a pointer) instead of returning
+  `NULL`, so the docking panels do not raise "CreateDialogParam() return NULL".
+- Custom child windows (`Splitter`, `splitterContainer`, …) no longer allocate a
+  compositor surface of their own; parents may be non-top-level windows
+  (`can_parent`), and the kernel window table was raised to 24 windows / 12 per
+  task so dialogs fit.
+- **Smoke check semantics** (`src/selftest/win32.rs`): `SMOKE: notepadpp PASS`
+  now requires the process to stay alive **and** keep its window for ≥3 s after
+  startup (`stable_ms=`), otherwise the check fails with
+  `reason=exited-after-window` / `window-disappeared`. `smoke_hold=<sec>`
+  prolongs the hold for screenshots; a `SMOKE: notepadpp HOLD` marker is printed
+  when the window is first up.
+
+Screenshots: `scripts/screenshot_notepadpp.py` (smoke boot + `screendump`) and
+`scripts/desktop_notepadpp.py` (real desktop with a `notepadpp` service entry).
+Both write PNGs; the desktop run shows the Notepad++ window with its title bar
+and the editor area plus the docking dialogs the app creates.
+
+### Still open
+
+1. **C++ exception catch** (`__CxxFrameHandler3`): a thrown `std::runtime_error`
+   still terminates the process (the two user-mode handlers are called and both
+   answer `ExceptionContinueSearch`; the kernel then has no catch path of its
+   own). Notepad++ only stops throwing now because the startup path is complete;
+   any later throw is fatal.
+2. The **menu bar** is not drawn: N++ loads `IDR_M30_MENU` from its PE resource
+   section via the class `lpszMenuName`; menu resources are not decoded yet.
+3. Toolbars/status bar are created as blank child windows and dialogs show as
+   separate compositor windows rather than docking panels inside the frame.
+4. Scintilla styling (lexers, fonts, selection colours) and mouse/keyboard focus
+   routing are minimal: text, caret and typing work, rich rendering does not.
