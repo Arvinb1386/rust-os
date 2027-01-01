@@ -36,7 +36,7 @@ pub const MAX_DLLS_PER_TASK: usize = 16;
 pub const MAX_LOADED_DLLS: usize = 64;
 const MAX_FORWARD_DEPTH: u8 = 8;
 
-use super::api::{ADVAPI32_BASE, GDI32_BASE, KERNEL32_BASE, MSVCRT_BASE, USER32_BASE};
+use super::api::{ADVAPI32_BASE, GDI32_BASE, KERNEL32_BASE, MSVCRT_BASE, USER32_BASE, WS2_32_BASE};
 
 #[derive(Clone, Debug)]
 pub struct LoadedDll {
@@ -84,6 +84,7 @@ pub fn builtin_base(name: &str) -> Option<u64> {
         "user32.dll" => Some(USER32_BASE),
         "gdi32.dll" => Some(GDI32_BASE),
         "msvcrt.dll" => Some(MSVCRT_BASE),
+        "ws2_32.dll" => Some(WS2_32_BASE),
         _ => None,
     }
 }
@@ -96,6 +97,7 @@ pub fn builtin_name(base: u64) -> Option<&'static str> {
         USER32_BASE => Some("user32.dll"),
         GDI32_BASE => Some("gdi32.dll"),
         MSVCRT_BASE => Some("msvcrt.dll"),
+        WS2_32_BASE => Some("ws2_32.dll"),
         _ => None,
     }
 }

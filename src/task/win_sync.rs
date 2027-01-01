@@ -822,6 +822,7 @@ pub fn spawn_thread(
             sockets: [None; super::MAX_SOCKET_FDS],
             win_handles: [const { None }; crate::win32::fs::MAX_WIN_HANDLES],
             win_cwd: String::from("C:\\"),
+            wsa: crate::win32::winsock::WsaState::new(),
         });
         if let Some(l) = s.tasks[leader_slot].as_mut() {
             l.thread_arena = new_arena;

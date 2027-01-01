@@ -339,6 +339,8 @@ pub fn write_trampoline(id: u32, out: &mut [u8]) -> usize {
 /// Compile-time guard: kernel32 stubs (two pages) must not overlap advapi32's
 /// stub page at `ADVAPI_STUB_BASE`.
 const _: () = assert!(STUBS.len() <= 2 * STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::crt::CRT_STUBS.len() <= 2 * STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::winsock::WINSOCK_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 
 /// User address of the thread-return trampoline (see `THREAD_RETURN_TRAMPOLINE`).
 pub fn thread_return_trampoline() -> u64 {
@@ -360,8 +362,10 @@ pub const ADVAPI_STUB_BASE: u64 = WIN32_STUB_BASE + 0x2000;
 pub const USER32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x3000;
 /// Base of the `gdi32.dll` drawing stub page.
 pub const GDI32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x4000;
-/// Base of the `msvcrt.dll` C runtime stub pages.
+/// Base of the `msvcrt.dll` C runtime stub pages (two pages).
 pub const CRT_STUB_BASE: u64 = WIN32_STUB_BASE + 0x5000;
+/// Base of the `ws2_32.dll` WinSock stub page (after the two CRT pages).
+pub const WINSOCK_STUB_BASE: u64 = WIN32_STUB_BASE + 0x7000;
 
 /// User address of the CRT callback-return trampoline (see `CALLBACK_RET_TRAMPOLINE`).
 pub fn callback_ret_trampoline() -> u64 {
@@ -403,11 +407,12 @@ pub fn lookup(dll: &str, name: &str) -> Option<u64> {
         .or_else(|| lookup_in(crate::win32::gui::USER32_STUBS, USER32_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::gui::GDI32_STUBS, GDI32_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::crt::CRT_STUBS, CRT_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::winsock::WINSOCK_STUBS, WINSOCK_STUB_BASE, dll, name))
 }
 
 /// Looks up a function by name across every stub table (`GetProcAddress` fallback).
 pub fn lookup_name(name: &str) -> Option<u64> {
-    ["kernel32.dll", "advapi32.dll", "user32.dll", "gdi32.dll", "msvcrt.dll"]
+    ["kernel32.dll", "advapi32.dll", "user32.dll", "gdi32.dll", "msvcrt.dll", "ws2_32.dll"]
         .into_iter()
         .find_map(|dll| lookup(dll, name))
 }

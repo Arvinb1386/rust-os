@@ -192,6 +192,8 @@ struct Task {
     pub(crate) win_handles: [Option<crate::win32::fs::WinHandle>; crate::win32::fs::MAX_WIN_HANDLES],
     /// Win32 process current directory (`C:\\` by default).
     pub(crate) win_cwd: String,
+    /// WinSock state (last error, WSAStartup refcount, scratch page VA).
+    pub(crate) wsa: crate::win32::winsock::WsaState,
 }
 
 unsafe impl Send for Task {}
@@ -577,6 +579,7 @@ pub fn spawn_image_caps(
             sockets: [None; MAX_SOCKET_FDS],
             win_handles: [const { None }; crate::win32::fs::MAX_WIN_HANDLES],
             win_cwd: String::from("C:\\"),
+            wsa: crate::win32::winsock::WsaState::new(),
         });
         s.active = true;
         Ok(id)
@@ -669,6 +672,7 @@ pub fn exec_current_caps(
                 *h = None;
             }
             t.win_cwd = String::from("C:\\");
+            t.wsa = crate::win32::winsock::WsaState::new();
             if teb_addr != 0 {
                 crate::win_abi::set_teb_pid(&space, t.id as u64);
             }
@@ -1286,6 +1290,23 @@ pub(crate) fn with_current_win_handles<R>(
             .unwrap_or(i);
         let t = s.tasks[slot].as_mut()?;
         Some(f(&mut t.win_handles))
+    })
+}
+
+/// Runs `f` over the calling process's WinSock state (stored on the leader).
+pub(crate) fn with_current_wsa<R>(
+    f: impl FnOnce(&mut crate::win32::winsock::WsaState) -> R,
+) -> Option<R> {
+    SCHED.with(|s| {
+        let i = s.current?;
+        let tgid = s.tasks[i].as_ref()?.tgid;
+        let slot = s
+            .tasks
+            .iter()
+            .position(|t| matches!(t, Some(t) if t.id == tgid && !t.is_thread))
+            .unwrap_or(i);
+        let t = s.tasks[slot].as_mut()?;
+        Some(f(&mut t.wsa))
     })
 }
 

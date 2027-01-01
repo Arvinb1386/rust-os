@@ -14,6 +14,7 @@ pub mod registry;
 pub mod seh;
 pub mod stubs;
 pub mod thread;
+pub mod winsock;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -119,6 +120,7 @@ pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
     map_stub_table(space, stubs::USER32_STUB_BASE, gui::USER32_STUBS)?;
     map_stub_table(space, stubs::GDI32_STUB_BASE, gui::GDI32_STUBS)?;
     map_stub_table(space, stubs::CRT_STUB_BASE, crt::CRT_STUBS)?;
+    map_stub_table(space, stubs::WINSOCK_STUB_BASE, winsock::WINSOCK_STUBS)?;
     Ok(WIN32_STUB_BASE)
 }
 

@@ -39,6 +39,7 @@ pub(crate) const ADVAPI32_BASE: u64 = 0x0000_7FFE_0001_0000;
 pub(crate) const USER32_BASE: u64 = 0x0000_7FFE_0002_0000;
 pub(crate) const GDI32_BASE: u64 = 0x0000_7FFE_0003_0000;
 pub(crate) const MSVCRT_BASE: u64 = 0x0000_7FFE_0004_0000;
+pub(crate) const WS2_32_BASE: u64 = 0x0000_7FFE_0005_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -311,6 +312,11 @@ fn is_msvcrt(name: &str) -> bool {
     n.eq_ignore_ascii_case("msvcrt.dll") || n.eq_ignore_ascii_case("msvcrt")
 }
 
+fn is_ws2_32(name: &str) -> bool {
+    let n = name.trim_end_matches('\0');
+    n.eq_ignore_ascii_case("ws2_32.dll") || n.eq_ignore_ascii_case("ws2_32")
+}
+
 fn load_library_name(name: &str) -> u64 {
     match crate::win32::dll::load_library(task::current_id(), name) {
         Ok(base) => base,
@@ -339,6 +345,9 @@ fn module_handle_for(name: &str) -> u64 {
     }
     if is_msvcrt(name) {
         return MSVCRT_BASE;
+    }
+    if is_ws2_32(name) {
+        return WS2_32_BASE;
     }
     if let Some(path) = rd_cstr(peb_u64(crate::win_abi::PEB_OFF_MODULE_PATH_A), 512) {
         if let Ok(path) = core::str::from_utf8(&path) {
@@ -541,6 +550,9 @@ fn dispatch_sleep(ms: u64) {
 /// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
 /// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
 pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    if stub_id >= crate::win32::winsock::WINSOCK_ID_BASE {
+        return crate::win32::winsock::dispatch(stub_id, frame);
+    }
     if stub_id >= crate::win32::crt::CRT_ID_BASE {
         if let Some(action) = crate::win32::crt::dispatch(stub_id, frame) {
             return action;

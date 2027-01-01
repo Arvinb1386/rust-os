@@ -51,6 +51,28 @@ fn switches_frame(number: u64) -> bool {
     )
 }
 
+/// Every defined ring-3 syscall number (`SYS_*` in `src/syscall.rs`). Numbers
+/// outside this table at or above `SYS_WIN32_BASE` are unknown and must
+/// return `u64::MAX` (ENOSYS).
+const ALL_SYSCALLS: [u64; 61] = [
+    SYS_WRITE, SYS_EXIT, SYS_YIELD, SYS_GETPID, SYS_GETTICKS, SYS_EXEC, SYS_SPAWN,
+    SYS_WAIT, SYS_OPEN, SYS_READ, SYS_CLOSE, SYS_READDIR, SYS_UNLINK, SYS_MMAP,
+    SYS_MUNMAP, SYS_SERVICE_REGISTER, SYS_SERVICE_UPDATE, SYS_SERVICE_LIST,
+    SYS_SERVICE_CONTROL, SYS_SERVICE_POLL, SYS_KILL, SYS_TRYWAIT, SYS_SOCKET,
+    SYS_BIND, SYS_CONNECT, SYS_LISTEN, SYS_ACCEPT, SYS_SEND, SYS_RECV, SYS_SENDTO,
+    SYS_RECVFROM, SYS_SHUTDOWN, SYS_AUDIO_TONE, SYS_AUDIO_PCM, SYS_REG_GET,
+    SYS_REG_SET, SYS_REG_LIST, SYS_REG_DELETE, SYS_SPAWN_CAPS, SYS_EXEC_CAPS,
+    SYS_CAPS_GET, SYS_CAPS_DROP, SYS_TASKS, SYS_VAULT_CREATE, SYS_VAULT_UNLOCK,
+    SYS_VAULT_READ, SYS_VAULT_WRITE, SYS_VAULT_LIST, SYS_VAULT_LOCK,
+    SYS_VAULT_DELETE, SYS_WIN_CREATE, SYS_WIN_SURFACE, SYS_WIN_PRESENT,
+    SYS_WIN_CLOSE, SYS_WIN_TITLE, SYS_WIN_POLL, SYS_LSEEK, SYS_MKDIR, SYS_RMDIR,
+    SYS_RENAME, SYS_STAT,
+];
+
+fn is_defined_syscall(number: u64) -> bool {
+    ALL_SYSCALLS.contains(&number)
+}
+
 /// All syscalls in the ABI range except the four that switch tasks, plus the
 /// win32 base to exercise the capability gate.
 const NUMBERS: [u64; 47] = [
@@ -58,6 +80,18 @@ const NUMBERS: [u64; 47] = [
     26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
     45, 46, 47, 48, 49, 50, SYS_WIN32_BASE,
 ];
+
+/// Picks a random syscall number in `51..SYS_WIN32_BASE` that is not a defined
+/// `SYS_*` entry (so it must return ENOSYS regardless of the seed).
+fn random_unknown(rng: &mut Pcg32) -> u64 {
+    for _ in 0..64 {
+        let n = 51 + rng.below(SYS_WIN32_BASE - 51);
+        if !is_defined_syscall(n) {
+            return n;
+        }
+    }
+    51 + SYS_WIN32_BASE
+}
 
 fn next_arg(rng: &mut Pcg32) -> u64 {
     if rng.below(10) < 6 {
@@ -76,7 +110,7 @@ fn kernel_fuzz(seed: u64) -> Result<String, String> {
         // Mix: ABI syscalls, unknown numbers (ENOSYS), and numbers >= win32 base.
         let number = match rng.below(4) {
             0 => 0,
-            1 => 51 + rng.below(SYS_WIN32_BASE - 51),
+            1 => random_unknown(&mut rng),
             2 => SYS_WIN32_BASE + rng.below(0x1000),
             _ => NUMBERS[rng.below(NUMBERS.len() as u64) as usize],
         };
@@ -122,7 +156,9 @@ fn kernel_fuzz(seed: u64) -> Result<String, String> {
                 ));
             }
             denied += 1;
-        } else if number == 0 || (51..SYS_WIN32_BASE).contains(&number) {
+        } else if number == 0
+            || (number < SYS_WIN32_BASE && number > 50 && !is_defined_syscall(number))
+        {
             if rax != u64::MAX {
                 return Err(format!(
                     "reason=kernel-enosys-mismatch i={} syscall={:#x} ret={:#x}",

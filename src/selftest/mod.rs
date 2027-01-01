@@ -2138,8 +2138,10 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
         }
         if let Some(url) = &cfg.net_url {
             run_socket_r3(&mut t, url);
+            win32::run_win32_winsock(&mut t, url);
         } else {
             t.skip("socket", "reason=no-smoke_net");
+            t.skip("win32_winsock", "reason=no-smoke_net");
         }
         run_update(&mut t, &cfg.manifest_url, ramfs);
         if let Some(url) = &cfg.browser_url {
@@ -2151,6 +2153,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     } else {
         t.fail("ping", "error=skipped (no DHCP lease)");
         t.fail("update_check", "error=skipped (no DHCP lease)");
+        t.fail("win32_winsock", "error=skipped (no DHCP lease)");
         if cfg.browser_url.is_some() {
             t.fail("browser", "error=skipped (no DHCP lease)");
         }

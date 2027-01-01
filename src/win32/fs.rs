@@ -70,6 +70,16 @@ pub struct FindState {
     index: usize,
 }
 
+pub struct WinSocket {
+    /// Per-task socket fd returned by the kernel socket syscalls.
+    pub fd: u64,
+    pub kind: u64,
+    pub nonblocking: bool,
+    pub nodelay: bool,
+    pub reuseaddr: bool,
+    pub rcvtimeo_ms: u32,
+}
+
 pub enum WinHandle {
     File(WinFile),
     Find(FindState),
@@ -77,9 +87,11 @@ pub enum WinHandle {
     Thread(u32),
     /// Event object created by `CreateEventA/W`; payload is the kernel event id.
     Event(u32),
+    /// WinSock `SOCKET` handle backed by a ring-3 socket fd.
+    Socket(WinSocket),
 }
 
-fn handle_slot(h: u64) -> Option<usize> {
+pub(crate) fn handle_slot(h: u64) -> Option<usize> {
     if h < HANDLE_BASE || (h - HANDLE_BASE) % HANDLE_STRIDE != 0 {
         return None;
     }
@@ -593,6 +605,13 @@ fn close_handle(h: u64) -> u64 {
             WinHandle::Thread(_) => return 1,
             WinHandle::Event(id) => {
                 task::event_destroy(id);
+                return 1;
+            }
+            WinHandle::Socket(s) => {
+                if task::close_current(s.fd) == u64::MAX {
+                    api::set_last_error(ERROR_INVALID_HANDLE);
+                    return 0;
+                }
                 return 1;
             }
         }

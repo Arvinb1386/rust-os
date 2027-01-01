@@ -809,3 +809,102 @@ fn win32_crt_checks() -> Result<String, String> {
     }
     Ok(String::from("exit=0 output=ok file=ok qsort=ok leak=0"))
 }
+
+/// Parses `http://host:port/path` into `(host, port)`.
+fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
+    let rest = url.strip_prefix("http://")?;
+    let hostport = rest.split('/').next()?;
+    match hostport.rsplit_once(':') {
+        Some((h, p)) => Some((String::from(h), p.parse::<u16>().ok()?)),
+        None => Some((String::from(hostport), 80)),
+    }
+}
+
+/// Spawns the real PE32+ WinSock payload (`/bin/pehttp.exe`), which links
+/// against `ws2_32.dll`, connects to the local update server through the
+/// ring-3 socket syscalls, fetches `/net.txt` and checks the response contains
+/// `SOCKET-OK`. Verifies output, exit code and frame cleanup.
+pub(super) fn run_win32_winsock(t: &mut Tally, url: &str) {
+    match win32_winsock_checks(url) {
+        Ok(detail) => t.pass("win32_winsock", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_winsock", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_winsock", &one_line(&detail));
+        }
+    }
+}
+
+fn win32_winsock_checks(url: &str) -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let Some((host, port)) = parse_http_host_port(url) else {
+        return Err(format!("reason=winsock-bad-url url={}", one_line(url)));
+    };
+    let port_s = format!("{}", port);
+    let used_before = memory::stats().used_frames;
+    task::clear_output();
+    program::spawn_path_named(
+        "pehttp",
+        "/bin/pehttp.exe",
+        &["pehttp.exe", &host, &port_s, "/net.txt"],
+        None,
+    )
+    .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 40)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_winsock-output-not-utf8"))?
+        .into();
+    let code = summaries
+        .iter()
+        .find(|s| s.name == "pehttp")
+        .map(|s| s.exit_code)
+        .unwrap_or(-1);
+    if !text.contains("WINSOCK:OK") {
+        return Err(format!(
+            "reason=win32_winsock-output-missing code={} output={}",
+            code,
+            one_line(&text)
+        ));
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "pehttp") else {
+        return Err(format!(
+            "reason=win32_winsock-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!(
+            "reason=win32_winsock-fault vector={} output={}",
+            v,
+            one_line(&text)
+        ));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_winsock-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_winsock-not-reaped alive={}", task::alive()));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_winsock-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!(
+        "exe=/bin/pehttp.exe exit=0 bytes={} marker=SOCKET-OK leak=0",
+        text.len()
+    ))
+}

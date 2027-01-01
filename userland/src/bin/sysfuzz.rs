@@ -59,6 +59,22 @@ const SAFE_CALLS: [u64; 18] = [
     SYS_TASKS,
 ];
 
+/// Every defined ring-3 syscall number (`SYS_*` in `userland/src/lib.rs`).
+const ALL_SYSCALLS: [u64; 61] = [
+    SYS_WRITE, SYS_EXIT, SYS_YIELD, SYS_GETPID, SYS_GETTICKS, SYS_EXEC, SYS_SPAWN,
+    SYS_WAIT, SYS_OPEN, SYS_READ, SYS_CLOSE, SYS_READDIR, SYS_UNLINK, SYS_MMAP,
+    SYS_MUNMAP, SYS_SERVICE_REGISTER, SYS_SERVICE_UPDATE, SYS_SERVICE_LIST,
+    SYS_SERVICE_CONTROL, SYS_SERVICE_POLL, SYS_KILL, SYS_TRYWAIT, SYS_SOCKET,
+    SYS_BIND, SYS_CONNECT, SYS_LISTEN, SYS_ACCEPT, SYS_SEND, SYS_RECV, SYS_SENDTO,
+    SYS_RECVFROM, SYS_SHUTDOWN, SYS_AUDIO_TONE, SYS_AUDIO_PCM, SYS_REG_GET,
+    SYS_REG_SET, SYS_REG_LIST, SYS_REG_DELETE, SYS_SPAWN_CAPS, SYS_EXEC_CAPS,
+    SYS_CAPS_GET, SYS_CAPS_DROP, SYS_TASKS, SYS_VAULT_CREATE, SYS_VAULT_UNLOCK,
+    SYS_VAULT_READ, SYS_VAULT_WRITE, SYS_VAULT_LIST, SYS_VAULT_LOCK,
+    SYS_VAULT_DELETE, SYS_WIN_CREATE, SYS_WIN_SURFACE, SYS_WIN_PRESENT,
+    SYS_WIN_CLOSE, SYS_WIN_TITLE, SYS_WIN_POLL, SYS_LSEEK, SYS_MKDIR, SYS_RMDIR,
+    SYS_RENAME, SYS_STAT,
+];
+
 const MAX_ITERATIONS: u64 = 1_000_000;
 const DEFAULT_ITERATIONS: u64 = 2_000;
 
@@ -156,7 +172,17 @@ pub extern "C" fn user_main(argc: i64, argv: *const *const u8) -> i64 {
             if rng.below(2) == 0 {
                 0
             } else {
-                51 + rng.below(0x1000 - 51)
+                let mut n = 51 + rng.below(0x1000 - 51);
+                for _ in 0..64 {
+                    if !ALL_SYSCALLS.contains(&n) {
+                        break;
+                    }
+                    n = 51 + rng.below(0x1000 - 51);
+                }
+                if ALL_SYSCALLS.contains(&n) {
+                    n = 0;
+                }
+                n
             }
         } else {
             SAFE_CALLS[rng.below(SAFE_CALLS.len() as u64) as usize]

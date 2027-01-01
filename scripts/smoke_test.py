@@ -39,7 +39,7 @@ LOCAL_TEST_VERSION = "99.0.0"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe", "pehttp.exe"]
 SMOKE_DLLS = ["hello.dll"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
@@ -438,6 +438,8 @@ def analyze(
         problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
     if expect_download and not any("SMOKE: socket PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: socket PASS' (ring-3 socket check against the local server)")
+    if expect_download and not any("SMOKE: win32_winsock PASS" in ln for ln in smoke_lines):
+        problems.append("missing 'SMOKE: win32_winsock PASS' (ws2_32.dll check against the local server)")
     if not any("SMOKE: js PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: js PASS' (built-in JavaScript engine check)")
     if expect_browser and not any("SMOKE: browser PASS" in ln for ln in smoke_lines):

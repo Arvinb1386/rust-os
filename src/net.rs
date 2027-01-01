@@ -1837,6 +1837,69 @@ pub fn sock_close(idx: u32) {
     });
 }
 
+
+/// Non-blocking readiness check for `select`: true when a read would return data
+/// (or EOF) immediately.
+pub fn sock_readable(idx: u32) -> Option<bool> {
+    NET.with(|slot| {
+        let s = slot.as_mut()?;
+        let entry = s.app_sockets.get(idx as usize)?.as_ref()?;
+        match entry.kind {
+            SockKind::Tcp => {
+                let sock = s.sockets.get::<tcp::Socket>(entry.handle);
+                let st = sock.state();
+                Some(
+                    sock.can_recv()
+                        || matches!(
+                            st,
+                            tcp::State::Closed | tcp::State::TimeWait | tcp::State::CloseWait
+                        ),
+                )
+            }
+            SockKind::Udp => Some(s.sockets.get::<udp::Socket>(entry.handle).can_recv()),
+        }
+    })
+}
+
+/// Non-blocking readiness check for `select`: true when a write would not block.
+pub fn sock_writable(idx: u32) -> Option<bool> {
+    NET.with(|slot| {
+        let s = slot.as_mut()?;
+        let entry = s.app_sockets.get(idx as usize)?.as_ref()?;
+        match entry.kind {
+            SockKind::Tcp => {
+                let sock = s.sockets.get::<tcp::Socket>(entry.handle);
+                Some(sock.state() == tcp::State::Established)
+            }
+            SockKind::Udp => Some(s.sockets.get::<udp::Socket>(entry.handle).can_send()),
+        }
+    })
+}
+
+/// Resolves `host` (dotted IPv4 literal or DNS name) to an IPv4 address using the
+/// kernel smoltcp DNS resolver, waiting up to `timeout_ticks` timer ticks.
+pub fn resolve_host(host: &str, timeout_ticks: u64) -> Option<[u8; 4]> {
+    if let Some(ip) = parse_ipv4(host) {
+        return Some(ip);
+    }
+    let query = dns_start(host).ok()?;
+    let start = ticks();
+    loop {
+        let _ = NET.ensure(|s| s.poll_net());
+        match dns_poll(query) {
+            DnsLookup::Ready(ip) => return Some(ip.octets()),
+            DnsLookup::Failed => return None,
+            DnsLookup::Pending => {}
+        }
+        if ticks().saturating_sub(start) >= timeout_ticks {
+            return None;
+        }
+        unsafe {
+            core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+        }
+    }
+}
+
 /// Closes every socket owned by `pid` (used when a task exits).
 pub fn sock_close_owner(pid: u32) {
     NET.with(|slot| {

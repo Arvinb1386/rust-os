@@ -433,6 +433,7 @@ pub extern "C" fn _start() -> ! {
                 "user:dlltest.exe" => setup_payload.user_dlltest_exe = bytes,
                 "user:pethreads.exe" => setup_payload.user_pethreads_exe = bytes,
                 "user:pecrt.exe" => setup_payload.user_pecrt_exe = bytes,
+                "user:pehttp.exe" => setup_payload.user_pehttp_exe = bytes,
                 "user:hello.dll" => setup_payload.user_hello_dll = bytes,
                 _ => {}
             }

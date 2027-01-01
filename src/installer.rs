@@ -45,6 +45,7 @@ pub struct SetupPayload {
     pub user_dlltest_exe: &'static [u8],
     pub user_pethreads_exe: &'static [u8],
     pub user_pecrt_exe: &'static [u8],
+    pub user_pehttp_exe: &'static [u8],
     pub user_hello_dll: &'static [u8],
 }
 
@@ -80,12 +81,13 @@ impl SetupPayload {
             user_dlltest_exe: &[],
             user_pethreads_exe: &[],
             user_pecrt_exe: &[],
+            user_pehttp_exe: &[],
             user_hello_dll: &[],
         }
     }
 
     /// Userland binaries bundled in the Setup ISO, as `(/bin/<name>, bytes)`.
-    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 24] {
+    pub fn user_bins(&self) -> [(&'static str, &'static [u8]); 25] {
         [
             ("/bin/sh", self.user_sh),
             ("/bin/hello", self.user_hello),
@@ -111,6 +113,7 @@ impl SetupPayload {
             ("/bin/dlltest.exe", self.user_dlltest_exe),
             ("/bin/pethreads.exe", self.user_pethreads_exe),
             ("/bin/pecrt.exe", self.user_pecrt_exe),
+            ("/bin/pehttp.exe", self.user_pehttp_exe),
         ]
     }
 

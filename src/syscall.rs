@@ -934,7 +934,7 @@ fn write_sockaddr(ptr: u64, ip: smoltcp::wire::Ipv4Address, port: u16) {
     let _ = task::copy_to_current(ptr, &raw);
 }
 
-fn sys_socket(domain: u64, ty: u64) -> u64 {
+pub(crate) fn sys_socket(domain: u64, ty: u64) -> u64 {
     if domain != crate::net::AF_INET as u64 {
         return u64::MAX;
     }
@@ -944,7 +944,7 @@ fn sys_socket(domain: u64, ty: u64) -> u64 {
     task::socket_fd_current(ty)
 }
 
-fn sys_bind(fd: u64, addr_ptr: u64) -> u64 {
+pub(crate) fn sys_bind(fd: u64, addr_ptr: u64) -> u64 {
     let Some(idx) = task::socket_index_current(fd) else {
         return u64::MAX;
     };
@@ -959,7 +959,7 @@ fn sys_bind(fd: u64, addr_ptr: u64) -> u64 {
     }
 }
 
-fn sys_connect(fd: u64, addr_ptr: u64) -> u64 {
+pub(crate) fn sys_connect(fd: u64, addr_ptr: u64) -> u64 {
     let Some(idx) = task::socket_index_current(fd) else {
         return u64::MAX;
     };
@@ -985,7 +985,7 @@ fn sys_connect(fd: u64, addr_ptr: u64) -> u64 {
     if r == crate::net::SOCK_OK { 0 } else { u64::MAX }
 }
 
-fn sys_listen(fd: u64, _backlog: u64) -> u64 {
+pub(crate) fn sys_listen(fd: u64, _backlog: u64) -> u64 {
     let Some(idx) = task::socket_index_current(fd) else {
         return u64::MAX;
     };
@@ -996,7 +996,7 @@ fn sys_listen(fd: u64, _backlog: u64) -> u64 {
     }
 }
 
-fn sys_accept(fd: u64, addr_ptr: u64) -> u64 {
+pub(crate) fn sys_accept(fd: u64, addr_ptr: u64) -> u64 {
     let Some(idx) = task::socket_index_current(fd) else {
         return u64::MAX;
     };
@@ -1027,7 +1027,7 @@ fn sys_accept(fd: u64, addr_ptr: u64) -> u64 {
     }
 }
 
-fn sys_send(fd: u64, buf: u64, len: u64, dest: Option<(smoltcp::wire::Ipv4Address, u16)>) -> u64 {
+pub(crate) fn sys_send(fd: u64, buf: u64, len: u64, dest: Option<(smoltcp::wire::Ipv4Address, u16)>) -> u64 {
     let Some(idx) = task::socket_index_current(fd) else {
         return u64::MAX;
     };
@@ -1067,7 +1067,7 @@ fn sys_send(fd: u64, buf: u64, len: u64, dest: Option<(smoltcp::wire::Ipv4Addres
     sent as u64
 }
 
-fn sys_sendto(fd: u64, buf: u64, len: u64, addr_ptr: u64) -> u64 {
+pub(crate) fn sys_sendto(fd: u64, buf: u64, len: u64, addr_ptr: u64) -> u64 {
     let dest = if addr_ptr != 0 {
         let Some(a) = read_sockaddr(addr_ptr) else {
             return u64::MAX;
@@ -1079,7 +1079,7 @@ fn sys_sendto(fd: u64, buf: u64, len: u64, addr_ptr: u64) -> u64 {
     sys_send(fd, buf, len, dest)
 }
 
-fn sys_recv(fd: u64, buf: u64, len: u64, addr_ptr: u64, with_addr: bool) -> u64 {
+pub(crate) fn sys_recv(fd: u64, buf: u64, len: u64, addr_ptr: u64, with_addr: bool) -> u64 {
     let Some(idx) = task::socket_index_current(fd) else {
         return u64::MAX;
     };
@@ -1115,7 +1115,7 @@ fn sys_recv(fd: u64, buf: u64, len: u64, addr_ptr: u64, with_addr: bool) -> u64 
     }
 }
 
-fn sys_shutdown(fd: u64, how: u64) -> u64 {
+pub(crate) fn sys_shutdown(fd: u64, how: u64) -> u64 {
     let Some(idx) = task::socket_index_current(fd) else {
         return u64::MAX;
     };
