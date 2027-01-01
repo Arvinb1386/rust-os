@@ -117,6 +117,33 @@ make test-smoke-tls    # اختیاری: مانیفست واقعی GitHub روی
 
 اسکریپت `scripts/smoke_test.py` از `build/iso_root` یک ISO تست با cmdline برابر `smoke=1 smoke_manifest=<url>` می‌سازد، دیسک `build/smoke-disk.img` (۶۴MiB با MBR و پارتیشن FAT32 شامل `/bin/{sh,hello,echo,cat,ls,crash}` و `/hello.txt`) را می‌سازد و به‌عنوان دیسک IDE وصل می‌کند (در حالت BIOS، CD-ROM اول بوت می‌شود)، آن را با شبکه‌ی کاربری QEMU اجرا می‌کند (کارت شبکه با `--nic` قابل انتخاب است) و در صورت نبودن هر نشانگر، شکست یا پایان مهلت، خطا برمی‌گرداند. ورک‌فلو `.github/workflows/ci.yml` این تست‌ها را در هر push/PR روی `main` اجرا می‌کند.
 
+### حلقهٔ توسعهٔ سریع (به‌ویژه روی ویندوز)
+
+دو چیز زمان چرخهٔ محلی را می‌گیرد: لینکِ کاملِ پروفایل `release` (با LTO) و دو بوت متوالی QEMU. هر دو مسیر سریع‌تر دارند و پروفایل `release`، `make iso` و CI دست‌نخورده می‌مانند:
+
+```bash
+python scripts/build_iso.py --fast                              # پروفایل release-fast (LTO نازک، ۱۶ واحد کد)
+python scripts/smoke_test.py --mode uefi --skip-build --fast    # فقط UEFI با ISO ساخته‌شده
+python scripts/smoke_test.py --mode both --skip-build --fast    # UEFI و BIOS به‌صورت موازی
+python scripts/smoke_test.py --mode uefi --skip-build --quick   # تست‌های fuzz و موتور JS را هم رد می‌کند
+```
+
+- `--fast` از پروفایل `[profile.release-fast]` استفاده می‌کند (`lto = "thin"`، `codegen-units = 16`، همان `panic = "abort"` و بهینه‌سازی `release`)؛ کرنل حاصل مثل کرنل release امضا و تست دود می‌شود.
+- `smoke_test.py` روی ویندوز اگر QEMU از WHPX پشتیبانی کند `-accel whpx -cpu max` و روی لینوکس با `/dev/kvm` از `-accel kvm -cpu host` استفاده می‌کند و اگر بوت اول به کرنل نرسد خودکار به `-accel tcg -cpu max` برمی‌گردد (`--accel auto|kvm|whpx|tcg`).
+- هر حالت فایل‌های جداگانه دارد (`build/smoke-serial-<mode>.log`، `build/smoke-disk-<mode>.img`، `build/OVMF_VARS_smoke-<mode>.fd`، `build/rust-os-v<ver>-smoke-<mode>.iso`) تا UEFI و BIOS هم‌زمان اجرا شوند (`--mode both`)؛ `build/smoke-serial.log` هم‌چنان آخرین خروجی را نگه می‌دارد.
+- `--quick` توکن `smoke_quick=1` را به cmdline کرنل اضافه می‌کند: تست‌های fuzz و موتور JS به‌صورت `SMOKE: fuzz SKIP` و `SMOKE: js SKIP` چاپ می‌شوند و مهلت VM از ۲۴۰ به ۱۲۰ ثانیه کاهش می‌یابد.
+
+اندازه‌گیری روی دستگاه توسعهٔ ویندوز:
+
+| مرحله | release | release-fast |
+| --- | --- | --- |
+| بازسازی کرنل پس از تغییر یک فایل | ۱ دقیقه و ۳۴ ثانیه | ۳۳ ثانیه |
+| بیلد کامل از صفر (وابستگی‌ها + ISO) | ۲ دقیقه و ۲۷ ثانیه | ۱ دقیقه و ۵۹ ثانیه |
+| بوت UEFI در QEMU (۳۷ تست) | ۱۳٫۰ ثانیه (TCG) | ۱۲٫۸ ثانیه (WHPX) |
+| تست UEFI + BIOS با ISO آماده | حدود ۴۰ ثانیه متوالی | ۲۱ ثانیه (`--mode both --skip-build --fast`) |
+
+روی این دستگاه TCG و WHPX تقریباً هم‌سرعت‌اند، بنابراین سوییچ شتاب‌دهنده وقتی به‌کار می‌آید که شبیه‌سازی TCG گلوگاه باشد (میزبان کندتر یا بار سنگین‌تر مهمان)؛ حالت `--quick` حدود ۰٫۲ ثانیه از زمان مهمان را کم می‌کند و در TCG بیشتر.
+
 ### مدیر حافظهٔ مجازی (VMM)
 
 ماژول `src/vmm.rs` پایهٔ صفحه‌بندی برای پردازه‌های کاربر را فراهم می‌کند:

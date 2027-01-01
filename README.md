@@ -222,6 +222,33 @@ python scripts/smoke_test.py --mode uefi --skip-build --js-test
 
 `scripts/build_iso.py` mirrors the Makefile `iso` target (kernel and userland build with the gnu toolchain, `build/iso_root`, Limine BIOS install, xorriso). `scripts/smoke_test.py` discovers `~/rustos-tools` (or `RUSTOS_TOOLS`), OVMF under `ovmf/` and QEMU under `qemu/`; override with `--qemu`, `--ovmf-code` and `--ovmf-vars`.
 
+#### Fast local loop
+
+Two things dominate local iterations: the full-LTO release link and the two sequential QEMU boots. Both have a faster path that leaves the `release` profile, `make iso` and CI untouched:
+
+```bash
+python scripts/build_iso.py --fast                              # release-fast profile (thin LTO, 16 codegen units)
+python scripts/smoke_test.py --mode uefi --skip-build --fast    # UEFI only, reuse the built ISO
+python scripts/smoke_test.py --mode both --skip-build --fast    # UEFI + BIOS concurrently
+python scripts/smoke_test.py --mode uefi --skip-build --quick   # also skips the fuzz + JS-engine self-tests
+```
+
+- `--fast` builds `[profile.release-fast]` (`lto = "thin"`, `codegen-units = 16`, same `panic = "abort"` and opt-level as `release`); the kernel it produces is signed and smoke-tested exactly like the release one.
+- `smoke_test.py` chooses `-accel whpx -cpu max` on Windows when the QEMU binary reports WHPX support, `-accel kvm -cpu host` on Linux with `/dev/kvm`, and falls back to `-accel tcg -cpu max` automatically when the first boot never reaches the kernel (`--accel auto|kvm|whpx|tcg` overrides).
+- Every mode keeps its own `build/smoke-serial-<mode>.log`, `build/smoke-disk-<mode>.img`, `build/OVMF_VARS_smoke-<mode>.fd` and `build/rust-os-v<ver>-smoke-<mode>.iso`, so UEFI and BIOS runs can overlap (`--mode both` spawns both); `build/smoke-serial.log` still mirrors the newest run.
+- `--quick` appends `smoke_quick=1` to the kernel cmdline: the fuzz and JS-engine self-tests print `SMOKE: fuzz SKIP` / `SMOKE: js SKIP`, and the VM timeout drops from 240 s to 120 s.
+
+Measured on the Windows dev box:
+
+| step | release | release-fast |
+| --- | --- | --- |
+| kernel rebuild after a 1-file edit | 1m34s | 33s |
+| full build from scratch (deps + ISO) | 2m27s | 1m59s |
+| UEFI boot in QEMU (37 checks) | 13.0s (TCG) | 12.8s (WHPX) |
+| UEFI + BIOS smoke, reusing the ISO | ~40s sequential | 21s (`--mode both --skip-build --fast`) |
+
+On this box TCG and WHPX are within noise for the 37-check selftest, so the accelerator switch pays off when emulation is the bottleneck (slower hosts, heavier guest work); `--quick` trims ~0.2s of guest time under WHPX and more under TCG.
+
 ---
 
 ## Virtual Memory Manager (VMM)

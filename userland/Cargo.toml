@@ -89,3 +89,9 @@ panic = "abort"
 lto = true
 codegen-units = 1
 opt-level = "s"
+
+# Local-iteration profile (`scripts/build_iso.py --fast`).
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

@@ -7,6 +7,11 @@ Linux CI keeps using `make iso`; on Windows (no GNU make toolchain) run:
 
     python scripts/build_iso.py
 
+For a local iteration loop add `--fast`, which builds with the `release-fast`
+cargo profile (thin LTO, 16 codegen units) instead of `release`:
+
+    python scripts/build_iso.py --fast
+
 Tool discovery:
   * xorriso / mformat / mmd / mcopy are looked up on PATH, then in
     $RUSTOS_TOOLS/bin (default ~/rustos-tools/bin).
@@ -17,6 +22,7 @@ Tool discovery:
 
 from __future__ import annotations
 
+import argparse
 import os
 import platform
 import re
@@ -30,9 +36,17 @@ ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
 ISO_ROOT = BUILD / "iso_root"
 LIMINE_DIR = ROOT / "limine"
-KERNEL_ELF = ROOT / "target" / "x86_64-unknown-none" / "release" / "kernel"
+RELEASE_PROFILE = "release"
+FAST_PROFILE = "release-fast"
 USERLAND_DIR = ROOT / "userland"
-USERLAND_ELF_DIR = USERLAND_DIR / "target" / "x86_64-unknown-none" / "release"
+
+
+def kernel_elf(profile: str) -> Path:
+    return ROOT / "target" / "x86_64-unknown-none" / profile / "kernel"
+
+
+def userland_elf_dir(profile: str) -> Path:
+    return USERLAND_DIR / "target" / "x86_64-unknown-none" / profile
 USERLAND_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "rm", "cp", "touch", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "vault", "sysfuzz", "guihello"]
 PE_BINS = ["pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe", "pehttp.exe"]
 DLL_BINS = ["hello.dll"]
@@ -129,11 +143,11 @@ def limine_host_tool() -> Path:
     return exe
 
 
-def build_kernel_and_userland() -> None:
-    run(cargo_cmd(["build", "--release"]))
+def build_kernel_and_userland(profile: str) -> None:
+    run(cargo_cmd(["build", "--profile", profile]))
     env = os.environ.copy()
     env["RUSTFLAGS"] = USERLAND_RUSTFLAGS
-    run(cargo_cmd(["build", "--release"]), cwd=USERLAND_DIR, env=env)
+    run(cargo_cmd(["build", "--profile", profile]), cwd=USERLAND_DIR, env=env)
 
 
 def install_limine_bios_mbr(limine: Path) -> None:
@@ -167,40 +181,56 @@ def install_limine_bios_mbr(limine: Path) -> None:
         template.unlink(missing_ok=True)
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Build the Rust OS Setup ISO.")
+    ap.add_argument(
+        "--fast",
+        action="store_true",
+        help="build with the release-fast cargo profile (thin LTO, parallel codegen) "
+             "for local iteration; the release profile stays the default",
+    )
+    return ap.parse_args(argv)
+
+
 def main() -> int:
+    args = parse_args()
     setup_env()
     if IS_WINDOWS and platform.machine() not in ("AMD64", "x86_64"):
         die(f"unsupported Windows architecture: {platform.machine()}")
 
+    profile = FAST_PROFILE if args.fast else RELEASE_PROFILE
+    kernel_elf_path = kernel_elf(profile)
+    userland_elf_path = userland_elf_dir(profile)
+
     version = read_version()
     iso_name = f"build/rust-os-v{version}.iso"
-    print(f"Rust OS v{version} -> {iso_name}", flush=True)
+    print(f"Rust OS v{version} -> {iso_name} (profile: {profile})", flush=True)
 
     xorriso = require_tool("xorriso")
     limine = limine_host_tool()
 
-    build_kernel_and_userland()
+    build_kernel_and_userland(profile)
 
-    if not KERNEL_ELF.is_file():
-        die(f"kernel ELF missing at {KERNEL_ELF}")
-    missing = [b for b in USERLAND_BINS if not (USERLAND_ELF_DIR / b).is_file()]
+    if not kernel_elf_path.is_file():
+        die(f"kernel ELF missing at {kernel_elf_path}")
+    missing = [b for b in USERLAND_BINS if not (userland_elf_path / b).is_file()]
     if missing:
         die(f"userland binaries missing: {', '.join(missing)}")
 
     # Verified boot: sign the kernel and every userland binary with the dev key.
     sign_binary.check_keys()
-    sign_binary.ensure_signed(KERNEL_ELF)
+    sign_binary.ensure_signed(kernel_elf_path)
     for b in USERLAND_BINS:
-        sign_binary.ensure_signed(USERLAND_ELF_DIR / b)
+        sign_binary.ensure_signed(userland_elf_path / b)
 
     if ISO_ROOT.exists():
         shutil.rmtree(ISO_ROOT)
     for sub in ("boot/limine", "EFI/BOOT", "boot/bin"):
         (ISO_ROOT / sub).mkdir(parents=True, exist_ok=True)
 
-    shutil.copyfile(KERNEL_ELF, ISO_ROOT / "boot" / "kernel")
+    shutil.copyfile(kernel_elf_path, ISO_ROOT / "boot" / "kernel")
     for b in USERLAND_BINS:
-        shutil.copyfile(USERLAND_ELF_DIR / b, ISO_ROOT / "boot" / "bin" / b)
+        shutil.copyfile(userland_elf_path / b, ISO_ROOT / "boot" / "bin" / b)
     run([sys.executable, str(ROOT / "scripts" / "make_pe_exe.py"),
          str(ISO_ROOT / "boot" / "bin" / "pehello.exe")])
     run([sys.executable, str(ROOT / "scripts" / "make_reg_exe.py"),

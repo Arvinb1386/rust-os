@@ -33,9 +33,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-KERNEL_ELF = ROOT / "target" / "x86_64-unknown-none" / "release" / "kernel"
 UPDATE_SERVER = ROOT / "scripts" / "update_server.py"
 LOCAL_TEST_VERSION = "99.0.0"
+RELEASE_PROFILE = "release"
+FAST_PROFILE = "release-fast"
+
+
+def kernel_elf(profile: str) -> Path:
+    return ROOT / "target" / "x86_64-unknown-none" / profile / "kernel"
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
@@ -141,25 +146,32 @@ def require_tool(name: str, hint: str) -> str:
     return path
 
 
-def build_iso_root(skip_build: bool) -> Path:
+def run_build(profile: str) -> None:
+    if IS_WINDOWS:
+        cmd = [sys.executable, str(ROOT / "scripts" / "build_iso.py")]
+        if profile == FAST_PROFILE:
+            cmd.append("--fast")
+        run_checked(cmd)
+    else:
+        require_tool("make", "install make or build the ISO first and pass --skip-build")
+        run_checked(["make", "iso"])
+
+
+def build_iso_root(skip_build: bool, profile: str) -> Path:
     if not skip_build:
-        if IS_WINDOWS:
-            run_checked([sys.executable, str(ROOT / "scripts" / "build_iso.py")])
-        else:
-            require_tool("make", "install make or build the ISO first and pass --skip-build")
-            run_checked(["make", "iso"])
+        run_build(profile)
     iso_root = BUILD / "iso_root"
     if not (iso_root / "boot" / "kernel").is_file():
         die("build/iso_root is missing; run without --skip-build (needs make iso tooling)")
     return iso_root
 
 
-def make_smoke_disk(iso_root: Path) -> Path:
-    """Builds build/smoke-disk.img: a raw 64 MiB disk with an MBR (one active FAT32 LBA
+def make_smoke_disk(iso_root: Path, tag: str) -> Path:
+    """Builds build/smoke-disk-<tag>.img: a raw 64 MiB disk with an MBR (one active FAT32 LBA
     partition at LBA 2048) whose filesystem holds /bin/{sh,hello,echo,cat,ls,crash}
     copied from build/iso_root/boot/bin plus /hello.txt and /etc/services. The kernel
     mounts it as the boot volume, so the shell/init checks load and run real ELFs from
-    FAT32."""
+    FAT32. The <tag> (the firmware mode) keeps parallel UEFI/BIOS runs apart."""
     bins_dir = iso_root / "boot" / "bin"
     missing = [b for b in USER_BINS if not (bins_dir / b).is_file()]
     if missing:
@@ -177,7 +189,7 @@ def make_smoke_disk(iso_root: Path) -> Path:
     mmd = require_tool("mmd", "install mtools")
     mcopy = require_tool("mcopy", "install mtools")
 
-    disk = BUILD / "smoke-disk.img"
+    disk = BUILD / f"smoke-disk-{tag}.img"
     if disk.exists():
         disk.unlink()
     total_sectors = SMOKE_DISK_MIB * 1024 * 1024 // 512
@@ -205,19 +217,19 @@ def make_smoke_disk(iso_root: Path) -> Path:
         run_checked([mmd, "-i", addr, "::/system32"])
         for b in SMOKE_DLLS:
             run_checked([mcopy, "-i", addr, str(bins_dir / b), f"::/system32/{b}"])
-    hello = BUILD / "smoke-hello.txt"
+    hello = BUILD / f"smoke-hello-{tag}.txt"
     hello.write_text(SMOKE_HELLO_TEXT, encoding="ascii", newline="\n")
     run_checked([mcopy, "-i", addr, str(hello), "::/hello.txt"])
     run_checked([mmd, "-i", addr, "::/etc"])
-    services = BUILD / "smoke-services.conf"
+    services = BUILD / f"smoke-services-{tag}.conf"
     services.write_text(SMOKE_SERVICES_TEXT, encoding="ascii", newline="\n")
     run_checked([mcopy, "-i", addr, str(services), "::/etc/services"])
     print(f"smoke disk: {disk.relative_to(ROOT)} ({SMOKE_DISK_MIB} MiB, FAT32 @ LBA {SMOKE_PART_START})")
     return disk
 
 
-def make_smoke_iso(iso_root: Path, cmdline_extra: str, version: str) -> Path:
-    smoke_root = BUILD / "smoke_iso_root"
+def make_smoke_iso(iso_root: Path, cmdline_extra: str, version: str, tag: str) -> Path:
+    smoke_root = BUILD / f"smoke_iso_root-{tag}"
     if smoke_root.exists():
         shutil.rmtree(smoke_root)
     shutil.copytree(iso_root, smoke_root)
@@ -241,7 +253,7 @@ def make_smoke_iso(iso_root: Path, cmdline_extra: str, version: str) -> Path:
 
     limine = limine_host_tool()
 
-    iso = BUILD / f"rust-os-v{version}-smoke.iso"
+    iso = BUILD / f"rust-os-v{version}-smoke-{tag}.iso"
     if iso.exists():
         iso.unlink()
     run_checked(
@@ -252,7 +264,7 @@ def make_smoke_iso(iso_root: Path, cmdline_extra: str, version: str) -> Path:
             "-hfsplus", "-apm-block-size", "2048",
             "--efi-boot", "boot/limine/limine-uefi-cd.bin",
             "-efi-boot-part", "--efi-boot-image", "--protective-msdos-label",
-            "build/smoke_iso_root", "-o", str(iso),
+            f"build/smoke_iso_root-{tag}", "-o", str(iso),
         ]
     )
     run_checked([str(limine), "bios-install", str(iso)])
@@ -265,11 +277,14 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def start_update_server(kernel: Path) -> tuple[subprocess.Popen, int]:
+def start_update_server(kernel: Path, tag: str) -> tuple[subprocess.Popen, int]:
     if not kernel.is_file():
-        die(f"kernel ELF not found at {kernel}; build it first (cargo build --release)")
+        die(
+            f"kernel ELF not found at {kernel}; build it first "
+            "(cargo build --release, or cargo build --profile release-fast for --fast)"
+        )
     port = free_port()
-    log_path = BUILD / "smoke-update-server.log"
+    log_path = BUILD / f"smoke-update-server-{tag}.log"
     log_file = open(log_path, "wb")
     proc = subprocess.Popen(
         [sys.executable, str(UPDATE_SERVER), str(port), LOCAL_TEST_VERSION, str(kernel)],
@@ -334,7 +349,45 @@ def find_qemu(explicit: str | None) -> str:
     die("qemu-system-x86_64 not found on PATH (install qemu-system-x86 or pass --qemu)")
 
 
-def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: Path) -> list[str]:
+def qemu_supports_accel(qemu: str, name: str) -> bool:
+    try:
+        out = subprocess.run(
+            [qemu, "-accel", "help"], capture_output=True, text=True, timeout=15
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return re.search(rf"^\s*{re.escape(name)}\s*$", out.stdout or "", re.MULTILINE) is not None
+
+
+def detect_accel(qemu: str, requested: str) -> str:
+    """Picks a QEMU accelerator: KVM on Linux, WHPX on Windows, TCG otherwise.
+
+    `auto` = the platform default; `tcg` is always available as the fallback."""
+    if requested != "auto":
+        return requested
+    if not IS_WINDOWS:
+        kvm = Path("/dev/kvm")
+        if kvm.exists() and os.access(kvm, os.W_OK) and qemu_supports_accel(qemu, "kvm"):
+            return "kvm"
+        return "tcg"
+    if qemu_supports_accel(qemu, "whpx"):
+        return "whpx"
+    return "tcg"
+
+
+def accel_args(accel: str) -> list[str]:
+    if accel == "kvm":
+        return ["-accel", "kvm", "-cpu", "host"]
+    if accel == "whpx":
+        # `-cpu max` keeps the guest CPU model identical to the TCG runs; WHPX
+        # accepts it just like `-cpu host` and it needs no host feature probing.
+        return ["-accel", "whpx", "-cpu", "max"]
+    return ["-accel", "tcg", "-cpu", "max"]
+
+
+def build_qemu_cmd(
+    args: argparse.Namespace, iso: Path, serial_rel: str, disk: Path, accel: str
+) -> list[str]:
     qemu = find_qemu(args.qemu)
 
     cmd = [
@@ -358,16 +411,11 @@ def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: P
         "-device", "qemu-xhci",
         "-device", "usb-kbd",
     ]
-    kvm = Path("/dev/kvm")
-    if kvm.exists() and os.access(kvm, os.W_OK):
-        cmd += ["-accel", "kvm", "-cpu", "host"]
-    else:
-        # GitHub-hosted runners have no nested virtualization: software emulation it is.
-        cmd += ["-accel", "tcg", "-cpu", "max"]
+    cmd += accel_args(accel)
 
     if args.mode == "uefi":
         code, vars_src = find_ovmf(args.ovmf_code, args.ovmf_vars)
-        vars_copy = BUILD / "OVMF_VARS_smoke.fd"
+        vars_copy = BUILD / f"OVMF_VARS_smoke-{args.mode}.fd"
         shutil.copyfile(vars_src, vars_copy)
         cmd += [
             "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={Path(code).as_posix()}",
@@ -387,21 +435,23 @@ def build_qemu_cmd(args: argparse.Namespace, iso: Path, serial_rel: str, disk: P
     return cmd
 
 
-def run_qemu(cmd: list[str], qemu_log: Path, timeout: int) -> bool:
-    """Runs QEMU until the guest powers off; returns True when it had to be killed."""
+def run_qemu(cmd: list[str], qemu_log: Path, timeout: int) -> tuple[bool, int]:
+    """Runs QEMU until the guest powers off.
+
+    Returns (timed_out, returncode); returncode is -1 when QEMU had to be killed."""
     print("$ " + " ".join(cmd), flush=True)
     with open(qemu_log, "wb") as log_file:
         proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log_file, stderr=subprocess.STDOUT)
         try:
             proc.wait(timeout=timeout)
-            return False
+            return False, proc.returncode
         except subprocess.TimeoutExpired:
             proc.kill()
             try:
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 pass
-            return True
+            return True, -1
 
 
 def analyze(
@@ -410,6 +460,7 @@ def analyze(
     expect_browser: bool = False,
     expect_js: bool = False,
     expected_seed: int | None = None,
+    quick: bool = False,
 ) -> tuple[list[str], list[str]]:
     smoke_lines = [ln.strip() for ln in log_text.splitlines() if "SMOKE:" in ln]
     problems: list[str] = []
@@ -421,7 +472,14 @@ def analyze(
     if "[ OK ] verified boot: kernel signature ok" not in log_text:
         problems.append("missing '[ OK ] verified boot: kernel signature ok' in boot log")
 
-    for name in ("vmm", "task", "signing", "shell", "sandbox", "vault", "fuzz", "aslr", "wx", "cpu", "exe", "win32_fs", "init", "text_render", "ui_widgets", "gui_app", "win32_gui", "win32_crt", "audio", "dhcp", "ping", "update_check"):
+    required = (
+        "vmm", "task", "signing", "shell", "sandbox", "vault", "aslr", "wx", "cpu", "exe",
+        "win32_fs", "init", "text_render", "ui_widgets", "gui_app", "win32_gui", "win32_crt",
+        "audio", "dhcp", "ping", "update_check",
+    )
+    if not quick:
+        required += ("fuzz", "js")
+    for name in required:
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
     fuzz_line = next((ln for ln in smoke_lines if "SMOKE: fuzz PASS" in ln), None)
@@ -434,13 +492,17 @@ def analyze(
                 problems.append(f"fuzz iterations too low: iterations={fm.group(1)} (expected >= 2000)")
             if expected_seed is not None and int(fm.group(2)) != expected_seed:
                 problems.append(f"fuzz seed mismatch: seed={fm.group(2)} expected={expected_seed}")
+    if quick:
+        for name in ("fuzz", "js"):
+            if not any(f"SMOKE: {name} SKIP" in ln for ln in smoke_lines):
+                problems.append(f"missing 'SMOKE: {name} SKIP' (--quick skips it in the guest)")
     if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
     if expect_download and not any("SMOKE: socket PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: socket PASS' (ring-3 socket check against the local server)")
     if expect_download and not any("SMOKE: win32_winsock PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: win32_winsock PASS' (ws2_32.dll check against the local server)")
-    if not any("SMOKE: js PASS" in ln for ln in smoke_lines):
+    if not any("SMOKE: js PASS" in ln for ln in smoke_lines) and not quick:
         problems.append("missing 'SMOKE: js PASS' (built-in JavaScript engine check)")
     if expect_browser and not any("SMOKE: browser PASS" in ln for ln in smoke_lines):
         problems.append("missing 'SMOKE: browser PASS' (--browser-url was requested)")
@@ -461,35 +523,100 @@ def analyze(
         if failed != 0:
             problems.append(f"kernel reported fail={failed}")
         minimum = (8 if expect_download else 7) + (1 if expect_browser else 0) + (1 if expect_js else 0)
+        if quick:
+            minimum -= 2  # fuzz + js are skipped by the guest in quick mode
         if passed < minimum:
             problems.append(f"kernel reported only pass={passed} (expected >= {minimum})")
 
     return smoke_lines, list(dict.fromkeys(problems))
 
 
-def main() -> int:
+def guest_booted(text: str) -> bool:
+    """True when the serial capture shows the guest reached the kernel."""
+    return any(
+        marker in text
+        for marker in ("SMOKE: START", "[ OK ] verified boot", "KERNEL PANIC", "[SYS]")
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Boot the Rust OS smoke ISO in QEMU and check the SMOKE: serial markers.",
     )
-    ap.add_argument("--mode", choices=["uefi", "bios"], default="uefi", help="firmware mode (default: uefi)")
+    ap.add_argument("--mode", choices=["uefi", "bios", "both"], default="uefi",
+                    help="firmware mode (default: uefi); 'both' runs uefi and bios in parallel")
     ap.add_argument("--nic", choices=sorted(NIC_DEVICES), default="e1000", help="emulated NIC (default: e1000)")
     ap.add_argument("--manifest-url", default=None, help="test this manifest URL instead of the local offline update server")
     ap.add_argument("--browser-url", default=None, help="also fetch and parse this URL with the browser engine (smoke_browser=)")
     ap.add_argument("--js-test", action="store_true", help="also run the browser JavaScript page check against the local server (smoke_js=)")
-    ap.add_argument("--timeout", type=int, default=240, help="seconds to wait for the VM to power off (default: 240)")
+    ap.add_argument("--timeout", type=int, default=None, help="seconds to wait for the VM to power off (default: 240, 120 with --quick)")
     ap.add_argument("--fuzz-seed", type=int, default=None, help="seed for the syscall fuzz self-test (default: fresh random)")
     ap.add_argument("--skip-build", action="store_true", help="reuse the existing build/iso_root instead of running 'make iso'")
+    ap.add_argument("--fast", action="store_true", help="build and run the release-fast cargo profile (thin LTO) instead of release")
+    ap.add_argument("--quick", action="store_true", help="local iteration mode: builds --fast and skips the slow fuzz + JS-engine self-tests in the guest")
+    ap.add_argument("--accel", choices=["auto", "kvm", "whpx", "tcg"], default="auto",
+                    help="QEMU accelerator (default: auto = kvm on Linux, whpx on Windows, else tcg)")
     ap.add_argument("--qemu", default=None, help="path to qemu-system-x86_64")
     ap.add_argument("--ovmf-code", default=None, help="path to OVMF CODE firmware")
     ap.add_argument("--ovmf-vars", default=None, help="path to OVMF VARS template")
+    return ap
+
+
+def run_parallel(args: argparse.Namespace) -> int:
+    """Runs --mode both as two concurrent child processes (UEFI + BIOS)."""
+    base = [sys.executable, str(Path(__file__).resolve())]
+    argv = sys.argv[1:]
+    cleaned: list[str] = []
+    skip = False
+    for token in argv:
+        if skip:
+            skip = False
+            continue
+        if token == "--mode":
+            skip = True
+            continue
+        if token.startswith("--mode="):
+            continue
+        cleaned.append(token)
+    if not args.skip_build:
+        # One shared build for both children; they only pack their own ISO/disk.
+        setup_toolchain_path()
+        BUILD.mkdir(exist_ok=True)
+        run_build(FAST_PROFILE if (args.fast or args.quick) else RELEASE_PROFILE)
+        cleaned.append("--skip-build")
+    children = []
+    for mode in ("uefi", "bios"):
+        cmd = base + cleaned + ["--mode", mode]
+        print("$ " + " ".join(cmd), flush=True)
+        children.append((mode, subprocess.Popen(cmd, cwd=ROOT)))
+    codes = {mode: proc.wait() for mode, proc in children}
+    print()
+    for mode, code in codes.items():
+        print(f"smoke_test: {mode}: {'PASS' if code == 0 else f'FAIL (exit {code})'}")
+    return 0 if all(code == 0 for code in codes.values()) else 1
+
+
+def main() -> int:
+    ap = build_parser()
     args = ap.parse_args()
+
+    if args.mode == "both":
+        return run_parallel(args)
+
+    if args.quick:
+        args.fast = True
+    if args.timeout is None:
+        args.timeout = 120 if args.quick else 240
+    profile = FAST_PROFILE if args.fast else RELEASE_PROFILE
 
     setup_toolchain_path()
     BUILD.mkdir(exist_ok=True)
     version = read_version()
     # xorriso is needed to repack the smoke ISO in every mode.
     require_tool("xorriso", "install xorriso (Ubuntu: apt-get install xorriso mtools)")
-    iso_root = build_iso_root(args.skip_build)
+    iso_root = build_iso_root(args.skip_build, profile)
+    qemu = find_qemu(args.qemu)
+    accel = detect_accel(qemu, args.accel)
 
     server_proc: subprocess.Popen | None = None
     try:
@@ -497,7 +624,7 @@ def main() -> int:
         if args.js_test and not expect_download:
             ap.error("--js-test uses the local update server; do not pass --manifest-url")
         if expect_download:
-            server_proc, port = start_update_server(KERNEL_ELF)
+            server_proc, port = start_update_server(kernel_elf(profile), args.mode)
             manifest_url = f"http://10.0.2.2:{port}/latest.json"
         else:
             manifest_url = args.manifest_url
@@ -510,22 +637,45 @@ def main() -> int:
             smoke_cmdline += f" smoke_browser={args.browser_url}"
         if args.js_test:
             smoke_cmdline += f" smoke_js=http://10.0.2.2:{port}/js-test.html"
-        iso = make_smoke_iso(iso_root, smoke_cmdline, version)
+        if args.quick:
+            smoke_cmdline += " smoke_quick=1"
+        iso = make_smoke_iso(iso_root, smoke_cmdline, version, args.mode)
 
-        serial_rel = "build/smoke-serial.log"
+        serial_rel = f"build/smoke-serial-{args.mode}.log"
         serial_log = ROOT / serial_rel
-        qemu_log = BUILD / "smoke-qemu.log"
+        qemu_log = BUILD / f"smoke-qemu-{args.mode}.log"
         for stale in (serial_log, qemu_log):
             if stale.exists():
                 stale.unlink()
 
-        disk = make_smoke_disk(iso_root)
-        cmd = build_qemu_cmd(args, iso, serial_rel, disk)
-        timed_out = run_qemu(cmd, qemu_log, args.timeout)
+        disk = make_smoke_disk(iso_root, args.mode)
 
-        text = serial_log.read_text(encoding="utf-8", errors="replace") if serial_log.exists() else ""
+        timed_out, returncode = False, 0
+        text = ""
+        for attempt in (accel, "tcg") if accel != "tcg" else (accel,):
+            cmd = build_qemu_cmd(args, iso, serial_rel, disk, attempt)
+            started = time.time()
+            timed_out, returncode = run_qemu(cmd, qemu_log, args.timeout)
+            boot_seconds = time.time() - started
+            text = serial_log.read_text(encoding="utf-8", errors="replace") if serial_log.exists() else ""
+            if guest_booted(text) or attempt == "tcg":
+                break
+            print(
+                f"smoke_test: QEMU with -accel {attempt} did not reach the kernel "
+                f"(exit {returncode}); retrying with tcg",
+                flush=True,
+            )
+            accel = "tcg"
+        if serial_log.exists() and args.mode != "both":
+            # Backwards-compatible copy of the newest run for old notes/scripts.
+            try:
+                shutil.copyfile(serial_log, BUILD / "smoke-serial.log")
+            except OSError:
+                pass
+
         smoke_lines, problems = analyze(
-            text, expect_download, args.browser_url is not None, args.js_test, expected_seed=fuzz_seed
+            text, expect_download, args.browser_url is not None, args.js_test,
+            expected_seed=fuzz_seed, quick=args.quick,
         )
         if timed_out:
             problems.insert(0, f"QEMU did not power off within {args.timeout}s (killed)")
@@ -533,7 +683,10 @@ def main() -> int:
         print()
         browser_note = f" / browser={args.browser_url}" if args.browser_url else ""
         js_note = " / js-test" if args.js_test else ""
-        print(f"=== {version} / {args.mode} / nic={args.nic} / manifest={manifest_url} / fuzz_seed={fuzz_seed}{browser_note}{js_note} ===")
+        print(
+            f"=== {version} / {args.mode} / nic={args.nic} / accel={accel} / profile={profile} "
+            f"/ manifest={manifest_url} / fuzz_seed={fuzz_seed}{browser_note}{js_note} ==="
+        )
         for ln in smoke_lines:
             print("  " + ln)
         if problems:
@@ -554,7 +707,7 @@ def main() -> int:
             return 1
 
         print()
-        print(f"SMOKE TEST PASSED ({args.mode}, nic={args.nic})")
+        print(f"SMOKE TEST PASSED ({args.mode}, nic={args.nic}, accel={accel}, {boot_seconds:.1f}s)")
         return 0
     finally:
         stop_process(server_proc)

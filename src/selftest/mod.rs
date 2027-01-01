@@ -59,6 +59,8 @@ pub struct SmokeConfig {
     pub net_url: Option<String>,
     /// Optional fixed fuzz seed (smoke_seed=<decimal|0xhex>); random when absent.
     pub fuzz_seed: Option<u64>,
+    /// Local quick mode (smoke_quick=1): skip the slow fuzz and JS-engine checks.
+    pub quick: bool,
 }
 
 fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
@@ -95,6 +97,7 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
         .filter(|u| !u.is_empty())
         .map(String::from);
     let fuzz_seed = cmdline_value(cmdline, "smoke_seed").and_then(parse_fuzz_seed);
+    let quick = cmdline_value(cmdline, "smoke_quick").is_some_and(|v| v == "1" || v == "true");
     Some(SmokeConfig {
         manifest_url,
         ping_target,
@@ -102,6 +105,7 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
         js_url,
         net_url,
         fuzz_seed,
+        quick,
     })
 }
 
@@ -2113,7 +2117,11 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     signing::run_signing(&mut t);
     run_shell(&mut t);
     run_sandbox(&mut t);
-    fuzz::run_fuzz(&mut t, fuzz_seed);
+    if cfg.quick {
+        t.skip("fuzz", "reason=smoke_quick");
+    } else {
+        fuzz::run_fuzz(&mut t, fuzz_seed);
+    }
     run_aslr(&mut t);
     run_wx(&mut t);
     run_cpu(&mut t);
@@ -2123,7 +2131,11 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
     win32::run_win32_threads(&mut t);
     win32::run_win32_crt(&mut t);
     run_init(&mut t);
-    run_js_engine(&mut t);
+    if cfg.quick {
+        t.skip("js", "reason=smoke_quick");
+    } else {
+        run_js_engine(&mut t);
+    }
     text_render::run_text_render(&mut t);
     ui_widgets::run_ui_widgets(&mut t);
     gui_app::run_gui_app(&mut t);

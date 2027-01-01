@@ -33,3 +33,11 @@ panic = "abort"
 panic = "abort"
 lto = true
 codegen-units = 1
+
+# Local-iteration profile (`scripts/build_iso.py --fast`): same panic/opt settings
+# but thin LTO + parallel codegen so kernel relinks take seconds instead of a
+# minute. The normal `release` profile above is what CI and release builds use.
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
