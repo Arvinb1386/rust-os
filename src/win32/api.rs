@@ -44,6 +44,10 @@ pub(crate) const OLE32_BASE: u64 = 0x0000_7FFE_0006_0000;
 pub(crate) const OLEAUT32_BASE: u64 = 0x0000_7FFE_0007_0000;
 pub(crate) const COMCTL32_BASE: u64 = 0x0000_7FFE_0008_0000;
 pub(crate) const SHELL32_BASE: u64 = 0x0000_7FFE_0009_0000;
+pub(crate) const BCRYPT_BASE: u64 = 0x0000_7FFE_000A_0000;
+pub(crate) const BCRYPT_PRIMITIVES_BASE: u64 = 0x0000_7FFE_000B_0000;
+pub(crate) const CRYPT32_BASE: u64 = 0x0000_7FFE_000C_0000;
+pub(crate) const WINHTTP_BASE: u64 = 0x0000_7FFE_000D_0000;
 
 const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
 const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
@@ -394,6 +398,20 @@ fn module_handle_for(name: &str) -> u64 {
     if is_shell32(name) {
         return SHELL32_BASE;
     }
+    if name.eq_ignore_ascii_case("bcrypt.dll") || name.eq_ignore_ascii_case("bcrypt") {
+        return BCRYPT_BASE;
+    }
+    if name.eq_ignore_ascii_case("bcryptprimitives.dll")
+        || name.eq_ignore_ascii_case("bcryptprimitives")
+    {
+        return BCRYPT_PRIMITIVES_BASE;
+    }
+    if name.eq_ignore_ascii_case("crypt32.dll") || name.eq_ignore_ascii_case("crypt32") {
+        return CRYPT32_BASE;
+    }
+    if name.eq_ignore_ascii_case("winhttp.dll") || name.eq_ignore_ascii_case("winhttp") {
+        return WINHTTP_BASE;
+    }
     if let Some(path) = rd_cstr(peb_u64(crate::win_abi::PEB_OFF_MODULE_PATH_A), 512) {
         if let Ok(path) = core::str::from_utf8(&path) {
             if path.eq_ignore_ascii_case(name) {
@@ -595,6 +613,12 @@ fn dispatch_sleep(ms: u64) {
 /// Implements one `kernel32.dll` call. Arguments arrive in Microsoft x64 order:
 /// `rcx` (saved in `r10`), `rdx`, `r8`, `r9`.
 pub fn dispatch(stub_id: u32, frame: &mut InterruptFrame) -> Win32Action {
+    if stub_id >= crate::win32::winhttp::WINHTTP_ID_BASE {
+        return crate::win32::winhttp::dispatch(stub_id, frame);
+    }
+    if stub_id >= crate::win32::crypto::CRYPTO_ID_BASE {
+        return crate::win32::crypto::dispatch(stub_id, frame);
+    }
     if stub_id >= crate::win32::com::COM_ID_BASE {
         return crate::win32::com::dispatch(stub_id, frame);
     }

@@ -509,6 +509,7 @@ name = "kernel"
 version = "0.42.0"
 dependencies = [
  "acpi",
+ "aes",
  "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.4.4",

@@ -823,6 +823,8 @@ pub fn spawn_thread(
             win_handles: [const { None }; crate::win32::fs::MAX_WIN_HANDLES],
             win_cwd: String::from("C:\\"),
             wsa: crate::win32::winsock::WsaState::new(),
+            crypto: crate::win32::crypto::CryptoState::new(),
+            winhttp: crate::win32::winhttp::WinHttpState::new(),
         });
         if let Some(l) = s.tasks[leader_slot].as_mut() {
             l.thread_arena = new_arena;

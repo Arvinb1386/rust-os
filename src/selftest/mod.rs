@@ -57,6 +57,9 @@ pub struct SmokeConfig {
     pub js_url: Option<String>,
     /// Optional URL fetched by the ring-3 /bin/wget tool (smoke_net=<url>).
     pub net_url: Option<String>,
+    /// Optional URL for the Win32 crypto/HTTP exe (smoke_crypto=<url>); falls
+    /// back to `net_url`. `https://` exercises the WinHTTP TLS path.
+    pub crypto_url: Option<String>,
     /// Optional fixed fuzz seed (smoke_seed=<decimal|0xhex>); random when absent.
     pub fuzz_seed: Option<u64>,
     /// Local quick mode (smoke_quick=1): skip the slow fuzz and JS-engine checks.
@@ -96,6 +99,9 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
     let net_url = cmdline_value(cmdline, "smoke_net")
         .filter(|u| !u.is_empty())
         .map(String::from);
+    let crypto_url = cmdline_value(cmdline, "smoke_crypto")
+        .filter(|u| !u.is_empty())
+        .map(String::from);
     let fuzz_seed = cmdline_value(cmdline, "smoke_seed").and_then(parse_fuzz_seed);
     let quick = cmdline_value(cmdline, "smoke_quick").is_some_and(|v| v == "1" || v == "true");
     Some(SmokeConfig {
@@ -104,6 +110,7 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
         browser_url,
         js_url,
         net_url,
+        crypto_url,
         fuzz_seed,
         quick,
     })
@@ -2152,9 +2159,11 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
         if let Some(url) = &cfg.net_url {
             run_socket_r3(&mut t, url);
             win32::run_win32_winsock(&mut t, url);
+            win32::run_win32_crypto(&mut t, cfg.crypto_url.as_deref().unwrap_or(url));
         } else {
             t.skip("socket", "reason=no-smoke_net");
             t.skip("win32_winsock", "reason=no-smoke_net");
+            t.skip("win32_crypto", "reason=no-smoke_net");
         }
         run_update(&mut t, &cfg.manifest_url, ramfs);
         if let Some(url) = &cfg.browser_url {
@@ -2167,6 +2176,7 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
         t.fail("ping", "error=skipped (no DHCP lease)");
         t.fail("update_check", "error=skipped (no DHCP lease)");
         t.fail("win32_winsock", "error=skipped (no DHCP lease)");
+        t.fail("win32_crypto", "error=skipped (no DHCP lease)");
         if cfg.browser_url.is_some() {
             t.fail("browser", "error=skipped (no DHCP lease)");
         }

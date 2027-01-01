@@ -347,6 +347,10 @@ const _: () = assert!(crate::win32::com::OLE32_STUBS.len() <= STUB_SLOTS_PER_PAG
 const _: () = assert!(crate::win32::com::OLEAUT32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::com::COMCTL32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 const _: () = assert!(crate::win32::com::SHELL32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::crypto::BCRYPT_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::crypto::BCRYPT_PRIMITIVES_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::crypto::CRYPT32_STUBS.len() <= STUB_SLOTS_PER_PAGE);
+const _: () = assert!(crate::win32::winhttp::WINHTTP_STUBS.len() <= STUB_SLOTS_PER_PAGE);
 
 /// User address of the thread-return trampoline (see `THREAD_RETURN_TRAMPOLINE`).
 pub fn thread_return_trampoline() -> u64 {
@@ -380,6 +384,14 @@ pub const OLEAUT32_STUB_BASE: u64 = WIN32_STUB_BASE + 0x9000;
 pub const COMCTL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xA000;
 /// Base of the `shell32.dll` shell stub page.
 pub const SHELL32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xB000;
+/// Base of the `bcrypt.dll` CNG stub page.
+pub const BCRYPT_STUB_BASE: u64 = WIN32_STUB_BASE + 0xC000;
+/// Base of the `bcryptprimitives.dll` stub page.
+pub const BCRYPT_PRIMITIVES_STUB_BASE: u64 = WIN32_STUB_BASE + 0xD000;
+/// Base of the `crypt32.dll` stub page.
+pub const CRYPT32_STUB_BASE: u64 = WIN32_STUB_BASE + 0xE000;
+/// Base of the `winhttp.dll` stub page.
+pub const WINHTTP_STUB_BASE: u64 = WIN32_STUB_BASE + 0xF000;
 
 /// User address of the CRT callback-return trampoline (see `CALLBACK_RET_TRAMPOLINE`).
 pub fn callback_ret_trampoline() -> u64 {
@@ -426,6 +438,10 @@ pub fn lookup(dll: &str, name: &str) -> Option<u64> {
         .or_else(|| lookup_in(crate::win32::com::OLEAUT32_STUBS, OLEAUT32_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::com::COMCTL32_STUBS, COMCTL32_STUB_BASE, dll, name))
         .or_else(|| lookup_in(crate::win32::com::SHELL32_STUBS, SHELL32_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::crypto::BCRYPT_STUBS, BCRYPT_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::crypto::BCRYPT_PRIMITIVES_STUBS, BCRYPT_PRIMITIVES_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::crypto::CRYPT32_STUBS, CRYPT32_STUB_BASE, dll, name))
+        .or_else(|| lookup_in(crate::win32::winhttp::WINHTTP_STUBS, WINHTTP_STUB_BASE, dll, name))
 }
 
 /// Looks up a function by name across every stub table (`GetProcAddress` fallback).
@@ -441,6 +457,10 @@ pub fn lookup_name(name: &str) -> Option<u64> {
         "oleaut32.dll",
         "comctl32.dll",
         "shell32.dll",
+        "bcrypt.dll",
+        "bcryptprimitives.dll",
+        "crypt32.dll",
+        "winhttp.dll",
     ]
     .into_iter()
     .find_map(|dll| lookup(dll, name))

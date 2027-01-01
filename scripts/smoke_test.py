@@ -44,7 +44,7 @@ def kernel_elf(profile: str) -> Path:
 
 # Ring-3 programs installed on the smoke disk (/bin/*) and the text file read by
 # the shell checks (src/selftest.rs, `run_shell`).
-USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe", "pehttp.exe", "pecom.exe"]
+USER_BINS = ["sh", "hello", "echo", "cat", "ls", "crash", "init", "svc", "idle", "wget", "beep", "reg", "sandbox", "touch", "vault", "sysfuzz", "guihello", "pehello.exe", "regtest.exe", "pefile.exe", "pegui.exe", "dlltest.exe", "pethreads.exe", "pecrt.exe", "pehttp.exe", "pecom.exe", "pecrypto.exe"]
 SMOKE_DLLS = ["hello.dll"]
 SMOKE_DISK_MIB = 64
 SMOKE_PART_START = 2048  # LBA, 1 MiB
@@ -547,6 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="firmware mode (default: uefi); 'both' runs uefi and bios in parallel")
     ap.add_argument("--nic", choices=sorted(NIC_DEVICES), default="e1000", help="emulated NIC (default: e1000)")
     ap.add_argument("--manifest-url", default=None, help="test this manifest URL instead of the local offline update server")
+    ap.add_argument("--crypto-url", default=None, help="URL for the Win32 crypto/HTTP exe instead of the local smoke_net URL (https:// exercises WinHTTP TLS)")
     ap.add_argument("--browser-url", default=None, help="also fetch and parse this URL with the browser engine (smoke_browser=)")
     ap.add_argument("--js-test", action="store_true", help="also run the browser JavaScript page check against the local server (smoke_js=)")
     ap.add_argument("--timeout", type=int, default=None, help="seconds to wait for the VM to power off (default: 240, 120 with --quick)")
@@ -633,6 +634,8 @@ def main() -> int:
         smoke_cmdline = f"smoke=1 smoke_manifest={manifest_url} smoke_seed={fuzz_seed}"
         if expect_download:
             smoke_cmdline += f" smoke_net=http://10.0.2.2:{port}/net.txt"
+        if args.crypto_url:
+            smoke_cmdline += f" smoke_crypto={args.crypto_url}"
         if args.browser_url:
             smoke_cmdline += f" smoke_browser={args.browser_url}"
         if args.js_test:

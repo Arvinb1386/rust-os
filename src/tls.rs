@@ -296,6 +296,222 @@ impl TlsSession {
     }
 }
 
+/// A bidirectional non-blocking TLS client stream (no fixed request) used by the
+/// userland WinHTTP shim: the caller pumps TCP bytes in with `feed`, drains
+/// `take_outgoing` ciphertext back to the socket, queues application bytes with
+/// `queue_plaintext`, and collects decrypted bytes with `take_plaintext`.
+pub struct TlsChannel {
+    conn: UnbufferedClientConnection,
+    incoming: Vec<u8>,
+    outgoing: Vec<u8>,
+    plaintext: Vec<u8>,
+    to_send: Vec<u8>,
+    handshake_done: bool,
+    peer_closed: bool,
+    closed: bool,
+    close_queued: bool,
+    overflowed: bool,
+}
+
+impl TlsChannel {
+    pub fn new(host: &str) -> Result<Self, String> {
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| format!("Invalid TLS host: {}", host))?;
+        let conn = UnbufferedClientConnection::new(client_config(), server_name)
+            .map_err(|e| format!("TLS init error: {:?}", e))?;
+        Ok(Self {
+            conn,
+            incoming: Vec::with_capacity(16 * 1024),
+            outgoing: Vec::with_capacity(4 * 1024),
+            plaintext: Vec::with_capacity(8 * 1024),
+            to_send: Vec::new(),
+            handshake_done: false,
+            peer_closed: false,
+            closed: false,
+            close_queued: false,
+            overflowed: false,
+        })
+    }
+
+    pub fn feed(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.incoming.len() + data.len() > MAX_INCOMING_TLS {
+            self.overflowed = true;
+            return;
+        }
+        self.incoming.extend_from_slice(data);
+    }
+
+    pub fn take_outgoing(&mut self) -> Vec<u8> {
+        if self.outgoing.is_empty() {
+            Vec::new()
+        } else {
+            core::mem::take(&mut self.outgoing)
+        }
+    }
+
+    pub fn queue_plaintext(&mut self, data: &[u8]) {
+        self.to_send.extend_from_slice(data);
+    }
+
+    pub fn take_plaintext(&mut self) -> Vec<u8> {
+        if self.plaintext.is_empty() {
+            Vec::new()
+        } else {
+            core::mem::take(&mut self.plaintext)
+        }
+    }
+
+    pub fn has_plaintext(&self) -> bool {
+        !self.plaintext.is_empty()
+    }
+
+    pub fn handshake_done(&self) -> bool {
+        self.handshake_done
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.peer_closed || self.closed
+    }
+
+    /// True once the control bytes produced by `queue_plaintext` have all been
+    /// handed to the record layer (the encrypted records are in `outgoing`).
+    pub fn pending_plaintext(&self) -> bool {
+        !self.to_send.is_empty()
+    }
+
+    /// Advances the TLS state machine. Encrypted bytes accumulate in `outgoing`
+    /// and decrypted bytes in `plaintext`; call `take_outgoing`/`take_plaintext`.
+    pub fn step(&mut self) -> Result<TlsStep, String> {
+        if self.overflowed {
+            return Err(String::from("TLS: receive buffer overflow (network data too fast)"));
+        }
+        if self.plaintext.len() > MAX_PLAINTEXT {
+            return Err(String::from("TLS response exceeds 16 MiB"));
+        }
+        for _ in 0..16 {
+            let UnbufferedStatus { discard, state } =
+                self.conn.process_tls_records(&mut self.incoming);
+            let mut need_more = false;
+            let mut finished = false;
+            let mut err_msg: Option<String> = None;
+            match state {
+                Ok(ConnectionState::EncodeTlsData(mut enc)) => {
+                    let mut buf = vec![0u8; 4096];
+                    match enc.encode(&mut buf) {
+                        Ok(n) => self.outgoing.extend_from_slice(&buf[..n]),
+                        Err(EncodeError::InsufficientSize(req)) => {
+                            let mut big = vec![0u8; req.required_size.max(4096)];
+                            match enc.encode(&mut big) {
+                                Ok(n) => self.outgoing.extend_from_slice(&big[..n]),
+                                Err(e) => err_msg = Some(format!("TLS encode error: {:?}", e)),
+                            }
+                        }
+                        Err(e) => err_msg = Some(format!("TLS encode error: {:?}", e)),
+                    }
+                }
+                Ok(ConnectionState::TransmitTlsData(tx)) => {
+                    tx.done();
+                }
+                Ok(ConnectionState::BlockedHandshake) => {
+                    need_more = true;
+                }
+                Ok(ConnectionState::WriteTraffic(mut wt)) => {
+                    self.handshake_done = true;
+                    if !self.to_send.is_empty() {
+                        let chunk_len = self.to_send.len().min(16384);
+                        let chunk: Vec<u8> = self.to_send[..chunk_len].to_vec();
+                        let mut buf = vec![0u8; chunk_len + 256];
+                        match wt.encrypt(&chunk, &mut buf) {
+                            Ok(n) => {
+                                self.outgoing.extend_from_slice(&buf[..n]);
+                                self.to_send.drain(..chunk_len);
+                            }
+                            Err(EncryptError::InsufficientSize(req)) => {
+                                let mut big = vec![0u8; req.required_size.max(chunk_len + 512)];
+                                match wt.encrypt(&chunk, &mut big) {
+                                    Ok(n) => {
+                                        self.outgoing.extend_from_slice(&big[..n]);
+                                        self.to_send.drain(..chunk_len);
+                                    }
+                                    Err(e) => err_msg = Some(format!("TLS encrypt error: {:?}", e)),
+                                }
+                            }
+                            Err(e) => err_msg = Some(format!("TLS encrypt error: {:?}", e)),
+                        }
+                    } else if self.peer_closed && !self.close_queued {
+                        let mut buf = [0u8; 128];
+                        if let Ok(n) = wt.queue_close_notify(&mut buf) {
+                            self.outgoing.extend_from_slice(&buf[..n]);
+                        }
+                        self.close_queued = true;
+                        need_more = true;
+                    } else {
+                        need_more = true;
+                    }
+                }
+                Ok(ConnectionState::ReadTraffic(mut rt)) => {
+                    self.handshake_done = true;
+                    let mut got = false;
+                    while let Some(rec) = rt.next_record() {
+                        match rec {
+                            Ok(app) => {
+                                if self.plaintext.len() + app.payload.len() > MAX_PLAINTEXT {
+                                    err_msg = Some(String::from("HTTPS response exceeds 16 MiB"));
+                                    break;
+                                }
+                                self.plaintext.extend_from_slice(app.payload);
+                                got = true;
+                            }
+                            Err(e) => {
+                                err_msg = Some(short_tls_error(&e));
+                                break;
+                            }
+                        }
+                    }
+                    if !got {
+                        need_more = true;
+                    }
+                }
+                Ok(ConnectionState::ReadEarlyData(_)) => {
+                    need_more = true;
+                }
+                Ok(ConnectionState::PeerClosed) => {
+                    self.peer_closed = true;
+                    finished = true;
+                }
+                Ok(ConnectionState::Closed) => {
+                    self.closed = true;
+                    finished = true;
+                }
+                Ok(_) => {
+                    need_more = true;
+                }
+                Err(e) => {
+                    err_msg = Some(short_tls_error(&e));
+                }
+            }
+
+            if discard > 0 {
+                let d = discard.min(self.incoming.len());
+                self.incoming.drain(..d);
+            }
+            if let Some(msg) = err_msg {
+                return Err(msg);
+            }
+            if finished {
+                return Ok(TlsStep::Done);
+            }
+            if need_more {
+                break;
+            }
+        }
+        Ok(TlsStep::Pending("tls"))
+    }
+}
+
 fn short_tls_error(err: &rustls::Error) -> String {
     let s = format!("{}", err);
     // Truncate on a character boundary so multi-byte UTF-8 text can never panic.

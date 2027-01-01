@@ -8,6 +8,7 @@
 pub mod api;
 pub mod com;
 pub mod crt;
+pub mod crypto;
 pub mod dll;
 pub mod fs;
 pub mod gui;
@@ -15,6 +16,7 @@ pub mod registry;
 pub mod seh;
 pub mod stubs;
 pub mod thread;
+pub mod winhttp;
 pub mod winsock;
 
 use alloc::string::String;
@@ -126,6 +128,10 @@ pub fn map_stub_page(space: &AddressSpace) -> Result<u64, &'static str> {
     map_stub_table(space, stubs::OLEAUT32_STUB_BASE, com::OLEAUT32_STUBS)?;
     map_stub_table(space, stubs::COMCTL32_STUB_BASE, com::COMCTL32_STUBS)?;
     map_stub_table(space, stubs::SHELL32_STUB_BASE, com::SHELL32_STUBS)?;
+    map_stub_table(space, stubs::BCRYPT_STUB_BASE, crypto::BCRYPT_STUBS)?;
+    map_stub_table(space, stubs::BCRYPT_PRIMITIVES_STUB_BASE, crypto::BCRYPT_PRIMITIVES_STUBS)?;
+    map_stub_table(space, stubs::CRYPT32_STUB_BASE, crypto::CRYPT32_STUBS)?;
+    map_stub_table(space, stubs::WINHTTP_STUB_BASE, winhttp::WINHTTP_STUBS)?;
     Ok(WIN32_STUB_BASE)
 }
 

@@ -1004,3 +1004,114 @@ fn win32_winsock_checks(url: &str) -> Result<String, String> {
         text.len()
     ))
 }
+
+/// Spawns the real PE32+ crypto/HTTP payload (`/bin/pecrypto.exe`), which links
+/// against `bcrypt.dll`, `bcryptprimitives.dll`, `crypt32.dll` and
+/// `winhttp.dll`: BCryptGenRandom, SHA-256/SHA-1 digests, AES-256-CBC round
+/// trip, base64/hex, crypt32 cert store, CryptProtectData/UnprotectData and a
+/// WinHTTP GET to the local update server (plain HTTP) that must return
+/// `SOCKET-OK`. Verifies output, exit code and frame cleanup.
+pub(super) fn run_win32_crypto(t: &mut Tally, url: &str) {
+    match win32_crypto_checks(url) {
+        Ok(detail) => t.pass("win32_crypto", &detail),
+        Err(detail) if detail == "skip:no-boot-volume" => {
+            t.skip("win32_crypto", "reason=no-boot-volume");
+        }
+        Err(detail) => {
+            task::kill_all();
+            let _ = task::reap_finished();
+            t.fail("win32_crypto", &one_line(&detail));
+        }
+    }
+}
+
+fn parse_net_url(url: &str) -> Option<(String, u16, String, bool)> {
+    let (rest, scheme, default_port) = if let Some(r) = url.strip_prefix("http://") {
+        (r, "http", 80u16)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        (r, "https", 443u16)
+    } else {
+        return None;
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (String::from(h), p.parse::<u16>().ok()?),
+        None => (String::from(hostport), default_port),
+    };
+    Some((host, port, String::from(path), scheme == "https"))
+}
+
+fn win32_crypto_checks(url: &str) -> Result<String, String> {
+    if !program::has_boot_volume() {
+        return Err(String::from("skip:no-boot-volume"));
+    }
+    let Some((host, port, path, secure)) = parse_net_url(url) else {
+        return Err(format!("reason=crypto-bad-url url={}", one_line(url)));
+    };
+    let port_s = format!("{}", port);
+    let scheme_arg = if secure { "https" } else { "plain" };
+    let used_before = memory::stats().used_frames;
+    task::clear_output();
+    program::spawn_path_named(
+        "pecrypto",
+        "/bin/pecrypto.exe",
+        &["pecrypto.exe", &host, &port_s, &path, scheme_arg],
+        None,
+    )
+    .map_err(|e| format!("reason=spawn error={}", e))?;
+    let summaries = super::wait_all_tasks(TIMER_HZ * 40)?;
+    let out = task::output_copy();
+    let text: String = core::str::from_utf8(&out)
+        .map_err(|_| String::from("reason=win32_crypto-output-not-utf8"))?
+        .into();
+    let code = summaries
+        .iter()
+        .find(|s| s.name == "pecrypto")
+        .map(|s| s.exit_code)
+        .unwrap_or(-1);
+    if !text.contains("CRYPTO:OK") {
+        return Err(format!(
+            "reason=win32_crypto-output-missing code={} output={}",
+            code,
+            one_line(&text)
+        ));
+    }
+    let Some(s) = summaries.iter().find(|s| s.name == "pecrypto") else {
+        return Err(format!(
+            "reason=win32_crypto-no-summary reaped={} output={}",
+            summaries.len(),
+            one_line(&text)
+        ));
+    };
+    if let Some(v) = s.fault {
+        return Err(format!(
+            "reason=win32_crypto-fault vector={} output={}",
+            v,
+            one_line(&text)
+        ));
+    }
+    if s.exit_code != 0 {
+        return Err(format!(
+            "reason=win32_crypto-exit code={} output={}",
+            s.exit_code,
+            one_line(&text)
+        ));
+    }
+    if task::alive() != 0 {
+        return Err(format!("reason=win32_crypto-not-reaped alive={}", task::alive()));
+    }
+    let used_after = memory::stats().used_frames;
+    if used_after != used_before {
+        return Err(format!(
+            "reason=win32_crypto-leak used={} expected={}",
+            used_after, used_before
+        ));
+    }
+    Ok(format!(
+        "exe=/bin/pecrypto.exe exit=0 bytes={} marker=CRYPTO:OK leak=0",
+        text.len()
+    ))
+}

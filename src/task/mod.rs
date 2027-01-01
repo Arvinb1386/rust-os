@@ -42,7 +42,10 @@ pub use win_sync::*;
 
 use crate::vmm::{self, AddressSpace, VmmError};
 
-pub const KSTACK_SIZE: usize = 16 * 1024;
+/// Kernel stack per task. 64 KiB (rather than 16) leaves room for the rustls
+/// handshake + webpki certificate validation that runs inside the syscall path
+/// when a Win32 process does an HTTPS request through `winhttp.dll`.
+pub const KSTACK_SIZE: usize = 64 * 1024;
 pub const MAX_TASKS: usize = 16;
 pub const USER_STACK_PAGES: usize = 16;
 /// Top of the per-process thread stack arena (grows downward); sits between the
@@ -194,6 +197,10 @@ struct Task {
     pub(crate) win_cwd: String,
     /// WinSock state (last error, WSAStartup refcount, scratch page VA).
     pub(crate) wsa: crate::win32::winsock::WsaState,
+    /// CNG / crypt32 object tables and scratch page.
+    pub(crate) crypto: crate::win32::crypto::CryptoState,
+    /// WinHTTP sessions, connections and requests.
+    pub(crate) winhttp: crate::win32::winhttp::WinHttpState,
 }
 
 unsafe impl Send for Task {}
@@ -580,6 +587,8 @@ pub fn spawn_image_caps(
             win_handles: [const { None }; crate::win32::fs::MAX_WIN_HANDLES],
             win_cwd: String::from("C:\\"),
             wsa: crate::win32::winsock::WsaState::new(),
+            crypto: crate::win32::crypto::CryptoState::new(),
+            winhttp: crate::win32::winhttp::WinHttpState::new(),
         });
         s.active = true;
         Ok(id)
@@ -673,6 +682,8 @@ pub fn exec_current_caps(
             }
             t.win_cwd = String::from("C:\\");
             t.wsa = crate::win32::winsock::WsaState::new();
+            t.crypto = crate::win32::crypto::CryptoState::new();
+            t.winhttp = crate::win32::winhttp::WinHttpState::new();
             if teb_addr != 0 {
                 crate::win_abi::set_teb_pid(&space, t.id as u64);
             }
@@ -1290,6 +1301,40 @@ pub(crate) fn with_current_win_handles<R>(
             .unwrap_or(i);
         let t = s.tasks[slot].as_mut()?;
         Some(f(&mut t.win_handles))
+    })
+}
+
+/// Runs `f` over the calling process's CNG / crypt32 state (stored on the leader).
+pub(crate) fn with_current_crypto<R>(
+    f: impl FnOnce(&mut crate::win32::crypto::CryptoState) -> R,
+) -> Option<R> {
+    SCHED.with(|s| {
+        let i = s.current?;
+        let tgid = s.tasks[i].as_ref()?.tgid;
+        let slot = s
+            .tasks
+            .iter()
+            .position(|t| matches!(t, Some(t) if t.id == tgid && !t.is_thread))
+            .unwrap_or(i);
+        let t = s.tasks[slot].as_mut()?;
+        Some(f(&mut t.crypto))
+    })
+}
+
+/// Runs `f` over the calling process's WinHTTP state (stored on the leader).
+pub(crate) fn with_current_winhttp<R>(
+    f: impl FnOnce(&mut crate::win32::winhttp::WinHttpState) -> R,
+) -> Option<R> {
+    SCHED.with(|s| {
+        let i = s.current?;
+        let tgid = s.tasks[i].as_ref()?.tgid;
+        let slot = s
+            .tasks
+            .iter()
+            .position(|t| matches!(t, Some(t) if t.id == tgid && !t.is_thread))
+            .unwrap_or(i);
+        let t = s.tasks[slot].as_mut()?;
+        Some(f(&mut t.winhttp))
     })
 }
 

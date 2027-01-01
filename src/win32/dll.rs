@@ -37,8 +37,9 @@ pub const MAX_LOADED_DLLS: usize = 64;
 const MAX_FORWARD_DEPTH: u8 = 8;
 
 use super::api::{
-    ADVAPI32_BASE, COMCTL32_BASE, GDI32_BASE, KERNEL32_BASE, MSVCRT_BASE, OLE32_BASE, OLEAUT32_BASE,
-    SHELL32_BASE, USER32_BASE, WS2_32_BASE,
+    ADVAPI32_BASE, BCRYPT_BASE, BCRYPT_PRIMITIVES_BASE, COMCTL32_BASE, CRYPT32_BASE, GDI32_BASE,
+    KERNEL32_BASE, MSVCRT_BASE, OLE32_BASE, OLEAUT32_BASE, SHELL32_BASE, USER32_BASE, WINHTTP_BASE,
+    WS2_32_BASE,
 };
 
 #[derive(Clone, Debug)]
@@ -92,6 +93,10 @@ pub fn builtin_base(name: &str) -> Option<u64> {
         "oleaut32.dll" => Some(OLEAUT32_BASE),
         "comctl32.dll" => Some(COMCTL32_BASE),
         "shell32.dll" => Some(SHELL32_BASE),
+        "bcrypt.dll" => Some(BCRYPT_BASE),
+        "bcryptprimitives.dll" => Some(BCRYPT_PRIMITIVES_BASE),
+        "crypt32.dll" => Some(CRYPT32_BASE),
+        "winhttp.dll" => Some(WINHTTP_BASE),
         _ => None,
     }
 }
@@ -109,6 +114,10 @@ pub fn builtin_name(base: u64) -> Option<&'static str> {
         OLEAUT32_BASE => Some("oleaut32.dll"),
         COMCTL32_BASE => Some("comctl32.dll"),
         SHELL32_BASE => Some("shell32.dll"),
+        BCRYPT_BASE => Some("bcrypt.dll"),
+        BCRYPT_PRIMITIVES_BASE => Some("bcryptprimitives.dll"),
+        CRYPT32_BASE => Some("crypt32.dll"),
+        WINHTTP_BASE => Some("winhttp.dll"),
         _ => None,
     }
 }
