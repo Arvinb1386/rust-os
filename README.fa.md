@@ -144,6 +144,22 @@ python scripts/smoke_test.py --mode uefi --skip-build --quick   # تست‌ها�
 
 روی این دستگاه TCG و WHPX تقریباً هم‌سرعت‌اند، بنابراین سوییچ شتاب‌دهنده وقتی به‌کار می‌آید که شبیه‌سازی TCG گلوگاه باشد (میزبان کندتر یا بار سنگین‌تر مهمان)؛ حالت `--quick` حدود ۰٫۲ ثانیه از زمان مهمان را کم می‌کند و در TCG بیشتر.
 
+#### تست‌های انتخابی و `scripts/dev.py`
+
+گزینهٔ `scripts/smoke_test.py --only a,b` توکن `smoke_only=a,b` را روی cmdline کرنل می‌گذارد: خودآزمای درون‌کرنل فقط همان تست‌ها را اجرا می‌کند، بقیه `SMOKE: <name> SKIP reason=smoke_only` چاپ می‌کنند و اسکریپت فقط نشانگرهای انتخاب‌شده را بررسی می‌کند (خط `SMOKE: DONE pass=N fail=M` هم چاپ می‌شود). پیشوند `!` تست را حذف می‌کند؛ `--only '!slow'` همه‌چیز جز `fuzz`، `js` و تست‌های شبکه (گروه `net`) را اجرا می‌کند و `--only-notepadpp` همان `--only notepadpp` است. اجرای بدون `--only` تغییری نمی‌کند (`SMOKE: DONE pass=43 fail=0`).
+
+`scripts/dev.py` کل حلقهٔ محلی را می‌پیچد (فقط کتابخانهٔ استاندارد، هر مرحله را چاپ می‌کند و در اولین خطا با کد غیرصفر خارج می‌شود):
+
+```bash
+python scripts/dev.py check                     # cargo check کرنل و userland (ابزار gnu) سپس build_iso.py --fast
+python scripts/dev.py build                     # build_iso.py --fast
+python scripts/dev.py test --only win32_gui     # smoke_test.py --mode both --skip-build --only win32_gui
+python scripts/dev.py all                       # check -> build -> test
+python scripts/dev.py pycheck                   # py_compile همهٔ scripts/*.py
+```
+
+`test` و `all` همهٔ آرگومان‌های اضافه را به `scripts/smoke_test.py` می‌فرستند (`--only`، `--quick`، `--fast`، `--js-test` و ...).
+
 ### مدیر حافظهٔ مجازی (VMM)
 
 ماژول `src/vmm.rs` پایهٔ صفحه‌بندی برای پردازه‌های کاربر را فراهم می‌کند:

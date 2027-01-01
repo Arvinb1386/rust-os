@@ -8,6 +8,7 @@
 //!   smoke=1                enable the smoke test
 //!   smoke_manifest=<url>   manifest URL (default: `updater::DEFAULT_MANIFEST_URL`)
 //!   smoke_ping=<a.b.c.d>   optional ping target (default: DHCP gateway)
+//!   smoke_only=<a,b|!slow> run only the named checks (`!name` excludes; groups `net`, `slow`)
 //!
 //! Every result is printed to COM1 as a single line starting with `SMOKE:`,
 //! followed by `SMOKE: DONE pass=N fail=M` and an ACPI power-off so QEMU exits.
@@ -67,9 +68,88 @@ pub struct SmokeConfig {
     pub fuzz_seed: Option<u64>,
     /// Local quick mode (smoke_quick=1): skip the slow fuzz and JS-engine checks.
     pub quick: bool,
-    /// Run only one named check (smoke_only=notepadpp), used by the local app
-    /// compatibility loop.
-    pub only: Option<String>,
+    /// Selective checks (`smoke_only=a,b` / `smoke_only=!slow`), used by the
+    /// local dev loop to run one check (or everything but a group) in the guest.
+    pub only: Option<OnlyFilter>,
+}
+
+/// Every check the self-test can run, i.e. everything that shows up as a
+/// `SMOKE: <name> PASS/FAIL/SKIP` marker (scripts/smoke_test.py mirrors this).
+pub const CHECK_NAMES: &[&str] = &[
+    "vmm", "mem_stress", "sync_smp", "ipc_sec", "audio", "storage", "xhci", "power", "pe",
+    "win_abi", "win32", "registry", "vault", "task", "signing", "shell", "sandbox", "fuzz",
+    "aslr", "wx", "cpu", "exe", "win32_fs", "win32_dll", "win32_threads", "win32_seh",
+    "win32_crt", "win32_com", "init", "js", "text_render", "ui_widgets", "gui_app",
+    "win32_gui", "win32_uictl", "notepadpp", "dhcp", "ping", "socket", "win32_winsock",
+    "win32_crypto", "update_check", "update_download", "browser", "js_net",
+];
+
+/// Checks that need the NIC and the local test server (one shared DHCP lease).
+const NET_CHECKS: &[&str] = &[
+    "dhcp", "ping", "socket", "win32_winsock", "win32_crypto", "update_check",
+    "update_download", "browser", "js_net",
+];
+
+/// Check selection parsed from `smoke_only=<spec>`: a comma-separated list of
+/// check names, each optionally prefixed with `!` to exclude it. Groups:
+/// `net` (the network checks) and `slow` (`fuzz`, `js` and `net`). With any
+/// positive name only those checks run; with only `!name` entries everything
+/// else runs.
+#[derive(Clone, Default)]
+pub struct OnlyFilter {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl OnlyFilter {
+    /// Nothing selected means "run everything".
+    fn active(&self) -> bool {
+        !self.include.is_empty() || !self.exclude.is_empty()
+    }
+
+    /// True when check `name` should run under this filter.
+    pub fn wants(&self, name: &str) -> bool {
+        if self.exclude.iter().any(|n| n == name) {
+            return false;
+        }
+        self.include.is_empty() || self.include.iter().any(|n| n == name)
+    }
+}
+
+fn add_unique(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|n| n == name) {
+        out.push(String::from(name));
+    }
+}
+
+/// Appends the check names behind a filter token (expanding `net` / `slow`).
+fn expand_check_token(token: &str, out: &mut Vec<String>) {
+    match token {
+        "net" => {
+            for name in NET_CHECKS {
+                add_unique(out, name);
+            }
+        }
+        "slow" => {
+            add_unique(out, "fuzz");
+            add_unique(out, "js");
+            for name in NET_CHECKS {
+                add_unique(out, name);
+            }
+        }
+        other => add_unique(out, other),
+    }
+}
+
+fn parse_only(value: &str) -> Option<OnlyFilter> {
+    let mut filter = OnlyFilter::default();
+    for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        match token.strip_prefix('!') {
+            Some(name) => expand_check_token(name, &mut filter.exclude),
+            None => expand_check_token(token, &mut filter.include),
+        }
+    }
+    filter.active().then_some(filter)
 }
 
 /// Extra seconds the Notepad++ check keeps the app alive (smoke_hold=<secs>),
@@ -121,9 +201,7 @@ pub fn parse_cmdline(cmdline: &str) -> Option<SmokeConfig> {
     if let Some(v) = cmdline_value(cmdline, "smoke_hold").and_then(|v| v.parse::<u32>().ok()) {
         HOLD_SECONDS.store(v.min(120), core::sync::atomic::Ordering::Relaxed);
     }
-    let only = cmdline_value(cmdline, "smoke_only")
-        .filter(|v| !v.is_empty())
-        .map(String::from);
+    let only = cmdline_value(cmdline, "smoke_only").and_then(parse_only);
     Some(SmokeConfig {
         manifest_url,
         ping_target,
@@ -151,6 +229,7 @@ fn marker(line: &str) {
 struct Tally {
     pass: u32,
     fail: u32,
+    only: OnlyFilter,
 }
 
 impl Tally {
@@ -167,6 +246,32 @@ impl Tally {
     fn skip(&self, name: &str, detail: &str) {
         marker(&format!("{} SKIP {}", name, detail));
     }
+
+    /// True when the `smoke_only=` filter selects check `name`.
+    fn wants(&self, name: &str) -> bool {
+        self.only.wants(name)
+    }
+
+    /// True when any of `names` is selected (network checks share one DHCP lease).
+    fn wants_any(&self, names: &[&str]) -> bool {
+        names.iter().any(|n| self.only.wants(n))
+    }
+
+    /// Marks check `name` as left out by the `smoke_only=` filter.
+    fn filtered(&self, name: &str) {
+        self.skip(name, "reason=smoke_only");
+    }
+}
+
+/// Runs `body` unless the `smoke_only=` filter leaves check `name` out.
+macro_rules! check {
+    ($t:expr, $name:literal, $body:expr) => {
+        if $t.wants($name) {
+            $body
+        } else {
+            $t.filtered($name);
+        }
+    };
 }
 
 /// Sleeps until the next timer tick (100 Hz) so jobs pace themselves without
@@ -1564,95 +1669,139 @@ pub fn run(cfg: &SmokeConfig, ramfs: &mut RamFs) -> ! {
         one_line(&cfg.manifest_url)
     ));
 
-    let mut t = Tally { pass: 0, fail: 0 };
-    if let Some(only) = cfg.only.as_deref() {
-        if only == "notepadpp" {
-            win32::run_win32_notepadpp(&mut t);
-            marker(&format!("DONE pass={} fail={}", t.pass, t.fail));
-            sysinfo::power_shutdown();
+    let only = cfg.only.clone().unwrap_or_default();
+    if only.active() {
+        marker(&format!(
+            "ONLY include=[{}] exclude=[{}]",
+            only.include.join(","),
+            only.exclude.join(",")
+        ));
+        for name in only.include.iter().chain(only.exclude.iter()) {
+            if !CHECK_NAMES.contains(&name.as_str()) {
+                marker(&format!("ONLY unknown-check={}", name));
+            }
         }
     }
+    let mut t = Tally { pass: 0, fail: 0, only };
     let fuzz_seed = cfg.fuzz_seed.unwrap_or_else(crate::rng::next_u64);
 
     // CPU-side checks first: they need no network and run before DHCP touches the NIC.
-    run_vmm(&mut t);
-    mem_stress::run_mem_stress(&mut t);
-    sync_smp::run_sync_smp(&mut t);
-    ipc_sec::run_ipc_sec(&mut t);
-    run_audio(&mut t);
-    storage::run_storage(&mut t);
-    run_xhci(&mut t);
-    run_power(&mut t);
-    pe::run_pe(&mut t);
-    win_abi::run_win_abi(&mut t);
-    win32::run_win32(&mut t);
-    registry::run_registry(&mut t);
-    vault::run_vault(&mut t);
-    run_task(&mut t);
-    signing::run_signing(&mut t);
-    run_shell(&mut t);
-    run_sandbox(&mut t);
+    check!(t, "vmm", run_vmm(&mut t));
+    check!(t, "mem_stress", mem_stress::run_mem_stress(&mut t));
+    check!(t, "sync_smp", sync_smp::run_sync_smp(&mut t));
+    check!(t, "ipc_sec", ipc_sec::run_ipc_sec(&mut t));
+    check!(t, "audio", run_audio(&mut t));
+    check!(t, "storage", storage::run_storage(&mut t));
+    check!(t, "xhci", run_xhci(&mut t));
+    check!(t, "power", run_power(&mut t));
+    check!(t, "pe", pe::run_pe(&mut t));
+    check!(t, "win_abi", win_abi::run_win_abi(&mut t));
+    check!(t, "win32", win32::run_win32(&mut t));
+    check!(t, "registry", registry::run_registry(&mut t));
+    check!(t, "vault", vault::run_vault(&mut t));
+    check!(t, "task", run_task(&mut t));
+    check!(t, "signing", signing::run_signing(&mut t));
+    check!(t, "shell", run_shell(&mut t));
+    check!(t, "sandbox", run_sandbox(&mut t));
     if cfg.quick {
         t.skip("fuzz", "reason=smoke_quick");
     } else {
-        fuzz::run_fuzz(&mut t, fuzz_seed);
+        check!(t, "fuzz", fuzz::run_fuzz(&mut t, fuzz_seed));
     }
-    run_aslr(&mut t);
-    run_wx(&mut t);
-    run_cpu(&mut t);
-    win32::run_exe(&mut t);
-    win32::run_win32_fs(&mut t);
-    win32::run_win32_dll(&mut t);
-    win32::run_win32_threads(&mut t);
-    win32::run_win32_seh(&mut t);
-    win32::run_win32_crt(&mut t);
-    win32::run_win32_com(&mut t);
-    run_init(&mut t);
+    check!(t, "aslr", run_aslr(&mut t));
+    check!(t, "wx", run_wx(&mut t));
+    check!(t, "cpu", run_cpu(&mut t));
+    check!(t, "exe", win32::run_exe(&mut t));
+    check!(t, "win32_fs", win32::run_win32_fs(&mut t));
+    check!(t, "win32_dll", win32::run_win32_dll(&mut t));
+    check!(t, "win32_threads", win32::run_win32_threads(&mut t));
+    check!(t, "win32_seh", win32::run_win32_seh(&mut t));
+    check!(t, "win32_crt", win32::run_win32_crt(&mut t));
+    check!(t, "win32_com", win32::run_win32_com(&mut t));
+    check!(t, "init", run_init(&mut t));
     if cfg.quick {
         t.skip("js", "reason=smoke_quick");
     } else {
-        run_js_engine(&mut t);
+        check!(t, "js", run_js_engine(&mut t));
     }
-    text_render::run_text_render(&mut t);
-    ui_widgets::run_ui_widgets(&mut t);
-    gui_app::run_gui_app(&mut t);
-    win32::run_win32_gui(&mut t);
-    win32::run_win32_uictl(&mut t);
-    win32::run_win32_notepadpp(&mut t);
+    check!(t, "text_render", text_render::run_text_render(&mut t));
+    check!(t, "ui_widgets", ui_widgets::run_ui_widgets(&mut t));
+    check!(t, "gui_app", gui_app::run_gui_app(&mut t));
+    check!(t, "win32_gui", win32::run_win32_gui(&mut t));
+    check!(t, "win32_uictl", win32::run_win32_uictl(&mut t));
+    check!(t, "notepadpp", win32::run_win32_notepadpp(&mut t));
 
-    if let Some(lease) = run_dhcp(&mut t) {
-        let target = cfg.ping_target.unwrap_or(lease.gateway);
-        if target == [0, 0, 0, 0] {
-            t.fail("ping", "error=no gateway in DHCP lease");
+    if t.wants_any(NET_CHECKS) {
+        let lease = if t.wants("dhcp") {
+            run_dhcp(&mut t)
         } else {
-            run_ping(&mut t, target);
-        }
-        if let Some(url) = &cfg.net_url {
-            run_socket_r3(&mut t, url);
-            win32::run_win32_winsock(&mut t, url);
-            win32::run_win32_crypto(&mut t, cfg.crypto_url.as_deref().unwrap_or(url));
+            t.filtered("dhcp");
+            None
+        };
+        if let Some(lease) = lease {
+            if t.wants("ping") {
+                let target = cfg.ping_target.unwrap_or(lease.gateway);
+                if target == [0, 0, 0, 0] {
+                    t.fail("ping", "error=no gateway in DHCP lease");
+                } else {
+                    run_ping(&mut t, target);
+                }
+            } else {
+                t.filtered("ping");
+            }
+            if let Some(url) = &cfg.net_url {
+                check!(t, "socket", run_socket_r3(&mut t, url));
+                check!(t, "win32_winsock", win32::run_win32_winsock(&mut t, url));
+                check!(t, "win32_crypto", win32::run_win32_crypto(&mut t, cfg.crypto_url.as_deref().unwrap_or(url)));
+            } else {
+                for name in ["socket", "win32_winsock", "win32_crypto"] {
+                    if t.wants(name) {
+                        t.skip(name, "reason=no-smoke_net");
+                    } else {
+                        t.filtered(name);
+                    }
+                }
+            }
+            if t.wants("update_check") || t.wants("update_download") {
+                run_update(&mut t, &cfg.manifest_url, ramfs);
+            } else {
+                t.filtered("update_check");
+                t.filtered("update_download");
+            }
+            if let Some(url) = &cfg.browser_url {
+                check!(t, "browser", run_browser(&mut t, url));
+            } else if !t.wants("browser") {
+                t.filtered("browser");
+            }
+            if let Some(url) = &cfg.js_url {
+                check!(t, "js_net", run_js_net(&mut t, url));
+            } else if !t.wants("js_net") {
+                t.filtered("js_net");
+            }
         } else {
-            t.skip("socket", "reason=no-smoke_net");
-            t.skip("win32_winsock", "reason=no-smoke_net");
-            t.skip("win32_crypto", "reason=no-smoke_net");
-        }
-        run_update(&mut t, &cfg.manifest_url, ramfs);
-        if let Some(url) = &cfg.browser_url {
-            run_browser(&mut t, url);
-        }
-        if let Some(url) = &cfg.js_url {
-            run_js_net(&mut t, url);
+            for name in ["ping", "update_check", "win32_winsock", "win32_crypto"] {
+                if t.wants(name) {
+                    t.fail(name, "error=skipped (no DHCP lease)");
+                } else {
+                    t.filtered(name);
+                }
+            }
+            for (name, requested) in [("browser", cfg.browser_url.is_some()), ("js_net", cfg.js_url.is_some())] {
+                if !t.wants(name) {
+                    t.filtered(name);
+                } else if requested {
+                    t.fail(name, "error=skipped (no DHCP lease)");
+                }
+            }
+            for name in ["socket", "update_download"] {
+                if !t.wants(name) {
+                    t.filtered(name);
+                }
+            }
         }
     } else {
-        t.fail("ping", "error=skipped (no DHCP lease)");
-        t.fail("update_check", "error=skipped (no DHCP lease)");
-        t.fail("win32_winsock", "error=skipped (no DHCP lease)");
-        t.fail("win32_crypto", "error=skipped (no DHCP lease)");
-        if cfg.browser_url.is_some() {
-            t.fail("browser", "error=skipped (no DHCP lease)");
-        }
-        if cfg.js_url.is_some() {
-            t.fail("js_net", "error=skipped (no DHCP lease)");
+        for name in NET_CHECKS {
+            t.filtered(name);
         }
     }
 

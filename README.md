@@ -249,6 +249,22 @@ Measured on the Windows dev box:
 
 On this box TCG and WHPX are within noise for the 37-check selftest, so the accelerator switch pays off when emulation is the bottleneck (slower hosts, heavier guest work); `--quick` trims ~0.2s of guest time under WHPX and more under TCG.
 
+#### Selective checks and `scripts/dev.py`
+
+`scripts/smoke_test.py --only a,b` puts `smoke_only=a,b` on the kernel cmdline: the in-kernel self-test runs only those checks, every other one prints `SMOKE: <name> SKIP reason=smoke_only`, and only the selected markers are validated (`SMOKE: DONE pass=N fail=M` is still printed). A `!` prefix excludes, `--only '!slow'` skips `fuzz`, `js` and every network check (group `net`), and `--only-notepadpp` is an alias for `--only notepadpp`. A run without `--only` is unchanged (`SMOKE: DONE pass=43 fail=0`).
+
+`scripts/dev.py` wraps the whole local loop (stdlib only, prints each step, exits non-zero on the first failure):
+
+```bash
+python scripts/dev.py check                     # cargo check kernel + userland (gnu toolchain), then build_iso.py --fast
+python scripts/dev.py build                     # build_iso.py --fast
+python scripts/dev.py test --only win32_gui     # smoke_test.py --mode both --skip-build --only win32_gui
+python scripts/dev.py all                       # check -> build -> test
+python scripts/dev.py pycheck                   # py_compile every scripts/*.py
+```
+
+`test` and `all` forward their extra arguments to `scripts/smoke_test.py` (`--only`, `--quick`, `--fast`, `--js-test`, ...).
+
 ---
 
 ## Virtual Memory Manager (VMM)

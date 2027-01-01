@@ -38,6 +38,54 @@ LOCAL_TEST_VERSION = "99.0.0"
 RELEASE_PROFILE = "release"
 FAST_PROFILE = "release-fast"
 
+# Every check name the kernel self-test can report as `SMOKE: <name> PASS/FAIL`
+# (mirrors CHECK_NAMES in src/selftest/mod.rs and the `smoke_only=` groups).
+ALL_CHECKS = (
+    "vmm", "mem_stress", "sync_smp", "ipc_sec", "audio", "storage", "xhci", "power", "pe",
+    "win_abi", "win32", "registry", "vault", "task", "signing", "shell", "sandbox", "fuzz",
+    "aslr", "wx", "cpu", "exe", "win32_fs", "win32_dll", "win32_threads", "win32_seh",
+    "win32_crt", "win32_com", "init", "js", "text_render", "ui_widgets", "gui_app",
+    "win32_gui", "win32_uictl", "notepadpp", "dhcp", "ping", "socket", "win32_winsock",
+    "win32_crypto", "update_check", "update_download", "browser", "js_net",
+)
+NET_CHECKS = (
+    "dhcp", "ping", "socket", "win32_winsock", "win32_crypto", "update_check",
+    "update_download", "browser", "js_net",
+)
+SLOW_CHECKS = ("fuzz", "js", *NET_CHECKS)
+
+
+def _expand_check(token: str, out: set[str]) -> None:
+    if token == "net":
+        out.update(NET_CHECKS)
+    elif token == "slow":
+        out.update(SLOW_CHECKS)
+    else:
+        out.add(token)
+
+
+def resolve_only(spec: str | None) -> set[str] | None:
+    """Expands a `--only` / `smoke_only=` spec into the set of checks that will
+    run, using the same grammar as the kernel: comma-separated names, a `!`
+    prefix excludes, groups `net` and `slow` expand. None = no filter."""
+    if not spec:
+        return None
+    include: set[str] = set()
+    exclude: set[str] = set()
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if token.startswith("!"):
+            _expand_check(token[1:], exclude)
+        else:
+            _expand_check(token, include)
+    if not include and not exclude:
+        return None
+    if include:
+        return include - exclude
+    return set(ALL_CHECKS) - exclude
+
 
 def kernel_elf(profile: str) -> Path:
     return ROOT / "target" / "x86_64-unknown-none" / profile / "kernel"
@@ -484,20 +532,13 @@ def analyze(
     expect_js: bool = False,
     expected_seed: int | None = None,
     quick: bool = False,
-    only_notepadpp: bool = False,
+    only: set[str] | None = None,
 ) -> tuple[list[str], list[str]]:
+    """Validates the SMOKE: markers. `only` is the resolved `--only` set: when
+    given, exactly those checks must report PASS (fuzz/js SKIP under --quick)
+    and the rest of the run is not expected to appear at all."""
     smoke_lines = [ln.strip() for ln in log_text.splitlines() if "SMOKE:" in ln]
     problems: list[str] = []
-    if only_notepadpp:
-        if "KERNEL PANIC" in log_text:
-            problems.append("kernel panic detected in serial log")
-        if not any("SMOKE: notepadpp PASS" in ln for ln in smoke_lines):
-            problems.append("missing 'SMOKE: notepadpp PASS'")
-        for ln in smoke_lines:
-            if " FAIL " in f" {ln} ":
-                problems.append(f"kernel reported failure: {ln}")
-        return smoke_lines, problems
-
     if "KERNEL PANIC" in log_text:
         problems.append("kernel panic detected in serial log")
     if not any("SMOKE: START" in ln for ln in smoke_lines):
@@ -505,13 +546,17 @@ def analyze(
     if "[ OK ] verified boot: kernel signature ok" not in log_text:
         problems.append("missing '[ OK ] verified boot: kernel signature ok' in boot log")
 
-    required = (
-        "vmm", "task", "signing", "shell", "sandbox", "vault", "aslr", "wx", "cpu", "exe",
-        "win32_fs", "init", "text_render", "ui_widgets", "gui_app", "win32_gui", "win32_crt",
-        "win32_com", "win32_uictl", "audio", "dhcp", "ping", "update_check",
-    )
-    if not quick:
-        required += ("fuzz", "js")
+    skipped_by_quick = {"fuzz", "js"} if quick else set()
+    if only is None:
+        required = (
+            "vmm", "task", "signing", "shell", "sandbox", "vault", "aslr", "wx", "cpu", "exe",
+            "win32_fs", "init", "text_render", "ui_widgets", "gui_app", "win32_gui", "win32_crt",
+            "win32_com", "win32_uictl", "audio", "dhcp", "ping", "update_check",
+        )
+        if not quick:
+            required += ("fuzz", "js")
+    else:
+        required = tuple(sorted(only - skipped_by_quick))
     for name in required:
         if not any(f"SMOKE: {name} PASS" in ln for ln in smoke_lines):
             problems.append(f"missing 'SMOKE: {name} PASS'")
@@ -525,22 +570,33 @@ def analyze(
                 problems.append(f"fuzz iterations too low: iterations={fm.group(1)} (expected >= 2000)")
             if expected_seed is not None and int(fm.group(2)) != expected_seed:
                 problems.append(f"fuzz seed mismatch: seed={fm.group(2)} expected={expected_seed}")
-    if quick:
+    if only is not None:
+        for name in sorted(only & skipped_by_quick):
+            if not any(f"SMOKE: {name} SKIP" in ln for ln in smoke_lines):
+                problems.append(f"missing 'SMOKE: {name} SKIP' (--quick skips it in the guest)")
+    elif quick:
         for name in ("fuzz", "js"):
             if not any(f"SMOKE: {name} SKIP" in ln for ln in smoke_lines):
                 problems.append(f"missing 'SMOKE: {name} SKIP' (--quick skips it in the guest)")
-    if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
-        problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
-    if expect_download and not any("SMOKE: socket PASS" in ln for ln in smoke_lines):
-        problems.append("missing 'SMOKE: socket PASS' (ring-3 socket check against the local server)")
-    if expect_download and not any("SMOKE: win32_winsock PASS" in ln for ln in smoke_lines):
-        problems.append("missing 'SMOKE: win32_winsock PASS' (ws2_32.dll check against the local server)")
-    if not any("SMOKE: js PASS" in ln for ln in smoke_lines) and not quick:
-        problems.append("missing 'SMOKE: js PASS' (built-in JavaScript engine check)")
-    if expect_browser and not any("SMOKE: browser PASS" in ln for ln in smoke_lines):
-        problems.append("missing 'SMOKE: browser PASS' (--browser-url was requested)")
-    if expect_js and not any("SMOKE: js_net PASS" in ln for ln in smoke_lines):
-        problems.append("missing 'SMOKE: js_net PASS' (--js-test was requested)")
+    if only is None:
+        if expect_download and not any("SMOKE: update_download PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: update_download PASS' (local server offers a newer version)")
+        if expect_download and not any("SMOKE: socket PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: socket PASS' (ring-3 socket check against the local server)")
+        if expect_download and not any("SMOKE: win32_winsock PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: win32_winsock PASS' (ws2_32.dll check against the local server)")
+        if not any("SMOKE: js PASS" in ln for ln in smoke_lines) and not quick:
+            problems.append("missing 'SMOKE: js PASS' (built-in JavaScript engine check)")
+        if expect_browser and not any("SMOKE: browser PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: browser PASS' (--browser-url was requested)")
+        if expect_js and not any("SMOKE: js_net PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: js_net PASS' (--js-test was requested)")
+    elif expect_browser and "browser" in only:
+        if not any("SMOKE: browser PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: browser PASS' (--browser-url was requested)")
+    elif expect_js and "js_net" in only:
+        if not any("SMOKE: js_net PASS" in ln for ln in smoke_lines):
+            problems.append("missing 'SMOKE: js_net PASS' (--js-test was requested)")
 
     for ln in smoke_lines:
         if ln.startswith("SMOKE: DONE"):
@@ -555,9 +611,12 @@ def analyze(
         passed, failed = int(m.group(1)), int(m.group(2))
         if failed != 0:
             problems.append(f"kernel reported fail={failed}")
-        minimum = (8 if expect_download else 7) + (1 if expect_browser else 0) + (1 if expect_js else 0)
-        if quick:
-            minimum -= 2  # fuzz + js are skipped by the guest in quick mode
+        if only is None:
+            minimum = (8 if expect_download else 7) + (1 if expect_browser else 0) + (1 if expect_js else 0)
+            if quick:
+                minimum -= 2  # fuzz + js are skipped by the guest in quick mode
+        else:
+            minimum = len(required)
         if passed < minimum:
             problems.append(f"kernel reported only pass={passed} (expected >= {minimum})")
 
@@ -588,7 +647,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-build", action="store_true", help="reuse the existing build/iso_root instead of running 'make iso'")
     ap.add_argument("--fast", action="store_true", help="build and run the release-fast cargo profile (thin LTO) instead of release")
     ap.add_argument("--quick", action="store_true", help="local iteration mode: builds --fast and skips the slow fuzz + JS-engine self-tests in the guest")
-    ap.add_argument("--only-notepadpp", action="store_true", help="run only the Notepad++ compatibility check in the guest (fast local loop)")
+    ap.add_argument("--only", default=None, metavar="NAMES",
+                    help="run only these guest checks (comma-separated, e.g. win32_gui,vmm; prefix a name with "
+                         "'!' to exclude it, groups: net, slow); passed as smoke_only=<NAMES>")
+    ap.add_argument("--only-notepadpp", action="store_true",
+                    help="run only the Notepad++ compatibility check in the guest (alias for --only notepadpp)")
     ap.add_argument("--accel", choices=["auto", "kvm", "whpx", "tcg"], default="auto",
                     help="QEMU accelerator (default: auto = kvm on Linux, whpx on Windows, else tcg)")
     ap.add_argument("--qemu", default=None, help="path to qemu-system-x86_64")
@@ -638,6 +701,14 @@ def main() -> int:
     if args.mode == "both":
         return run_parallel(args)
 
+    only = args.only
+    if args.only_notepadpp:
+        if args.only and args.only.strip() != "notepadpp":
+            ap.error("--only-notepadpp is an alias for '--only notepadpp'; do not combine it with another --only")
+        only = "notepadpp"
+    only = only.replace(" ", "") if only else None
+    selected = resolve_only(only)
+
     if args.quick:
         args.fast = True
     if args.timeout is None:
@@ -655,10 +726,13 @@ def main() -> int:
 
     server_proc: subprocess.Popen | None = None
     try:
-        expect_download = args.manifest_url is None and not args.only_notepadpp
+        # The network checks share the local update server; a filter that leaves
+        # every one of them out does not need it started.
+        net_selected = selected is None or bool(selected & set(NET_CHECKS))
+        expect_download = args.manifest_url is None and net_selected
         if args.js_test and not expect_download:
             ap.error("--js-test uses the local update server; do not pass --manifest-url")
-        if args.only_notepadpp:
+        if not net_selected:
             server_proc, port = None, 0
             manifest_url = "http://10.0.2.2:1/latest.json"
         elif expect_download:
@@ -679,8 +753,8 @@ def main() -> int:
             smoke_cmdline += f" smoke_js=http://10.0.2.2:{port}/js-test.html"
         if args.quick:
             smoke_cmdline += " smoke_quick=1"
-        if args.only_notepadpp:
-            smoke_cmdline += " smoke_only=notepadpp"
+        if only:
+            smoke_cmdline += f" smoke_only={only}"
         iso = make_smoke_iso(iso_root, smoke_cmdline, version, args.mode)
 
         serial_rel = f"build/smoke-serial-{args.mode}.log"
@@ -717,8 +791,7 @@ def main() -> int:
 
         smoke_lines, problems = analyze(
             text, expect_download, args.browser_url is not None, args.js_test,
-            expected_seed=fuzz_seed, quick=args.quick,
-            only_notepadpp=args.only_notepadpp,
+            expected_seed=fuzz_seed, quick=args.quick, only=selected,
         )
         if timed_out:
             problems.insert(0, f"QEMU did not power off within {args.timeout}s (killed)")
@@ -726,9 +799,10 @@ def main() -> int:
         print()
         browser_note = f" / browser={args.browser_url}" if args.browser_url else ""
         js_note = " / js-test" if args.js_test else ""
+        only_note = f" / only={only}" if only else ""
         print(
             f"=== {version} / {args.mode} / nic={args.nic} / accel={accel} / profile={profile} "
-            f"/ manifest={manifest_url} / fuzz_seed={fuzz_seed}{browser_note}{js_note} ==="
+            f"/ manifest={manifest_url} / fuzz_seed={fuzz_seed}{browser_note}{js_note}{only_note} ==="
         )
         for ln in smoke_lines:
             print("  " + ln)
